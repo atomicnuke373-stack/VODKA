@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+using System;
+using System.IO;
+using System.Linq;
+using System.Diagnostics;
+using System.Collections.Generic;
+
+namespace VodkaPatch
+{
+    internal enum State { Original, Updated, Incomplete, Recovery }
+
+    internal sealed class Engine
+    {
+        internal const string Backup = "VODKA rollback 0.9.2";
+        private readonly string root;
+        private readonly Pair pair;
+        private readonly string backup;
+        private readonly string lease;
+        private string Target(Member item) { return Path.Combine(root, item.Name); }
+        private string Copy(Member item) { return Path.Combine(backup, item.Name + ".original"); }
+
+        internal Engine(string folder, Pair files)
+        {
+            root = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar);
+            if (!Path.IsPathRooted(root) || root.Length < 4 || root.StartsWith(@"\\", StringComparison.Ordinal))
+                throw new InvalidDataException("Select the local VODKA install folder.");
+            pair = files;
+            backup = Path.Combine(root, Backup);
+            lease = Path.Combine(root, ".vodka-install.lock");
+        }
+
+        private static bool Present(string path, bool directory)
+        {
+            FileAttributes a;
+            try { a = File.GetAttributes(path); }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            if ((a & FileAttributes.ReparsePoint) != 0 || ((a & FileAttributes.Directory) != 0) != directory)
+                throw new IOException("Unexpected file type or link at " + Path.GetFileName(path));
+            return true;
+        }
+
+        private void CheckFolder()
+        {
+            for (var dir = new DirectoryInfo(root); dir != null; dir = dir.Parent)
+                if (!Present(dir.FullName, true))
+                    throw new DirectoryNotFoundException("Select an existing VODKA 0.9.2 folder.");
+            Present(backup, true);
+            Present(lease, false);
+        }
+
+        private static byte[] Read(string path, Member item)
+        {
+            if (!Present(path, false)) throw new FileNotFoundException("Missing " + Path.GetFileName(path));
+            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                if (f.Length != item.OldLength && f.Length != item.NewLength)
+                    throw new InvalidDataException("Unexpected file size for " + item.Name + ". Keep the original VODKA 0.9.2 pair together.");
+                using (var reader = new BinaryReader(f))
+                {
+                    byte[] bytes = reader.ReadBytes(checked((int)f.Length));
+                    if (bytes.Length != f.Length) throw new EndOfStreamException();
+                    return bytes;
+                }
+            }
+        }
+
+        private static bool Updated(Member item, byte[] bytes)
+        {
+            string digest = Delta.Hash(bytes);
+            if (digest == item.OldHash && bytes.Length == item.OldLength) return false;
+            if (digest == item.NewHash && bytes.Length == item.NewLength) return true;
+            throw new InvalidDataException(item.Name + " does not match the supported version. No unknown file will be replaced.");
+        }
+
+        private byte[] ReadOld(Member item)
+        {
+            byte[] bytes = Read(Copy(item), item);
+            if (Updated(item, bytes)) throw new InvalidDataException("Invalid rollback copy of " + item.Name);
+            return bytes;
+        }
+
+        // The marker is a receipt only. It cannot supply paths or executable bytes.
+        private string Marker(Member item) { return Path.Combine(backup, item.Name + ".pending"); }
+        private byte[] Receipt(Member item)
+        {
+            return System.Text.Encoding.ASCII.GetBytes(
+                pair.BuildId + " " + item.Name + " " + item.OldHash + " " + item.NewHash);
+        }
+
+        private bool Pending(Member item)
+        {
+            string marker = Marker(item);
+            if (!Present(marker, false)) return false;
+            byte[] receipt = Receipt(item);
+            if (new FileInfo(marker).Length != receipt.Length || !File.ReadAllBytes(marker).SequenceEqual(receipt))
+                throw new InvalidDataException("A recovery record is damaged. Keep the rollback folder.");
+            return true;
+        }
+
+        private void Begin(Member item)
+        {
+            if (Pending(item)) return;
+            string temp = WriteNew(backup, Receipt(item));
+            try { File.Move(temp, Marker(item)); }
+            finally { Cleanup(temp); }
+        }
+
+        private void End(Member item)
+        {
+            if (Pending(item)) Cleanup(Marker(item));
+        }
+
+        internal State Inspect()
+        {
+            CheckFolder();
+            int changed = 0, missing = 0;
+            foreach (var item in pair.Members)
+            {
+                if (!Present(Target(item), false) && Pending(item)) { ++missing; continue; }
+                if (Updated(item, Read(Target(item), item))) ++changed;
+            }
+            if (missing != 0)
+            {
+                if (missing != 1) throw new InvalidDataException("A verified existing VODKA file is required.");
+                foreach (var item in pair.Members) ReadOld(item);
+                return State.Recovery;
+            }
+            return changed == 0 ? State.Original : changed == pair.Members.Length ? State.Updated : State.Incomplete;
+        }
+
+        private void RepairMissing()
+        {
+            // Only after an explicit restore request, under the installation lease.
+            foreach (var item in pair.Members)
+            {
+                if (Present(Target(item), false)) continue;
+                if (!Pending(item)) throw new IOException("No verified interrupted replacement.");
+                string tmp = WriteNew(root, ReadOld(item));
+                try
+                {
+                    CheckProcesses();
+                    File.Move(tmp, Target(item));
+                    if (Updated(item, Read(Target(item), item))) throw new IOException("Restore verification failed.");
+                    End(item);
+                }
+                finally { Cleanup(tmp); }
+            }
+        }
+        // Never stop the game, the launcher or another instance of the updater.
+        private static void CheckProcesses()
+        {
+            foreach (string name in new[] { "vodka", "vodka-launcher" })
+            {
+                var open = Process.GetProcessesByName(name);
+                foreach (var p in open) p.Dispose();
+                if (open.Length != 0)
+                    throw new IOException("Close VODKA and its launcher, then run this update again.");
+            }
+        }
+
+        private static string WriteNew(string directory, byte[] bytes)
+        {
+            string path = Path.Combine(directory, ".vodka-" + Guid.NewGuid().ToString("N") + ".tmp");
+            bool mine = false;
+            try
+            {
+                using (var file = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    mine = true;
+                    file.Write(bytes, 0, bytes.Length);
+                    file.Flush(true);
+                }
+                return path;
+            }
+            catch
+            {
+                if (mine) Cleanup(path);
+                throw;
+            }
+        }
+
+        private static void Cleanup(string path)
+        {
+            try { if (path != null && Present(path, false)) File.Delete(path); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+
+        private void KeepOriginal(Member item, byte[] bytes)
+        {
+            if (!Present(Copy(item), false))
+            {
+                string temp = WriteNew(backup, bytes);
+                try { File.Move(temp, Copy(item)); }
+                finally { Cleanup(temp); }
+            }
+            ReadOld(item);
+        }
+
+        private sealed class Change
+        {
+            public Member Item;
+            public byte[] Before;
+            public string Stage, Undo;
+            public bool WasNew;
+        }
+
+        private void Prepare(Change entry, bool install)
+        {
+            var item = entry.Item;
+            byte[] original = install ? entry.Before : ReadOld(item);
+            byte[] replacement = install ? item.Upgrade(original) : original;
+            if (install) KeepOriginal(item, original);
+            entry.Stage = WriteNew(root, replacement);
+            entry.Undo = WriteNew(root, entry.Before);
+            if (Updated(item, Read(entry.Stage, item)) != install ||
+                Updated(item, Read(entry.Undo, item)) != entry.WasNew)
+                throw new IOException("A staged file failed verification.");
+        }
+
+#if PATCH_TEST
+        internal Action<string> BeforeReplace;
+#endif
+        private void Exchange(Change entry, bool reverse)
+        {
+            var item = entry.Item;
+            var path = Target(item);
+            var temp = reverse ? entry.Undo : entry.Stage;
+            bool wasNew = reverse ? !entry.WasNew : entry.WasNew;
+            CheckFolder();
+            CheckProcesses();
+            if (Updated(item, Read(temp, item)) == wasNew || Updated(item, Read(path, item)) != wasNew)
+                throw new IOException("A VODKA file changed while the update was running.");
+            Begin(item);
+            // Keep the file actually displaced by Windows until both sides are verified.
+            // This also covers a second writer racing the final preflight read.
+            var displaced = Path.Combine(backup, item.Name + "." + Guid.NewGuid().ToString("N") + ".displaced");
+#if PATCH_TEST
+            if (BeforeReplace != null) BeforeReplace(path);
+#endif
+            File.Replace(temp, path, displaced);
+            try
+            {
+                if (Updated(item, Read(displaced, item)) != wasNew || Updated(item, Read(path, item)) == wasNew)
+                    throw new IOException("Unexpected file identity.");
+            }
+            catch (Exception ex)
+            {
+                throw new IOException("Another writer may have changed VODKA. The displaced copy is in " +
+                    Backup + " under " + Path.GetFileName(displaced) + ".", ex);
+            }
+            Cleanup(displaced);
+            End(item);
+        }
+        internal void Run(State expected, bool install, Action<int> progress)
+        {
+            CheckFolder();
+            CheckProcesses();
+            using (var gate = new FileStream(lease, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                gate.Lock(0, 1);
+                if (Inspect() != expected)
+                    throw new IOException("The installed version has changed. Reopen the updater.");
+                if (expected == State.Recovery)
+                {
+                    if (install) throw new IOException("Restore the original pair before continuing.");
+                    RepairMissing();
+                    expected = Inspect();
+                }
+                bool resolved = false;
+                var plan = new List<Change>();
+                var done = new Stack<Change>();
+                try
+                {
+                    if (install && !Present(backup, true))
+                    {
+                        Directory.CreateDirectory(backup);
+                        CheckFolder();
+                    }
+                    foreach (var item in pair.Members)
+                    {
+                        byte[] before = Read(Target(item), item);
+                        bool wasNew = Updated(item, before);
+                        if (wasNew == install)
+                        {
+                            if (install) ReadOld(item);
+                            continue;
+                        }
+                        var entry = new Change { Item = item, Before = before, WasNew = wasNew };
+                        plan.Add(entry);
+                        Prepare(entry, install);
+                        progress(10 + 25 * plan.Count);
+                    }
+                    foreach (var entry in plan)
+                    {
+                        done.Push(entry);
+                        Exchange(entry, false);
+                        progress(60 + 15 * done.Count);
+                    }
+                    if (Inspect() != (install ? State.Updated : State.Original))
+                        throw new IOException("The installed file pair failed verification.");
+                    foreach (var item in pair.Members) End(item);
+                    progress(100);
+                    resolved = true;
+                }
+                catch (Exception cause)
+                {
+                    var failed = new List<string>();
+                    while (done.Count != 0)
+                    {
+                        var entry = done.Pop();
+                        try
+                        {
+                            if (Updated(entry.Item, Read(Target(entry.Item), entry.Item)) != entry.WasNew)
+                                Exchange(entry, true);
+                            else End(entry.Item);
+                        }
+                        catch { failed.Add(entry.Item.Name); }
+                    }
+                    if (failed.Count != 0)
+                        throw new IOException("Recovery is incomplete. Close VODKA and rerun the update. Keep the rollback folder. Check " +
+                            String.Join(", ", failed.ToArray()) + ".", cause);
+                    if (Inspect() != expected)
+                        throw new IOException("VODKA changed unexpectedly. Keep the rollback folder and rerun the updater.", cause);
+                    resolved = true;
+                    throw new IOException("Your previous files are still in place. " + cause.Message, cause);
+                }
+                finally
+                {
+                    foreach (var step in plan)
+                    {
+                        Cleanup(step.Stage);
+                        if (resolved) Cleanup(step.Undo);
+                    }
+                }
+            }
+        }
+    }
+}
