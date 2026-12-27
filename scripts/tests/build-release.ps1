@@ -201,6 +201,13 @@ version = "1.2.3"
 
     # Exercise an actual native exit code, not a failure to launch a text file.
     $runtimePath = Join-Path $fixture $runtime
+    # Product code must not leak the checkout through an environment macro.
+    foreach ($encoding in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
+        $leak = [byte[]]([Text.Encoding]::ASCII.GetBytes($id + 'x') + $encoding.GetBytes($fixture))
+        [IO.File]::WriteAllBytes($runtimePath, $leak)
+        Assert-PackageFailure 'Executable contains a local build path'
+    }
+    Set-FixtureFile $runtime $id
     $sentinel = 'LARP_TEST_' + [guid]::NewGuid().ToString('N')
     try {
         [Environment]::SetEnvironmentVariable($sentinel, 'restore-me')

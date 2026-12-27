@@ -269,7 +269,21 @@ function Find-Makensis {
 
 # The build IDs (`VODKA-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
 function Get-BuildIds([byte[]]$Bytes) {
-    $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
+    $latin = [Text.Encoding]::GetEncoding(28591)
+    $text = $latin.GetString($Bytes)
+    # Rust path remapping does not cover string literals from environment macros.
+    # Check raw bytes so UTF-16 values are also caught at unaligned offsets.
+    foreach ($rootPath in @($repo, $TargetDir, $env:CARGO_HOME, [Environment]::GetFolderPath('UserProfile'))) {
+        if (-not $rootPath -or $rootPath.Length -lt 5) { continue }
+        foreach ($path in @($rootPath, $rootPath.Replace('\', '/'))) {
+            foreach ($encoding in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
+                $token = $latin.GetString($encoding.GetBytes($path))
+                if ($text.IndexOf($token, [StringComparison]::Ordinal) -ge 0) {
+                    throw 'Executable contains a local build path. Remove the embedded path and rebuild.'
+                }
+            }
+        }
+    }
     @([regex]::Matches($text, 'VODKA-BUILD-ID:([0-9a-f]{12}-\d{14});') | ForEach-Object { $_.Groups[1].Value } |
         Select-Object -Unique)
 }
