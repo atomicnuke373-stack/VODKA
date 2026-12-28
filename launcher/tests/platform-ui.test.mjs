@@ -102,9 +102,9 @@ test('public GitHub update checks are manual and install is a separate action', 
     return { updateAvailable: true, latestVersion: '0.9.4', source: 'GitHub' }
   }
   assert.match(s.updateMenu(), /check-update/)
-  assert.doesNotMatch(s.updateMenu(), /previous-versions|gtahub/)
+  assert.match(s.updateMenu(), /previous-versions/)
+  assert.doesNotMatch(s.updateMenu(), /Open updater|gtahub/)
   await s.checkForUpdates(false)
-  await s.showPreviousVersions()
   assert.deepEqual(s.calls, [])
   await s.checkForUpdates(true)
   assert.deepEqual(s.calls.map(z => z[0]), ['check_update'])

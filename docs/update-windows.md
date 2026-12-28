@@ -2,7 +2,7 @@
 
 Install this first patch manually. The original launcher checks the previous update channel.
 
-Download **VODKA-0.9.2-to-0.9.3.exe** from the 0.9.3 release. You only need this one file if the supported build of 0.9.2 already runs on your PC. The source archives are for developers.
+Download [VODKA-0.9.2-to-0.9.3.exe](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.3/VODKA-0.9.2-to-0.9.3.exe) from the [0.9.3 release](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.3). You only need this one file if the supported build of 0.9.2 already runs on your PC. The source archives are for developers.
 
 ## Before you start
 
@@ -13,16 +13,18 @@ The updater uses Windows MSDelta and .NET Framework. The launcher continues to u
 ## Install
 
 1. Close the game and the launcher.
-2. Compare the downloaded file's SHA-256 with the checksum in the release. Open the updater.
-3. Check the selected folder. Use **Browse…** to choose the folder containing both `vodka.exe` and `vodka-launcher.exe` if you installed elsewhere.
-4. Choose **Update to 0.9.3** and wait for **Updated to 0.9.3**. Start VODKA using your usual shortcut.
+2. Compare the SHA-256 of the downloaded EXE with the entry in `SHA256SUMS.txt`. This preview is unsigned. Only continue if you trust the source.
+3. Open the VODKA update wizard. Choose **Next**, then check the selected folder. For a portable copy, use **Browse** to select the folder containing `vodka.exe` and `vodka-launcher.exe`.
+4. Choose **Continue**. Once the wizard verifies both installed files, leave **Launch VODKA** checked and choose **Finish**. Confirm the launcher shows **v0.9.3**.
 
-The update replaces the launcher and engine. It leaves settings, saves and cache files in place. The first launch can still require shader preparation if the translation version changed.
+Only the launcher and engine are replaced. Your shortcuts, runtime files, settings, saves and shader caches stay in place. All 184 files in the replacement shader pack match the supported original. Some shader translation entries changed on NVIDIA. Allow the first preparation to complete and keep your existing cache.
 
 ## Roll back
 
-Keep the updater. Leave the backup in the installation folder. Close VODKA and open the same updater again. Select **Restore 0.9.2** and confirm. If the updater reports an interrupted installation, complete recovery before retrying.
+Keep the EXE and the `VODKA rollback 0.9.2` folder. To restore the original files while 0.9.3 is installed, close VODKA and run the same wizard against the same folder. Choose **Continue**, then confirm the prompt to restore 0.9.2. Restoring the original launcher also restores its old update channel. If an update stopped partway through, rerun the wizard to resume or follow the recovery prompt.
 
 ## Future updates
 
-Select **Check for updates** in the 0.9.3 launcher to download an available compatible stable patch from this public repository. The launcher verifies the download and asks for a separate installation action. A connection is required to check for future updates. The standalone 0.9.3 patch works offline.
+**Check for updates** in the 0.9.3 launcher checks [this repository](https://github.com/atomicnuke373-stack/VODKA/releases). It downloads a newer compatible stable release and checks its size and SHA-256. Select **Update** to review the release notes and **Update & Restart** to install it. You can cancel before installation. The launcher backs up saves, replaces the release files and restarts. It restores the previous files if the restart cannot be started.
+
+**Other versions** lists compatible older stable releases on this channel. The list is empty until a suitable release exists. The launcher skips draft and preview releases. An Internet connection is needed for update checks. The initial 0.9.3 wizard can run offline.

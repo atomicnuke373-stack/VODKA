@@ -4,7 +4,7 @@
 
 The base is the GPL-licensed VODKA 0.9.2 source at commit `330ec3044bb28214297d22537148ecd81efd78fd`. The new work covers rendering, resource reuse, the launcher update flow and the Windows patch tools. The source contains no game, game saves, compiled shader cache or private driver profile.
 
-Build from a clean checkout. Use the version of Rust in `rust-toolchain.toml`, Visual Studio Build Tools for x64 C++, the Windows SDK, x64 DXC, Node.js 24 and pnpm 11. The installer target also uses NSIS. The updater build uses the .NET Framework 4.x compiler and Windows MSDelta. The development tools are unnecessary for installing the update.
+Build from a clean checkout. Use the version of Rust in `rust-toolchain.toml`, Visual Studio Build Tools for x64 C++, the Windows SDK, x64 DXC, Node.js 24 and pnpm 11. The installer and update wizard share `scripts/vodka-setup.nsi`. Use NSIS 3 with Modern UI 2. Put `makensis.exe` on PATH or set `MAKENSIS` to its full path for the updater. The updater also uses the .NET Framework 4.x compiler and Windows MSDelta. The development tools are unnecessary for installing the update.
 
 ## Engine and launcher
 
@@ -30,4 +30,15 @@ Start with the supported, unchanged Windows 0.9.2 package and a verified 0.9.3 r
 .\scripts\windows-update\Build-Update.ps1 -Original $oldFolder -Target $releaseFolder -BuildId $targetBuildId -Output $newFolder -EngineSHA256 $verifiedEngine -LauncherSHA256 $verifiedLauncher
 ```
 
-This compiles the patcher from source, creates two deltas and runs its fixture tests. A local developer can pass `-Preview` in place of the verified hashes to produce a test-only artifact. Keep intermediate build files private. Publish only the final updater with its SHA-256 and the exact corresponding source including these build scripts.
+This builds the patch helper and the original VODKA setup wizard in update-only mode. The build creates and verifies two deltas, then tests the compiled wizard in a disposable folder. It also checks interrupted updates, rollback, wrong inputs and locked files. A local developer can pass `-Preview` in place of the verified hashes to produce a test-only artifact. Keep intermediate build files private. Publish the final updater, `vodka-win64.zip` and `SHA256SUMS.txt` with the corresponding source, including these build scripts, at the exact release tag.
+
+## In-app release format
+
+Use a canonical `vMAJOR.MINOR.PATCH` tag. The launcher accepts the original `vodka-win64.zip` asset, requires the GitHub SHA-256 digest and size, and checks both build IDs and the Windows launcher version before replacement. A preview remains opt-in. Only a published stable release can be offered by the built-in updater.
+
+Test a built archive from the source root with the following commands. The test simulates a failed restart and a successful retry without launching the programs.
+
+```powershell
+$env:VODKA_TEST_UPDATE_ZIP = (Resolve-Path .\dist\vodka-win64.zip).Path
+cargo test --manifest-path launcher\src-tauri\Cargo.toml --locked -- --ignored verified_forward_fixture_can_restart_or_roll_back
+```

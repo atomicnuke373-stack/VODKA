@@ -6,11 +6,11 @@ This preview is for testing. Gameplay, visual parity and warm restarts have yet 
 
 ## Update an existing installation
 
-The 0.9.2 launcher checks the original update service. Install this first patch manually to switch to the new GitHub channel.
+The original 0.9.2 launcher checks the previous update service. Run the VODKA update wizard once to switch to this GitHub channel.
 
-[Open the 0.9.3 release](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.3) and download **VODKA-0.9.2-to-0.9.3.exe**. Close the game and launcher, open the updater, confirm the folder and choose **Update to 0.9.3**. The updater checks both original executables before it writes anything. The update is for the supported Windows x64 build of 0.9.2. It does not contain the game or any saves.
+[Download the Windows update](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.3/VODKA-0.9.2-to-0.9.3.exe) or [view the release and checksums](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.3). Close the game and launcher, select your existing VODKA folder and choose **Continue**. The wizard verifies both original 0.9.2 files and keeps a rollback copy. On the last page, leave **Launch VODKA** checked to open 0.9.3.
 
-[Read the compatibility checks and rollback instructions](docs/update-windows.md) before updating. Keep the updater and its backup if you might want to restore 0.9.2. Your settings and saves stay in place. You can use **Check for updates** in 0.9.3 to download a compatible future stable patch. Installation needs a separate confirmation.
+You only need the EXE for this update. See [compatibility and rollback](docs/update-windows.md). The wizard leaves settings, saves and shader caches in place. For future stable releases, use **Check for updates** in the launcher, review the changes, then select **Update & Restart**.
 
 ## Performance and compatibility
 

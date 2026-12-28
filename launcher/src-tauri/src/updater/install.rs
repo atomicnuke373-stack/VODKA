@@ -8,6 +8,19 @@ pub(super) struct Package {
     vodka: bool,
 }
 
+#[cfg(windows)]
+pub(super) fn unpack_update(archive: File, tag: &str) -> Result<Package> {
+    let package = unpack(archive, None)?;
+    ensure!(
+        package.vodka && !package.entries.iter().any(|(path, _)| path == Path::new("larp.exe")),
+        "Expected a paired VODKA release"
+    );
+    let launcher = package.launcher.as_deref().context("Release requires a launcher")?;
+    // unpack orders the core first, so validate the actual bytes we will install.
+    history::verify_release_pair(tag, &package.entries[0].1, launcher)?;
+    Ok(package)
+}
+
 pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Package> {
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();

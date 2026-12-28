@@ -729,9 +729,9 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
+async fn check_update(app: AppHandle) -> Reply<updater::UpdateInfo> {
     platform::authorize_update()?;
-    async_runtime::spawn_blocking(|| reply(updater::check()))
+    async_runtime::spawn_blocking(move || reply(updater::check(&app)))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -739,9 +739,6 @@ async fn check_update() -> Reply<updater::UpdateInfo> {
 #[tauri::command]
 async fn previous_releases() -> Reply<Vec<updater::UpdateInfo>> {
     platform::authorize_update()?;
-    if platform::GITHUB_UPDATES {
-        return Err("Use the original VODKA patch to restore the previous version.".into());
-    }
     async_runtime::spawn_blocking(|| reply(updater::previous_releases()))
         .await
         .map_err(|error| error.to_string())?

@@ -10,7 +10,7 @@ pub(super) fn stable(tag: &str) -> Option<SemVer> {
     (tag == format!("v{}.{}.{}", version.major, version.minor, version.patch)).then_some(version)
 }
 
-fn rollback_version(tag: &str) -> Result<SemVer> {
+pub(super) fn rollback_version(tag: &str) -> Result<SemVer> {
     let version = stable(tag).context("Choose a stable release tag such as v0.6.2")?;
     ensure!(
         version >= parse_semver(FIRST_PAIRED_BUILD).unwrap()
@@ -172,7 +172,12 @@ pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
-    let version = rollback_version(tag)?;
+    rollback_version(tag)?;
+    verify_release_pair(tag, core, launcher)
+}
+
+pub(super) fn verify_release_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
+    let version = stable(tag).context("Invalid release tag")?;
     ensure!(
         build_stamp(core)? == build_stamp(launcher)?,
         "Launcher and runner builds do not match"

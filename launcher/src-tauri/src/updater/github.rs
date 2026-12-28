@@ -1,6 +1,9 @@
-// Public release channel. No sign-in and no network requests during startup.
-// A manual check may fetch the patch. Only the separate review action opens it.
-use super::{CURRENT_VERSION, UpdateInfo, UpdateTarget, begin_file_transaction, compare_versions};
+// Manual GitHub check. Hold a verified archive for the launcher's standard
+// Update & Restart action. The webview cannot choose a URL or executable.
+use super::{
+    ASSET_NAME, CURRENT_VERSION, MAX_RELEASE_ZIP, Prepared, UpdateInfo, compare_versions, history,
+    install, shader_inventory,
+};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     StatusCode, Url,
@@ -12,24 +15,15 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     cmp::Ordering,
-    fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
-    os::windows::fs::OpenOptionsExt,
-    path::{Path, PathBuf},
+    fs::File,
+    io::{Read, Seek, Write},
     sync::Mutex,
     time::Duration,
 };
-use tempfile::NamedTempFile;
-use windows::Win32::{
-    Foundation::CloseHandle,
-    System::Com::CoTaskMemFree,
-    UI::{Shell::*, WindowsAndMessaging::SW_SHOWNORMAL},
-};
-use windows::core::{GUID, HSTRING, PCWSTR, w};
 
 const REPO: &str = "atomicnuke373-stack/VODKA";
 const REPO_ID: u64 = 1_514_073_119;
-const MAX_PATCH: u64 = 128 * 1024 * 1024;
+const FIRST_RELEASE: &str = "0.9.3";
 const MAX_LIST: u64 = 4 * 1024 * 1024;
 const ACCESS_ERROR: &str = "The public VODKA release channel is unavailable or has changed.";
 const FAILED: &str = "GitHub could not deliver the requested VODKA update.";
@@ -39,7 +33,7 @@ static READY: Mutex<Option<Staged>> = Mutex::new(None);
 
 struct Staged {
     info: UpdateInfo,
-    file: PathBuf,
+    file: File,
     sha256: String,
     size: u64,
 }
@@ -68,19 +62,6 @@ struct Asset {
     state: String,
     size: u64,
     digest: Option<String>,
-}
-
-fn known(folder: &GUID) -> Result<PathBuf> {
-    // SAFETY: a valid known-folder identifier. Free the shell buffer on both paths.
-    let ptr = unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DEFAULT, None)? };
-    let result = unsafe { ptr.to_string() };
-    unsafe { CoTaskMemFree(Some(ptr.0.cast())) };
-    let path = PathBuf::from(result?);
-    ensure!(
-        path.is_absolute() && path.is_dir(),
-        "Windows folder unavailable."
-    );
-    Ok(path)
 }
 
 fn repository_matches(repo: &Repository, expected_id: u64) -> bool {
@@ -175,61 +156,77 @@ fn version(tag: &str) -> Option<&str> {
     fields.next().is_none().then_some(value)
 }
 
-fn choose<'a>(
-    releases: &'a [Release],
-    current: &str,
-) -> Result<Option<(&'a Release, &'a Asset, &'a str)>> {
-    let mut newer = false;
-    let mut best: Option<(&Release, &Asset, &str)> = None;
-    let mut seen = std::collections::BTreeSet::new();
+type Candidate<'a> = (&'a Release, &'a Asset, &'a str);
+
+fn archive(release: &Release) -> Result<Option<Candidate<'_>>> {
+    let mut candidates = release.assets.iter().filter(|a| a.name == ASSET_NAME);
+    let Some(asset) = candidates.next() else {
+        return Ok(None);
+    };
+    ensure!(
+        candidates.next().is_none()
+            && asset.id > 0
+            && asset.state == "uploaded"
+            && (1024..=MAX_RELEASE_ZIP).contains(&asset.size),
+        INVALID
+    );
+    let digest = asset
+        .digest
+        .as_deref()
+        .and_then(|s| s.strip_prefix("sha256:"))
+        .context(INVALID)?;
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
+        INVALID
+    );
+    Ok(Some((release, asset, digest)))
+}
+
+fn stable(r: &Release) -> Option<&str> {
+    if r.draft || r.prerelease {
+        return None;
+    }
+    let v = version(&r.tag_name)?;
+    (compare_versions(v, FIRST_RELEASE)? != Ordering::Less).then_some(v)
+}
+
+fn choose<'a>(releases: &'a [Release], current: &str) -> Result<Option<Candidate<'a>>> {
+    let mut newer = std::collections::BTreeMap::new();
     for release in releases {
-        if release.draft || release.prerelease {
-            continue;
-        }
-        let Some(next) = version(&release.tag_name) else {
+        let Some(next) = stable(release) else {
             continue;
         };
         if compare_versions(current, next) != Some(Ordering::Less) {
             continue;
         }
-        ensure!(seen.insert(next), INVALID);
-        newer = true;
-        let filename = format!("VODKA-{current}-to-{next}.exe");
-        let mut candidates = release.assets.iter().filter(|a| a.name == filename);
-        let Some(asset) = candidates.next() else {
-            continue;
-        };
-        ensure!(
-            candidates.next().is_none()
-                && asset.id > 0
-                && asset.state == "uploaded"
-                && (1024..=MAX_PATCH).contains(&asset.size),
-            INVALID
-        );
-        let digest = asset
-            .digest
-            .as_deref()
-            .and_then(|s| s.strip_prefix("sha256:"))
-            .context(INVALID)?;
-        ensure!(
-            digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()),
-            INVALID
-        );
-        if best.is_none_or(|(r, _, _)| {
-            compare_versions(version(&r.tag_name).unwrap(), next) == Some(Ordering::Less)
-        }) {
-            best = Some((release, asset, digest));
+        let key = history::stable(&release.tag_name).context(INVALID)?;
+        ensure!(newer.insert(key, release).is_none(), INVALID);
+    }
+    if newer.is_empty() {
+        return Ok(None);
+    }
+    // Validate the highest applicable archive, independently of older
+    // incomplete uploads. A bad digest on that archive must fail closed.
+    for release in newer.into_values().rev() {
+        if let Some(candidate) = archive(release)? {
+            return Ok(Some(candidate));
         }
     }
-    ensure!(!newer || best.is_some(), MISSING);
-    Ok(best)
+    bail!(MISSING)
 }
 
-fn transfer(mut reader: impl Read, dest: &mut impl Write, size: u64, digest: &str) -> Result<()> {
-    ensure!((1024..=MAX_PATCH).contains(&size), INVALID);
+fn transfer(
+    mut reader: impl Read,
+    dest: &mut impl Write,
+    size: u64,
+    digest: &str,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<()> {
+    ensure!((1024..=MAX_RELEASE_ZIP).contains(&size), INVALID);
     let mut buf = [0u8; 32768];
-    let mut total = 0;
+    let (mut total, mut reported) = (0, 0);
     let mut hasher = Sha256::new();
+    progress(0, size);
     loop {
         let n = reader.read(&mut buf).ok().context(FAILED)?;
         if n == 0 {
@@ -239,120 +236,118 @@ fn transfer(mut reader: impl Read, dest: &mut impl Write, size: u64, digest: &st
         ensure!(total <= size, INVALID);
         hasher.update(&buf[..n]);
         dest.write_all(&buf[..n])?;
+        if total - reported >= 256 * 1024 && total < size {
+            reported = total;
+            progress(total, size);
+        }
     }
     ensure!(
         total == size && format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(digest),
         INVALID
     );
+    progress(size, size);
     Ok(())
 }
 
-fn inspect_patch(path: &Path, size: u64, digest: &str) -> Result<File> {
-    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
-    let mut file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ.0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)?;
-    let m = file.metadata()?;
-    ensure!(
-        m.is_file() && m.len() == size && !m.file_type().is_symlink(),
-        INVALID
-    );
-    transfer(&mut file, &mut std::io::sink(), size, digest)?;
-    file.rewind()?;
-    let mut header = [0; 64];
-    file.read_exact(&mut header)?;
-    ensure!(header.starts_with(b"MZ"), INVALID);
-    let nt = u32::from_le_bytes(header[60..].try_into().unwrap()) as u64;
-    ensure!(nt >= 64 && nt + 6 <= size, INVALID);
-    file.seek(SeekFrom::Start(nt))?;
-    file.read_exact(&mut header[..6])?;
-    ensure!(header.starts_with(b"PE\0\0\x64\x86"), INVALID);
-    Ok(file)
-}
-
-fn cache() -> Result<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
-    let root = known(&FOLDERID_LocalAppData)?.canonicalize()?;
-    let path = root.join("VODKA-Updates");
-    if !path.try_exists()? {
-        fs::create_dir(&path)?;
+fn metadata_for(current: &str, candidate: Option<Candidate<'_>>) -> Result<UpdateInfo> {
+    let mut info = UpdateInfo {
+        current_version: current.into(),
+        latest_version: current.into(),
+        update_available: false,
+        release_name: String::new(),
+        notes: String::new(),
+        release_url: format!("https://github.com/{REPO}/releases"),
+        asset_url: None,
+        asset_size: None,
+        checksums_url: None,
+        source: "GitHub".into(),
+    };
+    if let Some((release, asset, _)) = candidate {
+        let v = stable(release).context(INVALID)?;
+        info.update_available = compare_versions(current, v) == Some(Ordering::Less);
+        info.latest_version = v.into();
+        info.release_name = release
+            .name
+            .clone()
+            .unwrap_or_else(|| release.tag_name.clone());
+        info.release_url
+            .push_str(&format!("/tag/{}", release.tag_name));
+        info.notes = release
+            .body
+            .as_deref()
+            .unwrap_or_default()
+            .chars()
+            .take(6000)
+            .collect();
+        info.asset_size = Some(asset.size);
     }
-    let meta = path.symlink_metadata()?;
-    ensure!(
-        meta.is_dir() && meta.file_attributes() & 0x400 == 0 && path.canonicalize()? == path,
-        INVALID
-    );
-    Ok(path)
-}
-
-fn origin(path: &Path) -> PathBuf {
-    let mut file = path.as_os_str().to_owned();
-    file.push(":Zone.Identifier");
-    PathBuf::from(file)
+    Ok(info)
 }
 
 fn stage(
-    directory: &Path,
-    asset: &Asset,
-    digest: &str,
-    fetch: impl FnOnce() -> Result<Box<dyn Read>>,
-) -> Result<PathBuf> {
-    ensure!(
-        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
-        INVALID
-    );
-    let name = asset.name.strip_suffix(".exe").context(INVALID)?;
-    ensure!(
-        Path::new(&asset.name).file_name() == Some(asset.name.as_ref())
-            && asset
-                .name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.')),
-        INVALID
-    );
-    let default_path = directory.join(format!("{name}-{}.exe", &digest[..16]));
-    // Never overwrite a file that failed inspection. A retry can use a clean file.
-    let mut free = None;
-    for n in 0..16 {
-        let candidate = if n == 0 {
-            default_path.clone()
-        } else {
-            directory.join(format!("{name}-{}-{n}.exe", &digest[..16]))
-        };
-        if !candidate.try_exists()? {
-            free.get_or_insert(candidate);
-            continue;
-        }
-        if let Ok(_verified) = inspect_patch(&candidate, asset.size, digest) {
-            if fs::read_to_string(origin(&candidate))
-                .is_ok_and(|z| z.lines().any(|s| s == "ZoneId=3"))
-            {
-                return Ok(candidate);
-            }
-        }
-    }
-    let path = free.context("Remove damaged files from the VODKA-Updates folder and retry.")?;
-    let mut tmp = NamedTempFile::new_in(directory)?;
-    transfer(fetch()?, tmp.as_file_mut(), asset.size, digest)?;
-    tmp.as_file_mut().sync_all()?;
-    let temp = tmp.into_temp_path();
-    let _file = inspect_patch(&temp, asset.size, digest)?;
-    drop(_file);
-    // Mark the Internet zone before publication and keep Windows' normal security prompts.
-    fs::write(origin(&temp), b"[ZoneTransfer]\r\nZoneId=3\r\n")?;
-    temp.persist_noclobber(&path)
-        .map_err(|_| anyhow::anyhow!(FAILED))?;
-    let _verified = inspect_patch(&path, asset.size, digest)?;
-    Ok(path)
+    current: &str,
+    candidate: Candidate<'_>,
+    reader: impl Read,
+    progress: impl FnMut(u64, u64),
+) -> Result<Staged> {
+    let info = metadata_for(current, Some(candidate))?;
+    let (_, asset, digest) = candidate;
+    // No named download and no later path lookup. Closing the launcher releases it.
+    let mut file = tempfile::tempfile()?;
+    transfer(reader, &mut file, asset.size, digest, progress)?;
+    file.flush()?;
+    file.rewind()?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    ensure!(magic == *b"PK\x03\x04", INVALID);
+    Ok(Staged {
+        info,
+        file,
+        sha256: digest.to_owned(),
+        size: asset.size,
+    })
 }
 
-pub(super) fn check() -> Result<UpdateInfo> {
-    let mut slot = READY
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("Update check already in progress."))?;
-    *slot = None;
+impl Staged {
+    fn prepare(&mut self, selected: &str, rollback: bool) -> Result<Prepared> {
+        ensure!(
+            selected == self.info.latest_version
+                && compare_versions(&self.info.current_version, selected)
+                    == Some(if rollback {
+                        Ordering::Greater
+                    } else {
+                        Ordering::Less
+                    }),
+            "The downloaded version changed. Check for updates again."
+        );
+        // Keep READY locked across verification and both reads. Duplicate file
+        // handles share a seek offset on Windows, so rewind between consumers.
+        self.file.rewind()?;
+        transfer(
+            &mut self.file,
+            &mut std::io::sink(),
+            self.size,
+            &self.sha256,
+            |_, _| {},
+        )?;
+        self.file.rewind()?;
+        let shaders = shader_inventory(self.file.try_clone()?)?;
+        self.file.rewind()?;
+        let tag = format!("v{selected}");
+        let package = if rollback {
+            install::unpack(self.file.try_clone()?, Some(&tag))?
+        } else {
+            install::unpack_update(self.file.try_clone()?, &tag)?
+        };
+        Ok(Prepared {
+            info: self.info.clone(),
+            shaders,
+            package,
+        })
+    }
+}
+
+fn channel() -> Result<Client> {
     let client = Client::builder()
         .https_only(true)
         .redirect(Policy::none())
@@ -364,118 +359,81 @@ pub(super) fn check() -> Result<UpdateInfo> {
         .context(FAILED)?;
     let repo: Repository = metadata(api(&client, "", false)?)?;
     ensure!(repository_matches(&repo, REPO_ID), ACCESS_ERROR);
-    let releases: Vec<Release> = metadata(api(&client, "/releases?per_page=100", false)?)?;
-    let mut info = UpdateInfo {
-        current_version: CURRENT_VERSION.into(),
-        latest_version: CURRENT_VERSION.into(),
-        update_available: false,
-        release_name: String::new(),
-        notes: String::new(),
-        release_url: format!("https://github.com/{REPO}/releases"),
-        asset_url: None,
-        asset_size: None,
-        checksums_url: None,
-        source: "GitHub".into(),
+    Ok(client)
+}
+
+fn releases(client: &Client) -> Result<Vec<Release>> {
+    metadata(api(client, "/releases?per_page=100", false)?)
+}
+
+fn download(app: &tauri::AppHandle, client: &Client, candidate: Candidate<'_>) -> Result<Staged> {
+    let message = format!("Downloading VODKA {}…", candidate.0.tag_name);
+    stage(
+        CURRENT_VERSION,
+        candidate,
+        asset_bytes(client, candidate.1.id)?,
+        |bytes, size| {
+            super::emit_progress(app, "downloading", message.clone(), bytes, Some(size));
+        },
+    )
+}
+
+pub(super) fn check(app: &tauri::AppHandle) -> Result<UpdateInfo> {
+    let mut slot = READY
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("Update check already in progress."))?;
+    *slot = None;
+    let client = channel()?;
+    let list = releases(&client)?;
+    let Some(candidate) = choose(&list, CURRENT_VERSION)? else {
+        return metadata_for(CURRENT_VERSION, None);
     };
-    let Some((release, asset, digest)) = choose(&releases, CURRENT_VERSION)? else {
-        return Ok(info);
-    };
-    let path = stage(&cache()?, asset, digest, || {
-        Ok(Box::new(asset_bytes(&client, asset.id)?))
-    })?;
-    info.update_available = true;
-    info.latest_version = version(&release.tag_name).context(INVALID)?.into();
-    info.release_name = release
-        .name
-        .clone()
-        .unwrap_or_else(|| release.tag_name.clone());
-    info.release_url
-        .push_str(&format!("/tag/{}", release.tag_name));
-    info.notes = release
-        .body
-        .as_deref()
-        .unwrap_or_default()
-        .chars()
-        .take(6000)
-        .collect();
-    info.asset_size = Some(asset.size);
-    *slot = Some(Staged {
-        info: info.clone(),
-        file: path,
-        sha256: digest.to_owned(),
-        size: asset.size,
-    });
+    let staged = download(app, &client, candidate)?;
+    let info = staged.info.clone();
+    *slot = Some(staged);
     Ok(info)
 }
 
-pub(super) fn review(
-    app: &tauri::AppHandle,
-    base: &Path,
-    selected: &Path,
-    version: Option<&str>,
-) -> Result<UpdateInfo> {
-    let mut ready = READY
+fn older(list: &[Release], current: &str) -> Result<Vec<UpdateInfo>> {
+    let mut versions = std::collections::BTreeMap::new();
+    for r in list {
+        if let Some(v) = stable(r)
+            && compare_versions(v, current) == Some(Ordering::Less)
+            && let Ok(Some(candidate)) = archive(r)
+        {
+            let key = history::stable(&r.tag_name).context(INVALID)?;
+            ensure!(
+                versions
+                    .insert(key, metadata_for(current, Some(candidate))?)
+                    .is_none(),
+                INVALID
+            );
+        }
+    }
+    Ok(versions.into_values().rev().collect())
+}
+
+pub(super) fn previous_releases() -> Result<Vec<UpdateInfo>> {
+    older(&releases(&channel()?)?, CURRENT_VERSION)
+}
+
+pub(super) fn prepare(app: &tauri::AppHandle, version: Option<&str>) -> Result<Prepared> {
+    let selected = version.context("Choose an update in the launcher.")?;
+    if let Some(v) = selected.strip_prefix('v') {
+        history::rollback_version(selected)?;
+        let client = channel()?;
+        // A picker selection is a canonical tag, never a URL or arbitrary API path.
+        let release: Release =
+            metadata(api(&client, &format!("/releases/tags/{selected}"), false)?)?;
+        ensure!(stable(&release) == Some(v), INVALID);
+        return download(app, &client, archive(&release)?.context(MISSING)?)?.prepare(v, true);
+    }
+    let mut slot = READY
         .try_lock()
         .map_err(|_| anyhow::anyhow!("Update check already in progress."))?;
-    let staged = ready
-        .as_ref()
-        .context("Check for updates again before installing.")?;
-    ensure!(
-        version == Some(staged.info.latest_version.as_str())
-            && staged.file.parent() == Some(&cache()?),
-        "The downloaded update changed. Check for updates again."
-    );
-    let installed = std::env::current_exe()?.canonicalize()?;
-    let target = UpdateTarget {
-        base,
-        current: &installed,
-        selected,
-        rollback: false,
-    };
-    let root = target.root()?;
-    ensure!(
-        installed.parent() == Some(&root)
-            && installed
-                .file_name()
-                .is_some_and(|n| n.eq_ignore_ascii_case("vodka-launcher.exe"))
-            && root.join("vodka.exe").is_file()
-            && (selected.as_os_str().is_empty()
-                || selected.canonicalize()? == root.join("vodka.exe")),
-        "Choose the installed VODKA launcher and engine in the same folder."
-    );
-    let gate = begin_file_transaction()?;
-    let _installation = crate::instance::lock_install_pair(&root, &installed)?;
-    // Hold the verified file open without write/delete sharing through ShellExecute.
-    let _file = inspect_patch(&staged.file, staged.size, &staged.sha256)?;
-    ensure!(
-        fs::read_to_string(origin(&staged.file))?
-            .lines()
-            .any(|s| s == "ZoneId=3"),
-        INVALID
-    );
-    let file = HSTRING::from(staged.file.as_os_str());
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        lpVerb: w!("open"),
-        lpFile: PCWSTR(file.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: Windows borrows the live path and sized structure for the duration of the call.
-    unsafe { ShellExecuteExW(&mut info) }
-        .ok()
-        .context("Windows did not open the VODKA update.")?;
-    ensure!(
-        !info.hProcess.is_invalid(),
-        "The VODKA updater did not start."
-    );
-    // SAFETY: close only the handle returned by the successful launch.
-    let _ = unsafe { CloseHandle(info.hProcess) };
-    let result = ready.take().context(INVALID)?.info;
-    drop(gate);
-    app.exit(0);
-    Ok(result)
+    slot.as_mut()
+        .context("Check for updates again before installing.")?
+        .prepare(selected, false)
 }
 
 #[cfg(test)]
@@ -501,16 +459,16 @@ mod tests {
             assets: vec![asset(file, &[0; 4096])],
         }
     }
-    const NAME: &str = "VODKA-0.9.3-to-0.9.4.exe";
+    const NAME: &str = ASSET_NAME;
     #[test]
     fn select_highest_real_upgrade_for_current_version_only() {
         let mut set = vec![
             release("v0.9.7", "VODKA-0.9.6-to-0.9.7.exe"),
             release("v0.9.4", NAME),
             release("v0.9.3", NAME),
-            release("v0.9.10", "VODKA-0.9.3-to-0.9.10.exe"),
-            release("v0.10.1", "VODKA-0.9.3-to-0.10.1.exe"),
-            release("v0.10.2", "VODKA-0.9.3-to-0.10.2.exe"),
+            release("v0.9.10", NAME),
+            release("v0.10.1", NAME),
+            release("v0.10.2", NAME),
         ];
         set[4].draft = true;
         set[5].prerelease = true;
@@ -541,13 +499,29 @@ mod tests {
                 0 => r.assets[0].digest = None,
                 1 => r.assets[0].digest = Some("sha256:x".into()),
                 2 => r.assets.push(asset(NAME, &[0; 4096])),
-                3 => r.assets[0].size = MAX_PATCH + 1,
+                3 => r.assets[0].size = MAX_RELEASE_ZIP + 1,
                 4 => r.assets[0].state = "starter".into(),
                 _ => r.assets[0].id = 0,
             };
             assert!(choose(&[r], "0.9.3").is_err());
         }
     }
+    #[test]
+    fn older_incomplete_upload_never_blocks_a_valid_newer_archive() {
+        let mut set = vec![release("v0.9.4", NAME), release("v0.9.5", NAME)];
+        set[0].assets[0].state = "starter".into();
+        for _ in 0..2 {
+            assert_eq!(choose(&set, "0.9.3").unwrap().unwrap().0.tag_name, "v0.9.5");
+            let options = older(&set, "0.9.6").unwrap();
+            assert_eq!(options.len(), 1);
+            assert_eq!(options[0].latest_version, "0.9.5");
+            set.reverse();
+        }
+        set[0].assets[0].state = "uploaded".into();
+        set[1].assets[0].digest = None;
+        assert!(choose(&set, "0.9.3").is_err());
+    }
+
     #[test]
     fn redirects_are_only_for_github_release_storage() {
         let origin =
@@ -592,43 +566,171 @@ mod tests {
         assert!(!repository_matches(&repo, 0));
     }
     #[test]
-    fn automatic_download_checks_size_and_digest_before_publication() {
-        let folder = tempfile::tempdir().unwrap();
-        let mut bytes = vec![0; 2048];
-        bytes[..2].copy_from_slice(b"MZ");
-        bytes[60] = 80;
-        bytes[80..86].copy_from_slice(b"PE\0\0\x64\x86");
-        let a = asset(NAME, &bytes);
-        let digest = a.digest.as_ref().unwrap().trim_start_matches("sha256:");
-        for data in [bytes[..100].to_vec(), vec![0; 2048], vec![0; 2049]] {
-            assert!(
-                stage(folder.path(), &a, digest, || Ok(Box::new(
-                    std::io::Cursor::new(data)
-                )))
-                .is_err()
-            );
-            assert_eq!(folder.path().read_dir().unwrap().count(), 0);
+    fn verified_download_rejects_an_executable_and_corruption_and_reports_bytes() {
+        let mut r = release("v0.9.4", NAME);
+        let mut bytes = vec![0; 640 * 1024];
+        bytes[..4].copy_from_slice(b"PK\x03\x04");
+        r.assets[0] = asset(NAME, &bytes);
+        let candidate = archive(&r).unwrap().unwrap();
+        let mut progress = vec![];
+        let mut staged = stage("0.9.3", candidate, &bytes[..], |n, size| {
+            progress.push((n, size))
+        })
+        .unwrap();
+        let size = bytes.len() as u64;
+        assert_eq!(progress.first(), Some(&(0, size)));
+        assert_eq!(progress.last(), Some(&(size, size)));
+        assert!(progress.len() > 2 && progress.windows(2).all(|w| w[0].0 < w[1].0));
+        assert!(staged.prepare("0.9.5", false).is_err());
+        assert!(staged.prepare("0.9.4", true).is_err());
+        assert!(staged.prepare("0.9.4", false).is_err()); // only a header
+        for data in [
+            bytes[..100].to_vec(),
+            vec![0; bytes.len()],
+            vec![0; bytes.len() + 1],
+        ] {
+            assert!(stage("0.9.3", candidate, &data[..], |_, _| {}).is_err());
         }
-        let p = stage(folder.path(), &a, digest, || {
-            Ok(Box::new(std::io::Cursor::new(bytes.clone())))
-        })
-        .unwrap();
-        assert_eq!(
-            stage(folder.path(), &a, digest, || panic!("cache missed")).unwrap(),
-            p
+        bytes[..2].copy_from_slice(b"MZ");
+        r.assets[0] = asset(NAME, &bytes);
+        assert!(
+            stage(
+                "0.9.3",
+                archive(&r).unwrap().unwrap(),
+                &bytes[..],
+                |_, _| {}
+            )
+            .is_err()
         );
-        assert!(fs::read_to_string(origin(&p)).unwrap().contains("ZoneId=3"));
-        fs::write(&p, [0; 2048]).unwrap();
-        let fresh = stage(folder.path(), &a, digest, || {
-            Ok(Box::new(std::io::Cursor::new(bytes.clone())))
-        })
-        .unwrap();
-        assert_ne!(p, fresh);
-        assert_eq!(fs::read(&p).unwrap(), vec![0; 2048]);
+    }
+
+    #[test]
+    fn picker_only_offers_stable_paired_versions_from_this_channel() {
+        let mut list = vec![
+            release("v0.9.2", NAME),
+            release("v0.9.3", NAME),
+            release("v0.9.4", NAME),
+            release("v0.9.10", NAME),
+            release("v0.10.0", NAME),
+            release("v0.9.9", NAME),
+            release("v0.9.8", "VODKA-0.9.7-to-0.9.8.exe"),
+        ];
+        list[1].prerelease = true;
+        list[5].draft = true;
+        let options = older(&list, "0.10.0").unwrap();
         assert_eq!(
-            stage(folder.path(), &a, digest, || panic!("fresh hit")).unwrap(),
-            fresh
+            options
+                .iter()
+                .map(|v| v.latest_version.as_str())
+                .collect::<Vec<_>>(),
+            ["0.9.10", "0.9.4"]
         );
-        assert!(inspect_patch(&p, a.size, digest).is_err());
+        assert!(options.iter().all(|v| {
+            !v.update_available
+                && v.source == "GitHub"
+                && v.release_url
+                    .starts_with("https://github.com/atomicnuke373-stack/VODKA/releases/tag/v")
+                && v.asset_url.is_none()
+        }));
+        list.push(release("v0.9.10", NAME));
+        assert!(older(&list, "0.10.0").is_err());
+        assert!(choose(&list, "0.9.3").is_err());
+    }
+
+    #[test]
+    #[ignore = "Provide a built release ZIP via VODKA_TEST_UPDATE_ZIP. Never launches the downloaded programs."]
+    fn verified_forward_fixture_can_restart_or_roll_back() {
+        use std::fs;
+        let file = std::env::var_os("VODKA_TEST_UPDATE_ZIP").unwrap();
+        let bytes = fs::read(file).unwrap();
+        let tag = format!("v{CURRENT_VERSION}");
+        let mut r = release(&tag, NAME);
+        r.assets[0] = asset(NAME, &bytes);
+        let mut staged = stage(
+            "0.9.2",
+            archive(&r).unwrap().unwrap(),
+            &bytes[..],
+            |_, _| {},
+        )
+        .unwrap();
+        assert!(staged.info.update_available);
+        assert!(staged.prepare("0.9.2", false).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let launcher = root.join("vodka-launcher.exe");
+        let engine = root.join("vodka.exe");
+        let config = root.join("launcher-config.json");
+        fs::write(&launcher, b"old launcher").unwrap();
+        fs::write(&engine, b"old engine").unwrap();
+        fs::write(&config, b"keep").unwrap();
+        staged.file.rewind().unwrap();
+        assert!(install::unpack_update(staged.file.try_clone().unwrap(), "v99.99.99").is_err());
+        let target = super::super::UpdateTarget {
+            base: root,
+            current: &launcher,
+            selected: &engine,
+            rollback: false,
+        };
+        let dest = target.root().unwrap();
+        let first = staged.prepare(CURRENT_VERSION, false).unwrap();
+        assert!(!first.shaders.is_empty());
+        let mut attempts = 0;
+        let failed = target.apply(&dest, first.package, |exe| {
+            attempts += 1;
+            ensure!(exe == launcher, "Wrong executable");
+            bail!("Simulated failure to restart")
+        });
+        assert!(failed.is_err());
+        assert_eq!(attempts, 1);
+        assert_eq!(fs::read(&launcher).unwrap(), b"old launcher");
+        assert_eq!(fs::read(&engine).unwrap(), b"old engine");
+        assert_eq!(fs::read(&config).unwrap(), b"keep");
+        let retry = staged.prepare(CURRENT_VERSION, false).unwrap();
+        target
+            .apply(&dest, retry.package, |exe| {
+                ensure!(exe == launcher, "Wrong executable");
+                super::super::restart_with_clean_pack(&dest, &retry.shaders, || {
+                    history::verify_release_pair(&tag, &fs::read(&engine)?, &fs::read(exe)?)
+                })
+            })
+            .unwrap();
+        assert_eq!(fs::read(&config).unwrap(), b"keep");
+        staged.file.rewind().unwrap();
+        staged.file.write_all(b"no").unwrap();
+        assert!(staged.prepare(CURRENT_VERSION, false).is_err());
+    }
+
+    #[test]
+    #[ignore = "Network check of the public GitHub release feed. No installation."]
+    fn public_channel_is_reachable() {
+        let list = releases(&channel().unwrap()).unwrap();
+        let info = metadata_for(CURRENT_VERSION, choose(&list, CURRENT_VERSION).unwrap()).unwrap();
+        assert_eq!(info.source, "GitHub");
+        assert!(
+            info.release_url
+                .starts_with(&format!("https://github.com/{REPO}/releases"))
+        );
+    }
+
+    #[test]
+    #[ignore = "Network check of the exact published archive against the local release ZIP. No installation."]
+    fn verify_published_channel_fixture() {
+        let client = channel().unwrap();
+        let tag = format!("v{CURRENT_VERSION}");
+        let mut release: Release =
+            metadata(api(&client, &format!("/releases/tags/{tag}"), false).unwrap()).unwrap();
+        assert!(!release.draft);
+        assert_eq!(release.tag_name, tag);
+        // Test the shipped file explicitly, including a preview. Production
+        // choose() and older() deliberately exclude all prereleases.
+        release.prerelease = false;
+        let candidate = archive(&release).unwrap().unwrap();
+        let local = std::fs::read(std::env::var_os("VODKA_TEST_UPDATE_ZIP").unwrap()).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(&local)), candidate.2);
+        let response = asset_bytes(&client, candidate.1.id).unwrap();
+        let mut staged = stage("0.9.2", candidate, response, |_, _| {}).unwrap();
+        let checked = staged.prepare(CURRENT_VERSION, false).unwrap();
+        assert_eq!(checked.info.latest_version, CURRENT_VERSION);
+        assert!(!checked.shaders.is_empty());
     }
 }

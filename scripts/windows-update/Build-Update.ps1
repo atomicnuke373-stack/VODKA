@@ -37,10 +37,14 @@ $work = Join-Path $Output 'build'
 $null = New-Item -ItemType Directory -Path $work
 $pack = Join-Path $work 'Pack.exe'
 $test = Join-Path $work 'Tests.exe'
-$gui = Join-Path $work 'Update.exe'
+$helper = Join-Path $work 'Update.exe'
+$setup = Join-Path $work 'VODKA-0.9.2-to-0.9.3.exe'
+$makensis = if ($env:MAKENSIS) { $env:MAKENSIS } else { (Get-Command makensis.exe -CommandType Application).Source }
+$icon = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\launcher\src-tauri\icons\icon.ico')).FullName
+$script = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\vodka-setup.nsi')).FullName
 $options = @('/nologo', '/warnaserror', '/platform:x64', '/codepage:65001', '/optimize+')
 $common = @('Delta.cs', 'Pair.cs', 'Engine.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
-$windows = @('/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', (Join-Path $PSScriptRoot 'Window.cs'))
+$common += Join-Path $PSScriptRoot 'Helper.cs'
 & $csc @options /define:PACKER "/out:$pack" $common[0] (Join-Path $PSScriptRoot 'Pack.cs')
 if ($LASTEXITCODE) { throw 'Packer compilation failed.' }
 & $pack $Original $Target $work $BuildId
@@ -48,16 +52,19 @@ if ($LASTEXITCODE) { throw 'Failed to reconstruct both files exactly.' }
 $resources = @('pair.txt', 'vodka.exe.delta', 'vodka-launcher.exe.delta') | ForEach-Object {
     '/resource:' + (Join-Path $work $_) + ',' + $_
 }
-& $csc @options /target:winexe "/out:$gui" @resources @common @windows
+& $csc @options /target:winexe "/out:$helper" @resources @common
 if ($LASTEXITCODE) { throw 'Update compilation failed.' }
-& $csc @options /define:PATCH_TEST /main:VodkaPatch.Tests "/out:$test" @resources @common @windows (Join-Path $PSScriptRoot 'Tests.cs') (Join-Path $PSScriptRoot 'WindowTests.cs')
+& $csc @options /define:PATCH_TEST /main:VodkaPatch.Tests "/out:$test" @resources @common (Join-Path $PSScriptRoot 'Tests.cs')
 if ($LASTEXITCODE) { throw 'Test compilation failed.' }
-& $test $Original $Target
+if ((Get-Item -LiteralPath $helper).VersionInfo.ProductVersion -ne '0.9.3') { throw 'Wrong helper version.' }
+& $makensis /V2 /WX /DVERSION=0.9.3 "/DHELPER=$helper" "/DICON=$icon" "/DOUTFILE=$setup" $script
+if ($LASTEXITCODE) { throw 'VODKA setup compilation failed.' }
+& $test $Original $Target $setup
 if ($LASTEXITCODE) { throw 'Update validation failed.' }
-if ((Get-Item -LiteralPath $gui).VersionInfo.ProductVersion -ne '0.9.3') { throw 'Wrong updater version.' }
+if ((Get-Item -LiteralPath $setup).VersionInfo.ProductVersion -ne '0.9.3') { throw 'Wrong updater version.' }
 $leaf = if ($Preview) { 'PreviewOnly.exe' } else { 'VODKA-0.9.2-to-0.9.3.exe' }
 $result = Join-Path $Output $leaf
-[IO.File]::Copy($gui, $result, $false)
+[IO.File]::Copy($setup, $result, $false)
 $sha = (Get-FileHash -LiteralPath $result -Algorithm SHA256).Hash
-if ($sha -ne (Get-FileHash -LiteralPath $gui -Algorithm SHA256).Hash) { throw 'Output integrity check failed.' }
+if ($sha -ne (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash) { throw 'Output integrity check failed.' }
 [pscustomobject]@{ Asset=$leaf; Bytes=(Get-Item -LiteralPath $result).Length; SHA256=$sha; BuildId=$BuildId; Preview=[bool]$Preview }

@@ -7,7 +7,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 
 // Run the actual event handlers without booting Tauri, making network calls,
 // opening native dialogs, or starting a process. Replace only their host APIs.
-const names = ['drawUpdateUi', 'showCheckResult', 'releaseSummary', 'showUpdate', 'dismissUpdate', 'guardRepeat', 'updateBusy', 'showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
+const names = ['drawInstallProgress', 'drawUpdateUi', 'showCheckResult', 'releaseSummary', 'showUpdate', 'dismissUpdate', 'guardRepeat', 'updateBusy', 'showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
   'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites', 'saveConfig', 'reportSaveFailure']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
@@ -335,4 +335,63 @@ test('Later survives reload only for that release and manual checks always give 
   s.requests.at(-1).reject('offline')
   await offline
   assert.equal(result.textContent, 'offline')
+})
+
+test('GitHub uses the original progress bar, version review and Update & Restart', async () => {
+  const s = fixture(true)
+  s.boot = { appVersion: '0.9.3', platform: { updateMode: 'github' } }
+  s.tx = (text, arg) => text.replace('{0}', arg)
+  const progress = {}
+  s.el = id => id === 'update-progress' ? progress : null
+  const check = s.checkForUpdates(true)
+  assert.equal(s.requests[0].command, 'check_update')
+  s.updateProgress = { stage: 'downloading', bytes: 200, total: 500, message: 'Downloading' }
+  s.drawUpdateUi()
+  assert.equal(progress.hidden, false)
+  assert.match(progress.innerHTML, /40%/)
+  await s.showPreviousVersions()
+  await s.installUpdate('0.9.4')
+  assert.equal(s.requests.length, 1)
+  s.requests[0].resolve({
+    updateAvailable: true, latestVersion: '0.9.4', currentVersion: '0.9.3',
+    notes: 'Release notes', source: 'GitHub',
+  })
+  await check
+  assert.equal(progress.hidden, true)
+  assert.equal(s.updateProgress, undefined)
+  s.showUpdate()
+  assert.match(s.dialog.innerHTML, /Update & Restart/)
+  assert.match(s.dialog.innerHTML, /checksum from GitHub/)
+  assert.doesNotMatch(s.dialog.innerHTML, /Open updater|gtahub/)
+  s.dialog.cancel.click()
+  assert.equal(s.requests.length, 1)
+  s.showUpdate()
+  // This fixture's simulated next button defaults to the hidden history
+  // control. The forward dialog uses a visible primary button.
+  assert.match(s.dialog.innerHTML, /class="btn primary" type="button">Update & Restart/)
+  s.dialog.next.onclick({ detail: 1 })
+  await tick()
+  assert.equal(s.requests[1].command, 'install_update')
+  assert.equal(s.requests[1].args.version, '0.9.4')
+  s.requests[1].reject('Restart failed')
+  await tick()
+  assert.equal(s.updateInstalling, false)
+  assert.ok(s.regions.every(region => !region.inert))
+})
+
+test('GitHub Other versions keeps the original picker and requires confirmation', async () => {
+  const s = fixture()
+  s.boot.platform = { updateMode: 'github' }
+  const empty = await open(s, [])
+  assert.equal(empty.status.textContent, 'No older versions available.')
+  empty.cancel.click()
+  const picker = await open(s, [{ latestVersion: '0.9.4', assetSize: 40 }])
+  picker.picker.choose('0.9.4')
+  picker.next.click()
+  assert.equal(s.requests.length, 2)
+  picker.next.click()
+  await tick()
+  assert.equal(s.requests[2].command, 'install_update')
+  assert.equal(s.requests[2].args.version, 'v0.9.4')
+  s.requests[2].resolve({})
 })

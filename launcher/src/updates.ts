@@ -43,8 +43,7 @@ function updateMenu(): string {
       <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>` : `
       <button type="button" data-action="review-update" id="menu-update" hidden></button>
       <button type="button" data-action="check-update" id="menu-check">${icons.refresh}${tx('Check for updates')}</button>
-      ${state.boot.platform?.updateMode === 'github' ? `<p>${tx('GitHub will download a compatible update for review.')}</p>` :
-        `<button type="button" data-action="previous-versions" id="menu-versions">${icons.revert}${tx('Other versions')}</button>`}
+      <button type="button" data-action="previous-versions" id="menu-versions">${icons.revert}${tx('Other versions')}</button>
       <p role="status" id="update-result" hidden></p>`}
     </div>`
 }
@@ -92,11 +91,12 @@ function drawUpdateUi(): void {
   const check = el<HTMLButtonElement>('menu-check')
   if (check) check.setAttribute('aria-disabled', String(state.updateChecking || state.updateInstalling))
   const versions = el<HTMLButtonElement>('menu-versions')
-  if (versions) versions.disabled = updateBusy()
+  if (versions) versions.disabled = updateBusy() || (state.boot.platform?.updateMode === 'github' && state.updateChecking)
   const progress = el('update-progress')
   if (progress) {
-    progress.hidden = !state.updateInstalling
-    if (state.updateInstalling) drawInstallProgress(progress)
+    const downloading = state.updateChecking && state.updateProgress?.stage === 'downloading'
+    progress.hidden = !state.updateInstalling && !downloading
+    if (!progress.hidden) drawInstallProgress(progress)
   }
   const banner = el('update-banner')
   if (!banner) return
@@ -158,7 +158,10 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   const github = state.boot?.platform?.updateMode === 'github'
   if (github && !manual) return
   if (state.updateChecking || state.updateInstalling || (!manual && state.updateInfo)) return
-  if (github) state.updateInfo = undefined
+  if (github) {
+    state.updateInfo = undefined
+    state.updateProgress = undefined
+  }
   state.updateChecking = true
   if (manual) showCheckResult(t('Checking…'), false, true)
   drawUpdateUi()
@@ -175,6 +178,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     if (manual) showCheckResult(backendText(String(error)), true)
   } finally {
     state.updateChecking = false
+    if (github && !state.updateInstalling) state.updateProgress = undefined
     drawUpdateUi()
   }
 }
@@ -194,13 +198,12 @@ function showUpdate(): void {
   dialog.innerHTML = `
     <h2 id="version-title">${tx('VODKA {0} is available', info.latestVersion)}${esc(size)}</h2>
     <p>${tx('Installed v{0}', info.currentVersion)}</p>
-    <p>${state.boot.platform?.updateMode === 'github' ? tx('Downloaded from GitHub and verified. The launcher will close when you open the updater.') :
-      tx('VODKA will verify the download against the SHA-256 checksum from {0}.', info.source ?? 'git.gtahub.st')}</p>
+    <p>${tx('VODKA will verify the download against the SHA-256 checksum from {0}.', info.source ?? 'git.gtahub.st')}</p>
     <div class="release-notes" tabindex="0" dir="auto">${esc(info.notes.trim() || info.releaseName)}</div>
     <p>${tx('Your settings, saves and shader cache are kept.')}</p>
     <div class="version-actions">
       <button class="btn" type="button" autofocus>${tx('Cancel')}</button>
-      <button class="btn primary" type="button">${state.boot.platform?.updateMode === 'github' ? tx('Open updater') : tx('Update & Restart')}</button>
+      <button class="btn primary" type="button">${tx('Update & Restart')}</button>
     </div>`
   const [cancel, next] = dialog.querySelectorAll('button')
   dialog.onkeydown = guardRepeat
@@ -239,7 +242,7 @@ function updateLocksClose(): boolean {
 // Fetch only on request. Keep the selected tag local to this dialog, separate
 // from the latest-version banner and any in-flight startup update check.
 async function showPreviousVersions(): Promise<void> {
-  if (state.boot?.platform?.updateMode === 'manual' || state.boot?.platform?.updateMode === 'github') return
+  if (state.boot?.platform?.updateMode === 'manual' || (state.boot?.platform?.updateMode === 'github' && state.updateChecking)) return
   if (updateBusy() || document.querySelector('dialog.version-picker')) return
   const dialog = document.createElement('dialog')
   dialog.className = 'version-picker'
@@ -309,7 +312,7 @@ async function showPreviousVersions(): Promise<void> {
 
 async function installUpdate(version?: string): Promise<void> {
   if (state.boot?.platform?.updateMode === 'manual') return
-  if (state.updateInstalling) return
+  if (state.updateInstalling || (state.boot?.platform?.updateMode === 'github' && state.updateChecking)) return
   if (state.editingProfile || state.modsBusy || state.setupBusy) {
     setNotice(t('Wait for the current task to finish before updating.'), true)
     return

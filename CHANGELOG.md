@@ -2,7 +2,7 @@
 
 ## 0.9.3 - Independent Windows public preview
 
-Built on the original VODKA 0.9.2 by skuza and contributors. Includes a two-file Windows updater with rollback and a separate GitHub release channel. Reuses verified command and data reads and checks the selected renderer before enabling specialized paths. Player settings and saves stay in place.
+Built on the original VODKA 0.9.2 by skuza and contributors. The VODKA wizard updates the Windows launcher and engine with rollback support. Future stable releases use the original **Update & Restart** flow from this GitHub repository. Reuses verified command and data reads and checks the selected renderer before enabling specialized paths. Player settings and saves stay in place.
 
 ## 0.9.2 - Flat frame pacing, DualSense support, mod profiles and Vietnamese
 

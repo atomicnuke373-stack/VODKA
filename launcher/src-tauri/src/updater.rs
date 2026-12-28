@@ -21,7 +21,13 @@ use crate::config::Config;
 mod github;
 mod history;
 mod install;
-pub use history::previous_releases;
+pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
+    #[cfg(windows)]
+    if crate::platform::GITHUB_UPDATES {
+        return github::previous_releases();
+    }
+    history::previous_releases()
+}
 
 /// Read the release stamp without executing the configured runtime.
 pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
@@ -318,10 +324,10 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-pub fn check() -> Result<UpdateInfo> {
+pub fn check(_app: &AppHandle) -> Result<UpdateInfo> {
     #[cfg(windows)]
     if crate::platform::GITHUB_UPDATES {
-        return github::check();
+        return github::check(_app);
     }
     history::release(None)
 }
@@ -800,35 +806,56 @@ impl UpdateTarget<'_> {
     }
 }
 
-/// Resolve the selected tag again from GTA Hub before installing.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
+struct Prepared {
+    info: UpdateInfo,
+    shaders: BTreeSet<PathBuf>,
+    package: install::Package,
+}
+
+fn prepare(app: &AppHandle, install_dir: &Path, version: Option<&str>) -> Result<Prepared> {
     #[cfg(windows)]
     if crate::platform::GITHUB_UPDATES {
-        return github::review(app, base, core_exe, version);
+        return github::prepare(app, version);
     }
     let info = match version {
         Some(tag) => history::rollback(tag)?,
-        None => check()?,
+        None => history::release(None)?,
     };
     if version.is_none() && !info.update_available {
         bail!("VODKA v{} is already up to date", info.current_version);
     }
+    let client = http_client(Duration::from_secs(300))?;
+    let temp = download_verified_zip(app, &client, &info, install_dir)?;
+    let shaders = shader_inventory(temp.reopen()?)?;
+    let archive = temp.reopen().context("Reopening downloaded update archive")?;
+    let package = install::unpack(archive, version)?;
+    Ok(Prepared { info, shaders, package })
+}
 
+/// Use the same transaction, backup, restart and error recovery for both sources.
+pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
     let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let target = UpdateTarget {
         base,
         current: &current_exe,
         selected: core_exe,
-        rollback: version.is_some(),
+        // The history picker passes a v-prefixed tag. A GitHub forward
+        // confirmation passes the bare version the user just reviewed.
+        rollback: version.is_some_and(|v| !crate::platform::GITHUB_UPDATES || v.starts_with('v')),
     };
     let install_dir = target.root()?;
-
-    let client = http_client(Duration::from_secs(300))?;
-    let temp = download_verified_zip(app, &client, &info, &install_dir)?;
-    let shaders = shader_inventory(temp.reopen()?)?;
-    let archive = temp.reopen().context("Reopening downloaded update archive")?;
-    let package = install::unpack(archive, version)?;
-    drop(temp);
+    if crate::platform::GITHUB_UPDATES {
+        let installed = current_exe.canonicalize()?;
+        ensure!(
+            installed.parent() == Some(&install_dir)
+                && installed.file_name().is_some_and(|n| n.eq_ignore_ascii_case("vodka-launcher.exe"))
+                && install_dir.join("vodka.exe").is_file()
+                && (core_exe.as_os_str().is_empty()
+                    || core_exe.canonicalize()? == install_dir.join("vodka.exe")),
+            "Choose the installed VODKA launcher and engine in the same folder."
+        );
+    }
+    let Prepared { info, shaders, package } = prepare(app, &install_dir, version)?;
 
     let transaction = begin_file_transaction()?;
     emit_progress(
@@ -1672,7 +1699,7 @@ mod tests {
     #[test]
     #[ignore]
     fn mirror_release_is_usable() {
-        let info = check().expect("mirror answers");
+        let info = history::release(None).expect("mirror answers");
         assert_eq!(info.source, "git.gtahub.st");
         assert!(info.asset_url.as_deref().is_some_and(allowed_update_url));
         assert!(info.checksums_url.as_deref().is_some_and(allowed_update_url));

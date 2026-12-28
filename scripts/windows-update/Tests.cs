@@ -23,13 +23,24 @@ namespace VodkaPatch
             throw new Exception("Should have rejected " + what);
         }
 
-        [STAThread]
+        private static int Wizard(string setup, string dir, string action, string allowed)
+        {
+            var start = new ProcessStartInfo(setup, "/S /D=" + dir) {
+                UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden
+            };
+            start.EnvironmentVariables["VODKA_WIZARD_FIXTURE"] = allowed;
+            start.EnvironmentVariables["VODKA_WIZARD_TEST_ACTION"] = action;
+            using (var process = Process.Start(start))
+            {
+                if (!process.WaitForExit(60000)) throw new IOException("Silent fixture timed out.");
+                return process.ExitCode;
+            }
+        }
+
         private static void Main(string[] args)
         {
-            System.Windows.Forms.Application.EnableVisualStyles();
-            System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
-            if (args.Length != 2) throw new ArgumentException("Expected the 0.9.2 and 0.9.3 input folders.");
-            string dir = Path.Combine(Path.GetTempPath(), "VODKA-fixture-" + Guid.NewGuid().ToString("N"));
+            if (args.Length != 3) throw new ArgumentException("Expected original, target and compiled wizard.");
+            string dir = Path.Combine(Path.GetTempPath(), "VODKA fixture Ω-" + Guid.NewGuid().ToString("N"));
             if (Directory.Exists(dir)) throw new IOException();
             Directory.CreateDirectory(dir);
             var pair = Pair.Open();
@@ -37,14 +48,19 @@ namespace VodkaPatch
             string runtime = Path.Combine(dir, pair.Members[0].Name);
             string launcher = Path.Combine(dir, pair.Members[1].Name);
             string saved = Path.Combine(dir, Engine.Backup, pair.Members[0].Name + ".original");
-            var marker = new[] {"launcher-config.json", "bindings.ini", "save.dat", "cache.bin", "mods.txt", "Uninstall.exe"};
+            var marker = new[] {".vodka-wizard-fixture", "launcher-config.json", "bindings.ini", "save.dat", "cache.bin", "mods.txt", "Uninstall.exe"};
             Action check = () => Verify(marker.All(k => File.ReadAllText(Path.Combine(dir, k)) == "preserve " + k)
                 && !Directory.EnumerateFiles(dir, "*.tmp", SearchOption.AllDirectories).Any(), "unrelated files and cleanup");
             Action<int> ignore = n => {};
             Action update = () => engine.Run(State.Original, true, ignore);
             Action undo = () => engine.Run(State.Updated, false, ignore);
+            Func<string, int> probe = op => Helper.Run(new[] { op, dir });
+            Func<string, int> wizard = op => Wizard(args[2], dir, op, dir);
             try
             {
+                Verify(probe("--inspect") == 10, "probe missing");
+                Verify(Helper.Run(new[] { "--update", "." }) == 20, "relative path rejected");
+                Verify(Wizard(args[2], dir, "--update", dir) == 20, "unmarked directory rejected");
                 foreach (var k in marker) File.WriteAllText(Path.Combine(dir, k), "preserve " + k);
                 Fails(() => engine.Inspect(), "missing pair");
                 foreach (var k in pair.Members) File.Copy(Path.Combine(args[0], k.Name), Path.Combine(dir, k.Name));
@@ -58,14 +74,19 @@ namespace VodkaPatch
                 broken[broken.Length - 1] ^= 1;
                 File.WriteAllBytes(runtime, broken);
                 Fails(update, "wrong version with same size");
-                Window.Probe(dir, null, Verify, false);
+                Verify(probe("--inspect") == 10, "unsupported pair");
+                Verify(wizard("--update") != 0, "wizard rejects unknown files");
                 Verify(File.ReadAllBytes(runtime).SequenceEqual(broken), "unknown file retained");
                 File.WriteAllBytes(runtime, stock);
                 var elapsed = Stopwatch.StartNew();
                 update();
                 Console.WriteLine("Update applied and verified in {0:F2} s", elapsed.Elapsed.TotalSeconds);
                 Verify(engine.Inspect() == State.Updated, "target");
-                Window.Probe(dir, State.Updated, Verify, false);
+                Verify(probe("--inspect") == 31, "probe target");
+                Verify(probe("--update") == 21, "no double update");
+                Verify(probe("--recover") == 21, "no unexpected restore");
+                Verify(wizard("--update") != 0, "wizard cannot silently downgrade");
+                Verify(engine.Inspect() == State.Updated, "same-version wizard leaves target intact");
                 foreach (var item in pair.Members)
                 {
                     Verify(File.ReadAllBytes(Path.Combine(dir, item.Name)).SequenceEqual(
@@ -82,9 +103,19 @@ namespace VodkaPatch
                 File.WriteAllBytes(saved, stock);
                 undo();
                 Verify(engine.Inspect() == State.Original, "restored source");
-                Window.Probe(dir, State.Original, Verify, true);
+                Verify(probe("--inspect") == 30, "probe stock");
+                Verify(probe("--restore") == 21, "restore rejected on stock");
+                Verify(probe("--resume") == 21, "resume rejected on stock");
+                Verify(probe("--other") == 20, "unknown action rejected");
+                Verify(Wizard(args[2], dir, "--update", dir + "other") == 20, "silent path mismatch");
+                Verify(wizard("--other") == 20, "wizard rejects unknown action");
+                Verify(engine.Inspect() == State.Original, "no write on rejection");
+                Verify(wizard("--update") == 0, "wizard installed");
+                foreach (var item in pair.Members)
+                    Verify(File.ReadAllBytes(Path.Combine(dir, item.Name)).SequenceEqual(
+                        File.ReadAllBytes(Path.Combine(args[1], item.Name))), "wizard exact target files");
                 Verify(engine.Inspect() == State.Updated, "UI installed both files");
-                undo();
+                Verify(wizard("--restore") == 0 && engine.Inspect() == State.Original, "wizard restored");
                 check();
                 foreach (int step in new[] { 35, 75, 90 })
                 {
@@ -96,8 +127,9 @@ namespace VodkaPatch
                 }
                 File.WriteAllBytes(runtime, File.ReadAllBytes(Path.Combine(args[1], "vodka.exe")));
                 Verify(engine.Inspect() == State.Incomplete, "interrupted pair detected");
-                Window.Probe(dir, State.Incomplete, Verify, false);
-                engine.Run(State.Incomplete, true, ignore);
+                Verify(probe("--inspect") == 32, "probe interrupted pair");
+                Verify(probe("--update") == 21, "require resume");
+                Verify(wizard("--resume") == 0, "wizard resumed");
                 Verify(engine.Inspect() == State.Updated, "resume");
                 Fails(() => engine.Run(State.Updated, false, n => {
                     if (n == 75) throw new IOException("Injected rollback interruption");
@@ -116,14 +148,15 @@ namespace VodkaPatch
                 };
                 Fails(update, "interrupted ReplaceFile");
                 Verify(engine.Inspect() == State.Recovery, "verified recovery marker");
-                Window.Probe(dir, State.Recovery, Verify, false);
+                Verify(probe("--inspect") == 33, "probe recovery");
+                Verify(probe("--update") == 21, "require recovery");
                 string receipt = Path.Combine(dir, Engine.Backup, "vodka.exe.pending");
                 string content = File.ReadAllText(receipt);
                 File.WriteAllText(receipt, content + "x");
                 Fails(() => engine.Inspect(), "invalid recovery record");
                 File.WriteAllText(receipt, content);
                 Fails(() => engine.Run(State.Recovery, true, ignore), "recovery cannot install");
-                engine.Run(State.Recovery, false, ignore);
+                Verify(wizard("--recover") == 0, "wizard recovered missing file");
                 Verify(engine.Inspect() == State.Original && File.ReadAllBytes(displaced).SequenceEqual(stock),
                     "restored missing file and kept displaced copy");
                 File.Delete(displaced);
