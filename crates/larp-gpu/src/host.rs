@@ -28488,26 +28488,33 @@ mod fed_prelude_tests {
         const CHILD: &str = "VODKA_TEST_SNAPSHOT_REPAIRS_CHILD";
         const DONE: &str = "isolated mixed snapshot replay complete";
         if std::env::var_os(CHILD).is_none() {
-            let child = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact", "host::fed_prelude_tests::warp_checks_mixed_snapshot_repairs_and_replay",
-                    "--ignored", "--nocapture", "--test-threads=1",
-                ])
-                .env(CHILD, "1")
-                .env("LARP_ASYNC_COMPUTE", "1")
-                .env("LARP_RT", "hardware")
-                .env("LARP_NO_MODS", "1")
-                .env("LARP_SNAPSHOT_SCATTER", "mixed")
-                .env_remove("LARP_SNAPSHOT_WIPE")
-                .env_remove("LARP_ONE_QUEUE")
-                .env_remove("VODKA_TEST_JOINT")
-                .output()
-                .expect("launch WARP worker");
-            let messages = String::from_utf8_lossy(&child.stderr);
-            assert!(child.status.success() && messages.lines().any(|s| s == DONE), "{} {messages}", child.status);
-            eprintln!("WARP verified mixed snapshot repairs with replay on both queues");
+            for mode in ["mixed", "chunks"] {
+                let child = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact", "host::fed_prelude_tests::warp_checks_mixed_snapshot_repairs_and_replay",
+                        "--ignored", "--nocapture", "--test-threads=1",
+                    ])
+                    .env(CHILD, mode)
+                    .env("LARP_ASYNC_COMPUTE", "1")
+                    .env("LARP_RT", "hardware")
+                    .env("LARP_NO_MODS", "1")
+                    .env("LARP_SNAPSHOT_SCATTER", mode)
+                    .env_remove("LARP_SNAPSHOT_WIPE")
+                    .env_remove("LARP_ONE_QUEUE")
+                    .env_remove("VODKA_TEST_JOINT")
+                    .output()
+                    .expect("launch WARP worker");
+                let messages = String::from_utf8_lossy(&child.stderr);
+                assert!(child.status.success() && messages.lines().any(|s| s == DONE), "{mode} {} {messages}", child.status);
+            }
+            eprintln!("WARP verified mixed and compact snapshots with replay on both queues");
             return;
         }
+        let compact = match std::env::var(CHILD).as_deref() {
+            Ok("chunks") => true,
+            Ok("mixed") => false,
+            _ => panic!("unexpected replay mode"),
+        };
         let host = initialize_once(&HOST, || create(HostUse::ShaderPreparation, warp)).unwrap();
         let shadow = crate::shadow::Shadow::fed_for_test(0x10000, 512);
         let mut clean: Vec<_> = (0..64u64).map(|i| (4 + 4 * i, 20u64, 256u64)).collect();
@@ -28524,8 +28531,23 @@ mod fed_prelude_tests {
             check_replay::<32768>(host, &shadow, compute, &clean, true);
             check_replay::<32768>(host, &shadow, compute, &mixed, true);
             check_replay::<32768>(host, &shadow, compute, &fallback, false);
+            if compact {
+                let mut expanded = clean.clone();
+                expanded[2] = (0, 512, 2048);
+                expanded[25] = (252, 260, 512);
+                expanded[38] = (48, 264, 512);
+                expanded[39] = (32, 268, 512);
+                check_replay::<32768>(host, &shadow, compute, &expanded, true);
+                expanded[63] = (499, 13, 1280);
+                check_replay::<32768>(host, &shadow, compute, &expanded, true);
+                // This expansion would exceed the limit, so use the
+                // wide repair table while keeping the same exact copy.
+                expanded[2] = (0, 512, 9216);
+                check_replay::<32768>(host, &shadow, compute, &expanded, true);
+            }
         }
-        assert_eq!(fedscatter::repaired_payloads(), 8);
+        assert_eq!(fedscatter::repaired_payloads(), if compact { 12 } else { 8 });
+        assert_eq!(fedscatter::chunk_dispatches(), if compact { 8 } else { 0 });
         eprintln!("{DONE}");
     }
 

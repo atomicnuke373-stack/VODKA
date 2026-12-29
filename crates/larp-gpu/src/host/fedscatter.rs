@@ -16,6 +16,8 @@ use super::*;
 mod packed;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod mixed;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod chunks;
 
 const SCATTER_HLSL: &str = r#"
 cbuffer Params : register(b0) { uint first; };
@@ -65,6 +67,8 @@ pub(super) struct Table {
     shader: &'static Shader,
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     repairs: mixed::Repairs,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
+    previous: u32,
 }
 
 struct Shader {
@@ -108,7 +112,14 @@ impl Shader {
     fn new(host: &Host) -> windows::core::Result<Self> {
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         {
-            let mode = packed::requested();
+            // Prepare the wide fallback independently of the short shader.
+            let mode = match packed::requested() {
+                packed::Mode::Chunks => {
+                    let _ = chunks::shader(host);
+                    packed::Mode::Mixed
+                }
+                other => other,
+            };
             if mode != packed::Mode::Original {
                 match packed::build(&host.device, mode) {
                     Ok(shader) => return Ok(shader),
@@ -179,12 +190,17 @@ fn entry(copy: &FedSnapshot) -> Option<[u32; 4]> {
 
 /// The dispatches for `copies`, or `None` if they are to be copied.
 fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
+    plan_with(copies, |_, _| {})
+}
+
+fn plan_with(copies: &[FedSnapshot], mut observe: impl FnMut(&FedSnapshot, u32)) -> Option<Runs> {
     if copies.len() < LEAST {
         return None;
     }
     let mut runs = Runs::new();
     for (i, copy) in copies.iter().enumerate() {
-        let _words = entry(copy)?[3];
+        let words = entry(copy)?[3];
+        observe(copy, words);
         let src = (copy.copy_len != 0).then_some(copy.src_idx);
         if let Some(run) = runs.last_mut()
             && run.slab == copy.slab_idx
@@ -194,7 +210,7 @@ fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
             run.src = run.src.or(src);
             run.count += 1;
             #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-            run.extent.include(_words);
+            run.extent.include(words);
             continue;
         }
         if runs.len() == MOST_RUNS {
@@ -203,7 +219,7 @@ fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
         runs.push(Run {
             src, slab: copy.slab_idx, first: u32::try_from(i).ok()?, count: 1,
             #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-            extent: packed::Extent::new(_words),
+            extent: packed::Extent::new(words),
         });
     }
     Some(runs)
@@ -217,10 +233,11 @@ pub(super) fn table(list: &HostList, batch: &FedSnapshots) -> Option<Table> {
     }
     let table = make(list, batch);
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
-    if packed::requested() != packed::Mode::Original
-        && table.as_ref().is_none_or(|t| t.shader.mode == packed::Mode::Original)
     {
-        crate::trial_counts::SS_FALLBACK.add(1);
+        let requested = packed::requested();
+        if requested != packed::Mode::Original && table.as_ref().is_none_or(|t| t.shader.mode != requested) {
+            crate::trial_counts::SS_FALLBACK.add(1);
+        }
     }
     count(table.is_some());
     table
@@ -242,15 +259,38 @@ fn make(list: &HostList, batch: &FedSnapshots) -> Option<Table> {
     #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
     let runs = plan(copies)?;
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    let (runs, repairs) = match plan(copies) {
-        Some(runs) => (runs, mixed::Repairs::default()),
-        None if packed::requested() == packed::Mode::Mixed => mixed::plan(batch)?,
-        None => return None,
+    let (runs, repairs, compact) = match packed::requested() {
+        packed::Mode::Chunks => chunks::plan(batch)?,
+        mode => match plan(copies) {
+            Some(runs) => (runs, mixed::Repairs::default(), None),
+            None if mode == packed::Mode::Mixed => {
+                let (runs, repairs) = mixed::plan(batch)?;
+                (runs, repairs, None)
+            }
+            None => return None,
+        },
     };
-    let shader = shader(host()?)?;
+    let device = host()?;
+    let shader = shader(device)?;
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     if repairs.active() && shader.mode != packed::Mode::Mixed {
         return None;
+    }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if let Some(short) = compact
+        && shader.mode == packed::Mode::Mixed
+        && let Some(program) = chunks::shader(device)
+        && let Some(gpu) = chunks::upload(list, batch, &repairs, &short)
+    {
+        let mut runs = runs;
+        #[cfg(feature = "diagnostics")]
+        let previous = packed::mixed_groups(&runs[0]);
+        runs[0] = short;
+        return Some(Table {
+            gpu, runs, shader: program, repairs,
+            #[cfg(feature = "diagnostics")]
+            previous,
+        });
     }
     let (gpu, data) = list.scratch(copies.len() as u64 * 16)?;
     let data = data.cast::<[u32; 4]>();
@@ -267,6 +307,8 @@ fn make(list: &HostList, batch: &FedSnapshots) -> Option<Table> {
         gpu, runs, shader,
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         repairs,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
+        previous: 0,
     })
 }
 
@@ -301,7 +343,21 @@ impl Table {
             }
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
-        mixed::recorded(self.shader.mode, &self.repairs, self.runs.len(), &batch.copies);
+        {
+            mixed::recorded(self.shader.mode, &self.repairs, self.runs.len(), &batch.copies);
+            if self.shader.mode == packed::Mode::Chunks {
+                use crate::trial_counts as c;
+                let pieces = self.runs[0].count;
+                c::SS_CHUNK_SLOTS.add(batch.copies.len() as u64);
+                c::SS_CHUNK_ENTRIES.add(u64::from(pieces));
+                c::SS_CHUNK_GROUPS.add(u64::from(pieces.div_ceil(4)));
+                c::SS_PREVIOUS_GROUPS.add(u64::from(self.previous));
+            }
+        }
+        #[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+        if self.shader.mode == packed::Mode::Chunks {
+            chunks::DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -353,4 +409,9 @@ mod tests {
 #[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
 pub(super) fn repaired_payloads() -> u64 {
     mixed::COPIED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+pub(super) fn chunk_dispatches() -> u64 {
+    chunks::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
 }

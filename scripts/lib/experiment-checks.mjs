@@ -332,6 +332,8 @@ const nodeSuites = [
         "v13 rejects earlier discrepancies and mixed missing or decreasing repair data",
         "v14 preserves worker activity and independent first-use observations",
         "v14 rejects mismatch evidence, malformed counters and mixed formats",
+        "v15 tracks compact table work separately from wide fallback and bytes",
+        "v15 refuses incomplete, inconsistent or mixed counter records",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -673,6 +675,11 @@ const snapshotChecks = [
         "shapes_keep_partial_groups_and_the_maximum_table_address",
         "every_stripe_and_lane_own_each_word_exactly_once",
     ]),
+    ...names("host::fedscatter::chunks::tests", [
+        "short_tables_require_one_valid_run_and_both_expansion_limits",
+        "compact_rows_round_trip_payloads_and_never_advance_into_padding",
+        "malformed_short_table_never_claims_success",
+    ]),
     ...names("host::fedscatter::mixed::tests", [
         "only_rare_exceptions_in_a_long_run_can_replace_the_copy_fallback",
         "invalid_offsets_overflow_overlaps_and_unknown_sources_use_the_original_fallback",
@@ -684,7 +691,7 @@ const snapshotChecks = [
 const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
 const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for six paths";
 const repairReadback = "host::fed_prelude_tests::warp_checks_mixed_snapshot_repairs_and_replay";
-const repairMarker = "WARP verified mixed snapshot repairs with replay on both queues";
+const repairMarker = "WARP verified mixed and compact snapshots with replay on both queues";
 
 const slotBase = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",

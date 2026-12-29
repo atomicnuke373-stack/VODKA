@@ -133,6 +133,7 @@ pub(super) fn recorded(mode: packed::Mode, repairs: &Repairs, runs: usize, copie
         Mode::Trimmed => c::SS_TRIMMED.add(1),
         Mode::Mixed if repairs.active() => c::SS_MIXED.add(1),
         Mode::Mixed => c::SS_CLEAN.add(1),
+        Mode::Chunks => c::SS_CHUNKS.add(1),
     }
     c::SS_RUNS.add(runs as u64);
     c::SS_SLOTS.add(copies.len() as u64);

@@ -56,7 +56,7 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode { Original, Vector, Pair, Quad, Balanced, Trimmed, Mixed }
+pub(super) enum Mode { Original, Vector, Pair, Quad, Balanced, Trimmed, Mixed, Chunks }
 
 fn select(value: &str, native: bool, unmodified: bool, joint: bool) -> Mode {
     if !native || !unmodified || joint {
@@ -69,6 +69,7 @@ fn select(value: &str, native: bool, unmodified: bool, joint: bool) -> Mode {
         "balanced" => Mode::Balanced,
         "trimmed" => Mode::Trimmed,
         "mixed" => Mode::Mixed,
+        "chunks" => Mode::Chunks,
         _ => Mode::Original,
     }
 }
@@ -80,10 +81,10 @@ pub(super) fn requested() -> Mode {
 
 fn read_request() -> Mode {
     let Ok(value) = std::env::var("LARP_SNAPSHOT_SCATTER") else { return Mode::Original };
-    if value == "mixed" && std::env::var("LARP_RT").as_deref() != Ok("hardware") {
+    if matches!(value.as_str(), "mixed" | "chunks") && std::env::var("LARP_RT").as_deref() != Ok("hardware") {
         return Mode::Original;
     }
-    if !matches!(value.as_str(), "vector" | "pair" | "quad" | "balanced" | "trimmed" | "mixed") {
+    if !matches!(value.as_str(), "vector" | "pair" | "quad" | "balanced" | "trimmed" | "mixed" | "chunks") {
         return Mode::Original;
     }
     select(
@@ -96,7 +97,8 @@ fn read_request() -> Mode {
 
 pub(super) fn build(device: &ID3D12Device, mode: Mode) -> windows::core::Result<Shader> {
     debug_assert_ne!(mode, Mode::Original);
-    let mut shader = Shader::build(device, SOURCE, 4)?;
+    let source = if mode == Mode::Chunks { super::chunks::SOURCE } else { SOURCE };
+    let mut shader = Shader::build(device, source, 4)?;
     shader.mode = mode;
     Ok(shader)
 }
@@ -131,7 +133,7 @@ fn shape(mode: Mode, count: u32, extent: Extent) -> Shape {
         Mode::Original => unreachable!("original shader uses one constant"),
         Mode::Vector => 0,
         Mode::Pair => 1,
-        Mode::Quad => 2,
+        Mode::Quad | Mode::Chunks => 2,
         Mode::Balanced | Mode::Trimmed | Mode::Mixed if count >= 4 && extent.max <= 128 => 2,
         Mode::Balanced | Mode::Trimmed | Mode::Mixed if count >= 2 && extent.max <= 256 => 1,
         Mode::Balanced | Mode::Trimmed | Mode::Mixed => 0,
@@ -153,6 +155,11 @@ fn shape(mode: Mode, count: u32, extent: Extent) -> Shape {
         1
     };
     Shape { log_slots, groups, stripes }
+}
+
+pub(super) fn mixed_groups(run: &Run) -> u32 {
+    let s = shape(Mode::Mixed, run.count, run.extent);
+    s.groups * s.stripes
 }
 
 /// # Safety
@@ -185,7 +192,7 @@ mod tests {
     fn native_snapshot_trials_exclude_previous_and_mixed_choices() {
         for (name, mode) in [
             ("vector", Mode::Vector), ("pair", Mode::Pair), ("quad", Mode::Quad), ("balanced", Mode::Balanced),
-            ("trimmed", Mode::Trimmed), ("mixed", Mode::Mixed),
+            ("trimmed", Mode::Trimmed), ("mixed", Mode::Mixed), ("chunks", Mode::Chunks),
         ] {
             assert_eq!(select(name, true, true, false), mode);
             assert_eq!(select(name, false, true, false), Mode::Original);
@@ -259,7 +266,7 @@ mod tests {
 
     #[test]
     fn shapes_keep_partial_groups_and_the_maximum_table_address() {
-        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced, Mode::Trimmed, Mode::Mixed] {
+        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced, Mode::Trimmed, Mode::Mixed, Mode::Chunks] {
             for n in 1..=MOST_GROUPS {
                 let s = shape(mode, n, Extent::new(64));
                 let slots = 1u32 << s.log_slots;

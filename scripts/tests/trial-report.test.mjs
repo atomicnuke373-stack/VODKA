@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1165,15 +1165,64 @@ test("v14 rejects mismatch evidence, malformed counters and mixed formats", () =
     }
 });
 
+function pieces(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v15 phase=play sample=" + n + " ";
+    return prefix + chunkNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v15 tracks compact table work separately from wide fallback and bytes", () => {
+    const path = "LARP_SNAPSHOT_SCATTER";
+    const high = (1n << 64n) - 1n;
+    const first = { SS_CHUNK_ENTRIES: high - 66n, SS_PREVIOUS_GROUPS: 32, TURN_SPREAD: 2 };
+    const r = read(pieces(1, first) + pieces(2, {
+        ...first, SS_CHUNKS: 1, SS_CHUNK_ENTRIES: high, SS_PREVIOUS_GROUPS: 64,
+        SS_CHUNK_SLOTS: 64, SS_CHUNK_GROUPS: 17, SS_FALLBACK: 3, SS_MIXED: 2, SS_BYTES: 30, TURN_SPREAD: 7,
+    }));
+    assert.equal(r.format, "vodka-trials-v15");
+    assert.equal(r.hardwareVerified, false);
+    assert.equal(r.scored, false);
+    const d = r.afterFirstSample;
+    assert.equal(d.work.filter(k => k === path).length, 1);
+    assert.deepEqual(d.fallback, [path]);
+    assert.deepEqual(d.chunkTables, {
+        batches: "1", slots: "64", entries: "66", groups: "17", previousGroups: "32",
+        tableBytes: "528", previousTableBytes: "1024",
+    });
+    assert.equal(d.snapshotScatter.mixed, "2");
+    assert.equal(d.snapshotScatter.bytes, "30");
+    assert.equal(d.lockTurns.spread, "5");
+    assert.equal(r.cumulative.chunkTables.tableBytes, String(high * 8n));
+    assert.deepEqual(read(pieces(1, { SS_CHUNK_GROUPS: 8 })).cumulative.observed, [path]);
+    assert.deepEqual(read(pieces(1, { SS_CHUNKS: 1 })).cumulative.work, [path]);
+    assert.equal(read(workers(1)).cumulative.chunkTables, undefined);
+});
+
+test("v15 refuses incomplete, inconsistent or mixed counter records", () => {
+    for (const key of [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH"]) {
+        assert.throws(() => read(pieces(1) + pieces(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [pieces(1) + workers(2), workers(1) + pieces(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of chunkNames.slice(workerNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(pieces(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(pieces(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(pieces(1, { [key]: 1 }) + pieces(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...workerNames].sort());
-    assert.ok(src.includes('"VODKA trials v14 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...chunkNames].sort());
+    assert.ok(src.includes('"VODKA trials v15 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v14 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v15 phase=play sample=1 ";
     const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;

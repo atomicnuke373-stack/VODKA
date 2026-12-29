@@ -194,6 +194,11 @@ const workerPaths = [
 ];
 const workerGroups = [...scatterGroups, ...workerPaths];
 export const workerNames = Object.freeze([...scatterNames, ...workerPaths.flatMap(row => row.slice(1).flat())]);
+const chunkTotals = ["SS_CHUNK_SLOTS", "SS_CHUNK_ENTRIES", "SS_CHUNK_GROUPS", "SS_PREVIOUS_GROUPS"];
+const chunkGroups = workerGroups.map(([key, active, other, checks = []]) =>
+    key === "LARP_SNAPSHOT_SCATTER" ? [key, [...active, "SS_CHUNKS"], other, [...checks, ...chunkTotals]]
+        : [key, active, other, checks]);
+export const chunkNames = Object.freeze([...workerNames, "SS_CHUNKS", ...chunkTotals]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -226,6 +231,7 @@ const versions = new Map([
     schema(12, barrierNames, barrierGroups),
     schema(13, scatterNames, scatterGroups),
     schema(14, workerNames, workerGroups),
+    schema(15, chunkNames, chunkGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -481,6 +487,14 @@ function describe(values, { revision, fields, definitions }) {
         report.lockTurns = {
             handoff: counts.TURN_HANDOFF, wide: counts.TURN_WIDE, spread: counts.TURN_SPREAD,
             original: counts.TURN_ORIGINAL, release: counts.TURN_RELEASE,
+        };
+    }
+    if (revision >= 15) {
+        // Logical bytes only. Each cumulative field is read independently.
+        report.chunkTables = {
+            batches: counts.SS_CHUNKS, slots: counts.SS_CHUNK_SLOTS, entries: counts.SS_CHUNK_ENTRIES,
+            groups: counts.SS_CHUNK_GROUPS, previousGroups: counts.SS_PREVIOUS_GROUPS,
+            tableBytes: String(values.SS_CHUNK_ENTRIES * 8n), previousTableBytes: String(values.SS_CHUNK_SLOTS * 16n),
         };
     }
     return report;

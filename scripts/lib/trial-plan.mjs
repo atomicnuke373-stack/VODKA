@@ -6,7 +6,7 @@ const settings = new Map([
     ["LARP_COPY_SLAB_SEARCH", ["bound", "rank", "rescue", "join"]],
     ["LARP_COPY_SLAB_BATCH", ["native"]],
     ["LARP_BARRIER_SEARCH", ["combined", "texture", "snapshot"]],
-    ["LARP_SNAPSHOT_SCATTER", ["mixed", "trimmed", "balanced", "quad", "pair", "vector"]],
+    ["LARP_SNAPSHOT_SCATTER", ["chunks", "mixed", "trimmed", "balanced", "quad", "pair", "vector"]],
     ["LARP_DIRECT_SLAB_FIT", ["compact", "index", "join", "hint", "small"]],
     ["LARP_TIGHT_HASH_BUFFERS", ["1"]],
     ["LARP_PIPELINE_BLOB_READ", ["borrow", "reuse", "striped", "combined"]],
@@ -54,11 +54,18 @@ const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_
     "VODKA_TEST_SLAB_INDEX", "VODKA_TEST_NATIVE_BANDS", "VODKA_TEST_UPLOAD_SEARCH",
     "LARP_PSO_PREBIND", "LARP_PSO_BIND_TRACE_US", "LARP_THIN_TRACE_MS"];
 
+// Preserve the initial settings of the earlier four comparisons.
+function initial(key, complete) {
+    if (key === "LARP_SNAPSHOT_SCATTER" && !complete) return "mixed";
+    return settings.get(key)[0];
+}
+
 // A protected scan is required by merge_ranges::mode. Compare slots
 // against fenced so both process the same merged results. Keep the
 // handoff override present. Its presence is part of the warm identity.
-function alternatives(key) {
-    const values = settings.get(key).slice(1);
+function alternatives(key, complete) {
+    const start = initial(key, complete);
+    const values = settings.get(key).filter(v => v !== start);
     return key === "LARP_SNAPSHOT_SCAN" || key === handoff ? values : ["omit", ...values];
 }
 const sets = ["control", "combined", "scatter-control", "scatter-combined",
@@ -77,15 +84,15 @@ export function trialPlan(name) {
     const useDirect = complete || base.startsWith("direct-");
     const flags = new Map();
     if (grouped) {
-        for (const [flag, values] of settings) {
+        for (const flag of settings.keys()) {
             if ((flag === scatter && !useScatter) || (flag === placement && !useDirect)) continue;
             if (!complete && workers.has(flag)) continue;
-            flags.set(flag, values[0]);
+            flags.set(flag, initial(flag, complete));
         }
     }
     if (key !== undefined) {
         if (!flags.has(key)) throw new PlanError("The factor is outside this comparison.");
-        if (!alternatives(key).includes(value)) throw new PlanError("Choose a listed alternative. Preserve the protected scan and handoff override.");
+        if (!alternatives(key, complete).includes(value)) throw new PlanError("Choose a listed alternative. Preserve the protected scan and handoff override.");
         if (value === "omit") flags.delete(key);
         else flags.set(key, value);
     }
@@ -102,7 +109,7 @@ export function trialPlan(name) {
     // Leave worker counts, cache and codec settings identical.
     const matched = key === undefined && grouped ? base.replace(/combined$/, "control") : base;
     const choices = grouped && key === undefined ? Object.fromEntries(
-        [...flags.keys()].map(k => [k, alternatives(k)])
+        [...flags.keys()].map(k => [k, alternatives(k, complete)])
     ) : {};
     return {
         name, matched, scored: false, hardwareVerified: false,
@@ -136,7 +143,7 @@ const programs = new Map([
     [placement, { index: "DS_INDEX", join: "DS_JOIN", hint: "DS_HINT", compact: "DS_COMPACT", small: "DS_SMALL" }],
     ["LARP_BARRIER_SEARCH", { texture: "BS_TEXTURE", snapshot: "BS_SNAPSHOT", combined: "BS_COMBINED" }],
     ["LARP_SNAPSHOT_SCATTER", { vector: "SS_VECTOR", pair: "SS_PAIR", quad: "SS_QUAD", balanced: "SS_BALANCED",
-        trimmed: "SS_TRIMMED", mixed: "SS_MIXED" }],
+        trimmed: "SS_TRIMMED", mixed: "SS_MIXED", chunks: "SS_CHUNKS" }],
     [handoff, { "0": "TURN_ORIGINAL", "1": "TURN_HANDOFF", wide: "TURN_WIDE", spread: "TURN_SPREAD" }],
 ]);
 
@@ -193,8 +200,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v14" || report.phase !== "play") {
-        throw new PlanError("Use a v14 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v15" || report.phase !== "play") {
+        throw new PlanError("Use a v15 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.
