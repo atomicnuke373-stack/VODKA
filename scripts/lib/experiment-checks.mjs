@@ -353,6 +353,8 @@ const nodeSuites = [
         "v23 rejects any mip footprint mismatch and refuses mixed or damaged samples",
         "v24 reports retained record work separately from footprint queries",
         "v24 rejects a readback record mismatch and refuses mixed or damaged samples",
+        "v25 separates command reuse from texture group shape",
+        "v25 rejects a broken constant replay and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -372,6 +374,7 @@ const nodeSuites = [
         "compaction coverage requires an indexed or repeated lookup",
         "mip coverage distinguishes layer reuse from exact worker hits",
         "readback coverage requires a compact record or an active search or reuse path",
+        "detile writes keep older shape comparisons and separate actual reductions",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -908,6 +911,19 @@ const recordTrial = [
     ]),
 ];
 
+const detileTrial = [
+    ...core.filter(n => n.startsWith("detile_gpu::")),
+    ...names("detile_gpu::commands::tests", [
+        "opt_in_requires_unmodified_native_hardware",
+        "new_waves_and_rebinds_restore_every_word",
+        "integer_ranges_have_exact_inclusive_edges_across_all_groups",
+        "no_missing_or_out_of_range_update_is_accepted",
+        "mixed_sequences_replay_bit_for_bit_without_crossing_bindings",
+    ]),
+];
+const detileWarp = "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte";
+const detileMarker = "detile parity warp=true cases=198 writes=396";
+
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
     "fullest_fit_skips_fragmented_heaps_and_keeps_first_tie",
@@ -1315,8 +1331,7 @@ const warp = [
         "WARP decoder dispatch verified for 992 direct and 352 indirect outputs"],
     ["Texture waits", "residency::tracking::tests::warp_observes_successive_texture_waits_on_two_queues",
         "WARP texture paging verified on two queues with six waits"],
-    ["Texture uploads", "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte",
-        "detile parity warp=true cases=66 writes=132"],
+    ["Texture uploads", detileWarp, detileMarker],
     ["Geometry bounds", geometryTest, geometryMarker],
     ["Compact geometry", "rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs",
         "WARP compact positions verified for four input paths and four reuse policies"],
@@ -1590,6 +1605,9 @@ export function plan() {
         suite("Mip record control", gpu, "continuation", recordControl),
         suite("Mip records", gpu, "compiler-trials", recordTrial),
         suite("Mip record diagnostics", gpu, "compiler-trials,diagnostics", recordTrial),
+        suite("Detile constants", gpu, "compiler-trials", detileTrial),
+        suite("Detile constant diagnostics", gpu, "compiler-trials,diagnostics", detileTrial),
+        suite("Texture upload diagnostics", gpu, "compiler-trials,diagnostics", [detileWarp], detileMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

@@ -33,7 +33,7 @@ const settings = new Map([
     ["LARP_PSO_HOLD_REUSE", ["combined", "paired", "roots", "repeat", "eager"]],
     ["LARP_INFLATE_REUSE", ["both", "entries", "spares", "scratch", "combined"]],
     ["LARP_RESIDENCY_TRACKING", ["combined", "drain", "split", "timeline", "probe"]],
-    ["LARP_DETILE_GROUP", ["format", "tile"]],
+    ["LARP_DETILE_GROUP", ["combined", "format", "tile", "words"]],
     ["LARP_THIN_LARGEST_FIRST", ["reuse", "combined", "lookup", "rank"]],
     ["LARP_CBV_SCRATCH_REUSE", ["index", "index_local", "index_repeat", "window", "window_local", "window_repeat",
         "checked", "local", "repeat", "1"]],
@@ -65,6 +65,7 @@ const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_
 
 // Preserve the initial settings of the earlier four comparisons.
 function initial(key, complete) {
+    if (key === "LARP_DETILE_GROUP" && !complete) return "format";
     if (key === "LARP_SNAPSHOT_SCATTER" && !complete) return "mixed";
     return settings.get(key)[0];
 }
@@ -73,6 +74,7 @@ function initial(key, complete) {
 // against fenced so both process the same merged results. Keep the
 // handoff override present. Its presence is part of the warm identity.
 function alternatives(key, complete) {
+    if (key === "LARP_DETILE_GROUP" && !complete) return ["omit", "tile"];
     const start = initial(key, complete);
     const values = settings.get(key).filter(v => v !== start);
     return key === "LARP_SNAPSHOT_SCAN" || key === handoff ? values : ["omit", ...values];
@@ -186,6 +188,9 @@ function observations(plan, report) {
             seen: expected !== null && recorded.includes(expected),
         });
     }
+    result.detileWork = {
+        tiled: active("TILED_UPLOADS"), skipped: active("DW_SAME"), partial: active("DW_PARTIAL"),
+    };
     result.mipRecordWork = {
         compact: active("MR_DENSE") || active("MR_LISTED"), reuse: active("MR_REUSE"),
         scan: active("MR_ADVANCE"), bands: active("MR_BANDS"),
@@ -244,8 +249,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v24" || report.phase !== "play") {
-        throw new PlanError("Use a v24 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v25" || report.phase !== "play") {
+        throw new PlanError("Use a v25 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

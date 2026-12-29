@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, footprintNames, recordNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, footprintNames, recordNames, commandNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1650,16 +1650,62 @@ test("v24 rejects a readback record mismatch and refuses mixed or damaged sample
     }
 });
 
+function commandSample(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v25 phase=play sample=" + n + " ";
+    return prefix + commandNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v25 separates command reuse from texture group shape", () => {
+    const key = "LARP_DETILE_GROUP";
+    const first = { DW_WORDS: 9007199254740995n, DW_FULL: 3 };
+    const r = read(commandSample(1, first) + commandSample(2, {
+        DW_WORDS: first.DW_WORDS + 71n, DW_SAME: 2, DW_PARTIAL: 1, DW_FULL: 4,
+        TILED_UPLOADS: 1, TILED_ROW_FALLBACK: 2,
+    }));
+    assert.equal(r.format, "vodka-trials-v25");
+    assert.equal(r.scored, false);
+    assert.equal(r.hardwareVerified, false);
+    const d = r.afterFirstSample;
+    assert.deepEqual(d.work, [key]);
+    assert.deepEqual(d.fallback, [key]);
+    assert.deepEqual(d.detileWrites, {
+        skipped: "2", partial: "1", full: "1", savedWords: "71", mismatch: "0",
+    });
+    assert.deepEqual(read(commandSample(1, first)).cumulative.observed, [key]);
+    assert.deepEqual(read(commandSample(1, { DW_WORDS: 1 })).cumulative.work, []);
+    assert.equal(r.cumulative.detileWrites.savedWords, String(first.DW_WORDS + 71n));
+    assert.equal(read(recordSample(1)).cumulative.detileWrites, undefined);
+    assert.deepEqual(read(recordSample(1, { TILED_UPLOADS: 1 })).cumulative.work, [key]);
+});
+
+test("v25 rejects a broken constant replay and refuses mixed or damaged samples", () => {
+    for (const key of [...rejectedBuilds, "DW_MISMATCH", "MR_MISMATCH", "FP_MISMATCH", "CR_MISMATCH", "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"]) {
+        assert.throws(() => read(commandSample(1, { [key]: 1 })), TrialError);
+        assert.throws(() => read(commandSample(1) + commandSample(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [commandSample(1) + recordSample(2), recordSample(1) + commandSample(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of commandNames.slice(recordNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(commandSample(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(commandSample(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(commandSample(1, { [key]: 1 }) + commandSample(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...recordNames].sort());
-    assert.ok(src.includes('"VODKA trials v24 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...commandNames].sort());
+    assert.ok(src.includes('"VODKA trials v25 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v24 phase=play sample=1 ";
-    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "FP_MISMATCH", "MR_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v25 phase=play sample=1 ";
+    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "FP_MISMATCH", "MR_MISMATCH", "DW_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));

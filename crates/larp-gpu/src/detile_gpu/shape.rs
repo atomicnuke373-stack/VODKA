@@ -21,6 +21,10 @@ pub(super) fn requested() -> Shape {
         return Shape::Rows;
     }
     let Ok(value) = std::env::var("LARP_DETILE_GROUP") else { return Shape::Rows };
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if value == "combined" && super::commands::requested() == super::commands::Mode::Combined {
+        return Shape::Format;
+    }
     select(
         Some(&value),
         std::env::var("LARP_NO_MODS").as_deref() == Ok("1"),

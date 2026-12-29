@@ -242,6 +242,12 @@ const recordGroups = [...footprintGroups, ["LARP_MIP_RECORDS", [
 ], [], ["MR_FULL", "MR_BYTES", "MR_SKIPPED", "MR_MISMATCH"]]];
 export const recordNames = Object.freeze([...footprintNames, "MR_DENSE", "MR_LISTED", "MR_REUSE",
     "MR_ADVANCE", "MR_BANDS", "MR_FULL", "MR_BYTES", "MR_SKIPPED", "MR_MISMATCH"]);
+const commandGroups = recordGroups.map(def => def[0] !== "LARP_DETILE_GROUP" ? def : [
+    def[0], [...def[1], "DW_SAME", "DW_PARTIAL"], def[2],
+    [...(def[3] ?? []), "DW_FULL", "DW_WORDS", "DW_MISMATCH"],
+]);
+export const commandNames = Object.freeze([...recordNames,
+    "DW_SAME", "DW_PARTIAL", "DW_FULL", "DW_WORDS", "DW_MISMATCH"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -284,6 +290,7 @@ const versions = new Map([
     schema(22, compactNames, compactGroups),
     schema(23, footprintNames, footprintGroups),
     schema(24, recordNames, recordGroups),
+    schema(25, commandNames, commandGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -615,6 +622,12 @@ function describe(values, { revision, fields, definitions }) {
             savedBytes: counts.MR_BYTES, skipped: counts.MR_SKIPPED, mismatch: counts.MR_MISMATCH,
         };
     }
+    if (revision >= 25) {
+        report.detileWrites = {
+            skipped: counts.DW_SAME, partial: counts.DW_PARTIAL, full: counts.DW_FULL,
+            savedWords: counts.DW_WORDS, mismatch: counts.DW_MISMATCH,
+        };
+    }
     return report;
 }
 
@@ -715,6 +728,9 @@ export function reader() {
         }
         if (valid.has("ZLIB_FAILED") && current.ZLIB_FAILED !== 0n) {
             fail("Late peer destination write failed.");
+        }
+        if (valid.has("DW_MISMATCH") && current.DW_MISMATCH !== 0n) {
+            fail("Detile constant replay failed.");
         }
         if (valid.has("MR_MISMATCH") && current.MR_MISMATCH !== 0n) {
             fail("Mip readback record comparison failed.");

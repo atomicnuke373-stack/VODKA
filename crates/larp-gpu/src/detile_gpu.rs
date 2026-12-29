@@ -10,6 +10,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::hostmem::Pool;
 
 mod shape;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod commands;
 
 const SHADER: &str = r#"
 cbuffer Params : register(b0) {
@@ -426,8 +428,10 @@ fn batch_enabled() -> bool {
     *ON.get_or_init(|| batch_setting(std::env::var("VODKA_BATCH_DETILE").ok().as_deref()))
 }
 
-enum Command<'a, O, D> {
-    Transition(&'a [&'a D], D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
+// Only the arena slice is temporary. Dispatch borrows the original
+// Prepared for the whole wave, never a pointer into temporary storage.
+enum Command<'list, 'a, O, D> {
+    Transition(&'list [&'a D], D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
     BindPass,
     Dispatch(&'a D),
     Copy(&'a O),
@@ -440,7 +444,7 @@ fn schedule_wave<'a, O, D: 'a>(
     batch: bool,
     detile: impl Fn(&'a O) -> Option<&'a D>,
     region: impl Fn(&D) -> (usize, u64, u64),
-    mut emit: impl FnMut(Command<'_, O, D>),
+    mut emit: impl FnMut(Command<'_, 'a, O, D>),
 ) {
     use Command::*;
     let common = D3D12_RESOURCE_STATE_COMMON;
@@ -502,6 +506,19 @@ fn schedule_wave<'a, O, D: 'a>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Wave {
+    batch: bool,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    delta: bool,
+}
+
+#[derive(Default)]
+struct Recorded {
+    #[cfg(all(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
+    words: Vec<(usize, usize)>,
+}
+
 /// Record a destination-compatible wave, returning every arena to COMMON.
 ///
 /// # Safety
@@ -517,8 +534,13 @@ pub(crate) unsafe fn record_wave<'a, O>(
     // Every Prepared already initialized PASS. CPU-only waves must never
     // trigger shader compilation, even when GPU detiling is disabled.
     let pass = PASS.get().and_then(Option::as_ref);
+    let wave = Wave {
+        batch: batch_enabled(),
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        delta: pass.is_some() && ops.len() > 1 && commands::requested() != commands::Mode::Full,
+    };
     // SAFETY: forward the caller's open list, resource holds and copy contract.
-    unsafe { record_wave_with(pass, list, ops, batch_enabled(), detile, copy) };
+    unsafe { record_wave_with(pass, list, ops, wave, detile, copy) };
 }
 
 // SAFETY: same list and resource contract as record_wave. The test supplies
@@ -527,13 +549,17 @@ unsafe fn record_wave_with<'a, O>(
     pass: Option<&Pass>,
     list: &ID3D12GraphicsCommandList,
     ops: &'a [O],
-    batch: bool,
+    wave: Wave,
     detile: impl Fn(&'a O) -> Option<&'a Prepared>,
     mut copy: impl FnMut(&O),
-) {
+) -> Recorded {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mut last: Option<&'a commands::Words> = None;
+    #[cfg(all(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
+    let mut recorded = Recorded::default();
     schedule_wave(
         ops,
-        batch,
+        wave.batch,
         detile,
         |d| (d.output.as_raw() as usize, d.footprint.Offset, d.output_end),
         |command| match command {
@@ -546,6 +572,8 @@ unsafe fn record_wave_with<'a, O>(
                 unsafe { list.ResourceBarrier(&barriers) };
             }
             Command::BindPass => {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                { last = None; }
                 let pass = pass.expect("prepared detile pass");
                 // SAFETY: prepare initialized this pass for the open list's device.
                 unsafe {
@@ -554,20 +582,38 @@ unsafe fn record_wave_with<'a, O>(
                 }
             }
             Command::Dispatch(d) => {
-                // SAFETY: the wave bound the pass and prepare reserved this UAV range.
-                unsafe { dispatch(list, d, pass.expect("bound detile pass").shape) };
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let range = if wave.delta { commands::write(&mut last, &d.params) } else { 0..24 };
+                #[cfg(all(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
+                recorded.words.push((range.start, range.len()));
+                // SAFETY: the wave bound this pass. The slice contains all
+                // submitted words, and prepare reserved the SRV and UAV.
+                unsafe {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    if !range.is_empty() {
+                        let start = range.start as u32;
+                        let words = &d.params[range];
+                        list.SetComputeRoot32BitConstants(0, words.len() as u32, words.as_ptr().cast(), start);
+                    }
+                    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                    list.SetComputeRoot32BitConstants(0, 24, d.params.as_ptr().cast(), 0);
+                    dispatch(list, d, pass.expect("bound detile pass").shape);
+                }
             }
             Command::Copy(op) => copy(op),
         },
     );
+    #[cfg(not(all(test, all(feature = "compiler-trials", not(feature = "continuation")))))]
+    let recorded = Recorded::default();
+    recorded
 }
 
-// SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
+// SAFETY: caller supplies an open list with this pass and its constants set,
+// and keeps the prepared resources alive through execution.
 unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared, shape: shape::Shape) {
     // SAFETY: the list is open, the resources live through the submission, and
     // prepare established row, source, and output bounds.
     unsafe {
-        list.SetComputeRoot32BitConstants(0, 24, prepared.params.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(
             1,
             prepared.raw.GetGPUVirtualAddress() + prepared.raw_at,
@@ -1165,18 +1211,27 @@ mod tests {
             // No scratch resource can leak across device or test boundaries.
             let pool = Mutex::new(ScratchPool::new());
             let mut checked = 0usize;
+            // Same input for the full write, an exact repeat and a
+            // one-word row pitch update at a nonzero destination offset.
+            let variants = if cfg!(all(feature = "compiler-trials", not(feature = "continuation"))) { 3usize } else { 1 };
             let matrix = passes.iter().flat_map(|pass| {
                 cases.into_iter().flat_map(move |case| {
-                    [false, true].map(|batch| (pass, case, batch))
+                    [false, true].into_iter().flat_map(move |batch| {
+                        (0..variants).map(move |variant| (pass, case, batch, variant))
+                    })
                 })
             });
-            for (pass, (width, height, bpe, swizzle, format), batch) in matrix {
+            for (pass, (width, height, bpe, swizzle, format), batch, variant) in matrix {
                 let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, 1);
                 assert!(supports(&layout, 0));
                 let m = &layout.mips[0];
                 let row_bytes = m.width as usize * bpe as usize;
                 let row_pitch = row_bytes.next_multiple_of(256);
                 let output_bytes = row_pitch * m.height as usize;
+                // Grow the second scratch allocation before changing its pitch.
+                // The readback and first negative image use the original layout.
+                let next_pitch = row_pitch + if variant == 2 { 256 } else { 0 };
+                let next_bytes = next_pitch * m.height as usize;
                 let texture_desc = D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                     Width: width as u64,
@@ -1203,6 +1258,8 @@ mod tests {
                     None,
                 );
                 assert_eq!(footprint.Footprint.RowPitch as usize, row_pitch);
+                let mut next_footprint = footprint;
+                next_footprint.Footprint.RowPitch = next_pitch as u32;
                 let texture = resource(
                     &device,
                     D3D12_HEAP_TYPE_DEFAULT,
@@ -1229,7 +1286,7 @@ mod tests {
                     output_buffer_in(&pool, output_bytes as u64, 1, 1, make_output)
                         .expect("first scratch output");
                 let (output, output_at, scratch) =
-                    output_buffer_in(&pool, output_bytes as u64, 1, 1, make_output)
+                    output_buffer_in(&pool, next_bytes as u64, 1, 1, make_output)
                         .expect("scratch output");
                 assert_ne!(output_at, 0, "test a nonzero scratch offset");
                 assert!(Arc::ptr_eq(&first_scratch, &scratch));
@@ -1241,7 +1298,7 @@ mod tests {
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 );
                 let mut tiled = vec![0u8; layout.size as usize];
-                let mut seed = 0x9e37_79b9u32 ^ checked as u32;
+                let mut seed = 0x9e37_79b9u32 ^ (checked / variants) as u32;
                 for byte in &mut tiled {
                     seed ^= seed << 13;
                     seed ^= seed >> 17;
@@ -1256,13 +1313,13 @@ mod tests {
                     raw,
                     raw_at: 0,
                     output,
-                    output_end: output_at + output_bytes as u64,
+                    output_end: output_at + next_bytes as u64,
                     _scratch: scratch,
                     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                         Offset: output_at,
-                        ..footprint
+                        ..next_footprint
                     },
-                    params: parameters(&layout, 0, row_pitch as u32).expect("parameters"),
+                    params: parameters(&layout, 0, next_pitch as u32).expect("parameters"),
                 };
                 let alloc: ID3D12CommandAllocator = device
                     .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
@@ -1296,10 +1353,15 @@ mod tests {
                         ..footprint
                     },
                     raw_at: 0,
-                    params: prepared.params,
+                    params: parameters(&layout, 0, row_pitch as u32).expect("first parameters"),
                 };
                 let wave = [previous, prepared];
-                record_wave_with(Some(pass), &list, &wave, batch, Some, |d| {
+                let policy = Wave {
+                    batch,
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    delta: variant != 0,
+                };
+                let _recorded = record_wave_with(Some(pass), &list, &wave, policy, Some, |d| {
                     if d.footprint.Offset == first_at {
                         list.CopyBufferRegion(
                             &readback,
@@ -1312,6 +1374,11 @@ mod tests {
                     let from = copy_location(&d.output, Some(d.footprint));
                     list.CopyTextureRegion(&texture_location, 0, 0, 0, &from, None);
                 });
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                {
+                    let second = match variant { 0 => (0, 24), 1 => (0, 0), 2 => (2, 1), _ => unreachable!() };
+                    assert_eq!(_recorded.words, [(0, 24), second]);
+                }
                 list.ResourceBarrier(&[crate::host::transition(
                     &texture,
                     D3D12_RESOURCE_STATE_COPY_DEST,
@@ -1342,7 +1409,7 @@ mod tests {
                         });
                         assert_eq!(
                             mismatch, None,
-                            "{width}x{height} {bpe}B {swizzle:?} {:?}, batch={batch}, write {index}, row {y}",
+                            "{width}x{height} {bpe}B {swizzle:?} {:?}, batch={batch}, variant={variant}, write {index}, row {y}",
                             pass.shape
                         );
                     }
@@ -1377,7 +1444,7 @@ mod tests {
                 );
                 messages.ClearStoredMessages();
             }
-            assert_eq!(checked, passes.len() * cases.len() * 2);
+            assert_eq!(checked, passes.len() * cases.len() * 2 * variants);
             eprintln!("detile parity warp={warp} cases={checked} writes={}", checked * 2);
         }
     }

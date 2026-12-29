@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { recordNames, reader } from "../lib/trial-report.mjs";
+import { commandNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = recordNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v24 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = commandNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v25 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
@@ -87,7 +87,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 651);
+    assert.equal(tried, 653);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -229,7 +229,7 @@ test("complete comparisons preserve cache identity and separate work from reques
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v23" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v24" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;
@@ -420,4 +420,28 @@ test("readback coverage requires a compact record or an active search or reuse p
     assert.deepEqual(trialCoverage("complete-control", report(first)).cumulative.otherWork, []);
     assert.deepEqual(trialCoverage("complete-control", report({ MR_ADVANCE: 2 })).cumulative.otherWork, [key]);
     assert.ok(trialCoverage("complete-combined", report(first)).cumulative.observed.includes(key));
+});
+
+test("detile writes keep older shape comparisons and separate actual reductions", () => {
+    const key = "LARP_DETILE_GROUP";
+    for (const name of ["combined", "scatter-combined", "direct-combined", "direct-scatter-combined"]) {
+        const plan = trialPlan(name);
+        assert.equal(plan.timing.set[key], "format");
+        assert.deepEqual(plan.choices[key], ["omit", "tile"]);
+        assert.throws(() => trialPlan(name + "/" + key + "/words"), PlanError);
+    }
+    const arm = trialPlan("complete-combined");
+    assert.equal(arm.timing.set[key], "combined");
+    assert.deepEqual(arm.choices[key], ["omit", "format", "tile", "words"]);
+    assert.ok(trialPlan("complete-control").diagnostics.unset.includes(key));
+    const first = { DW_FULL: 2, DW_WORDS: 29 };
+    const c = trialCoverage("complete-combined", report(first, {
+        ...first, DW_PARTIAL: 1, DW_SAME: 1, TILED_UPLOADS: 2,
+    }));
+    assert.deepEqual(c.cumulative.detileWork, { tiled: true, skipped: true, partial: true });
+    assert.deepEqual(c.afterFirstSample.detileWork, c.cumulative.detileWork);
+    assert.deepEqual(trialCoverage("complete-control", report(first)).cumulative.otherWork, []);
+    assert.deepEqual(trialCoverage("complete-control", report({ DW_PARTIAL: 1 })).cumulative.otherWork, [key]);
+    assert.deepEqual(trialCoverage("complete-combined", report({ TILED_UPLOADS: 2 })).cumulative.detileWork,
+        { tiled: true, skipped: false, partial: false });
 });

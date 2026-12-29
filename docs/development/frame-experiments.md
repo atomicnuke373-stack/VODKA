@@ -388,10 +388,18 @@ Use a native Windows `compiler-trials` build without `continuation`, `LARP_NO_MO
 | Unset or 0 | Original row of 64 compressed blocks |
 | `tile` | 16 × 4 when block height is a multiple of four |
 | `format` | Also use 8 × 8 for 16-byte blocks when block height is a multiple of eight |
+| `words` | Original row shape with changed root constants only |
+| `combined` | Format-dependent shape and changed root constants |
 
 Other heights use a single row through the [linear lane index](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sv-groupindex). This keeps group count at or below the original. Smaller tiles can improve read locality while scattering writes for short elements. A narrower shape is only selected for 16-byte blocks in the format comparison. Smaller group counts and locality estimates do not establish better GPU times.
 
 The process selects one internal compute pass and retains the shape alongside its pipeline. A missing template or a failed trial compilation or pipeline creation leaves the original row pass available. The original CPU fallback remains available if the row pass is unavailable. A readiness log confirms which trial compiled. Verify that eligible uploads occurred before interpreting timings.
+
+The two command options also require `LARP_RT=hardware`. Each wave binds the compute pass and sets all 24 root words on its first dispatch. Until another binding, [D3D12 allows a partial constant update](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-constants-directly-in-the-root-signature). Compare every bit of the parameter array. Skip a write only for exact equality, otherwise send the inclusive range from the first changed word to the last. [Changing a root signature invalidates its bindings](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-a-root-signature). Discard all history at each bind and at the end of the wave, including when waves share a command list. The only operations between dispatches are resource transitions and texture copies.
+
+The parameters stay borrowed from the live upload array. Each dispatch still sets both buffer addresses, even when every constant matches. Never suppress a dispatch, barrier or copy based on the words. A diagnostic build applies the proposed update to a copy of the previous words and checks all 24 results against the prepared constants. A failure forces a full write and invalidates the run.
+
+On the same streaming route compare the ordinary row pass with `words`, and compare `format` with `combined`. Also check a route with frequent format changes. Measure command recording time, GPU time, frame-time tails and memory pressure separately. Fewer writes can still cost more CPU time when values rarely repeat. A shader fallback to rows can still exercise constant updates. Verify both kinds of work independently and preserve unchanged images and motion before considering a default change.
 
 Run `cargo test --locked -p larp-gpu --lib --features compiler-trials detile_gpu` for coverage and mapping checks. Run the ignored `gpu_matches_cpu_detile_byte_for_byte` test alone with the D3D12 debug layer on each target adapter. It explicitly builds all three variants and checks CPU reference bytes, including an odd block height and partial row widths. Check both upload batching modes, memory pressure, the CPU path, a moving-camera streaming route and a stationary negative control.
 
@@ -405,7 +413,7 @@ On a separate Windows machine with [Microsoft WARP](https://learn.microsoft.com/
 cargo test --locked -p larp-gpu --lib --features compiler-trials detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte -- --ignored --exact --test-threads=1 --nocapture
 ```
 
-Require one test passed and `detile parity warp=true cases=66 writes=132`. A missing WARP device, failed shader compile, failed fence or one differing byte fails the test. Zero matching tests is inconclusive. It checks all three passes on eleven layouts through both the ordinary and grouped upload paths. The first scratch write has its own readback and the final texture must match the second write. Row padding is excluded. Each case uses new input bytes to expose stale output.
+Require one test passed and `detile parity warp=true cases=198 writes=396`. A missing WARP device, failed shader compile, failed fence or one differing byte fails the test. Zero matching tests is inconclusive. It checks all three passes on eleven layouts through both the ordinary and grouped upload paths. The first scratch write has its own readback and the final texture must match the second write. Row padding is excluded. For each case, replay the same input with ordinary writes, an exact repeat and a single changed word at slot two. In the third replay, expand the second scratch buffer with [256 additional bytes per row](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_subresource_footprint). Verify its placement and compare the resulting texture to the CPU result. Verify the range emitted for both writes. The ordinary and continuation builds retain their original 66 cases and 132 writes.
 
 Run the separate hardware test with the debug layer enabled on each supported GPU. The software check provides no information about physical adapter frame times, memory pressure or visual parity in motion.
 
