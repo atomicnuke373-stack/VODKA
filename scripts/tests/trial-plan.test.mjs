@@ -2,20 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { footprintNames, reader } from "../lib/trial-report.mjs";
+import { recordNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = footprintNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v23 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = recordNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v24 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
 
 test("scatter has a matched parent and cannot appear in the ordinary copy group", () => {
     const all = comparisons();
-    assert.deepEqual(all.map(p => p.factors), [0, 30, 0, 31, 0, 31, 0, 32, 0, 43]);
+    assert.deepEqual(all.map(p => p.factors), [0, 30, 0, 31, 0, 31, 0, 32, 0, 44]);
     for (const { name, matched } of all) {
         const arm = trialPlan(name);
         const baseline = trialPlan(matched);
@@ -52,6 +52,7 @@ test("scatter has a matched parent and cannot appear in the ordinary copy group"
         assert.equal(arm.timing.set.LARP_TEXTURE_BUDGET_READS, name === "complete-combined" ? "combined" : undefined);
         assert.equal(arm.timing.set.LARP_COMPACT_LOOKUP, name === "complete-combined" ? "combined" : undefined);
         assert.equal(arm.timing.set.LARP_MIP_FOOTPRINTS, name === "complete-combined" ? "combined" : undefined);
+        assert.equal(arm.timing.set.LARP_MIP_RECORDS, name === "complete-combined" ? "combined" : undefined);
         const placed = direct && name.endsWith("combined");
         assert.equal(arm.timing.set.LARP_DIRECT_SLAB_FIT, placed ? "compact" : undefined);
         assert.equal(arm.timing.set.LARP_BARRIER_SEARCH, name.endsWith("combined") ? "combined" : undefined);
@@ -86,7 +87,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 646);
+    assert.equal(tried, 651);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -228,7 +229,7 @@ test("complete comparisons preserve cache identity and separate work from reques
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v22" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v23" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;
@@ -397,5 +398,26 @@ test("mip coverage distinguishes layer reuse from exact worker hits", () => {
     assert.equal(observed.scored, false);
     assert.deepEqual(trialCoverage("complete-control", report(first)).cumulative.otherWork, []);
     assert.deepEqual(trialCoverage("complete-control", report({ FP_LAYER: 2 })).cumulative.otherWork, [key]);
+    assert.ok(trialCoverage("complete-combined", report(first)).cumulative.observed.includes(key));
+});
+
+test("readback coverage requires a compact record or an active search or reuse path", () => {
+    const key = "LARP_MIP_RECORDS";
+    const arm = trialPlan("complete-combined");
+    assert.equal(arm.timing.set[key], "combined");
+    assert.deepEqual(arm.choices[key], ["omit", "compact", "reuse", "scan", "bands"]);
+    assert.equal(trialPlan("complete-control").diagnostics.set[key], undefined);
+    assert.ok(trialPlan("direct-scatter-combined").timing.unset.includes(key));
+    const first = { MR_FULL: 9, MR_BYTES: 45 };
+    const observed = trialCoverage("complete-combined", report(first, {
+        ...first, MR_DENSE: 14, MR_REUSE: 1, MR_BANDS: 42,
+    }));
+    assert.deepEqual(observed.afterFirstSample.mipRecordWork, {
+        compact: true, reuse: true, scan: false, bands: true,
+    });
+    assert.ok(observed.afterFirstSample.familyWork.includes(key));
+    assert.equal(observed.scored, false);
+    assert.deepEqual(trialCoverage("complete-control", report(first)).cumulative.otherWork, []);
+    assert.deepEqual(trialCoverage("complete-control", report({ MR_ADVANCE: 2 })).cumulative.otherWork, [key]);
     assert.ok(trialCoverage("complete-combined", report(first)).cumulative.observed.includes(key));
 });

@@ -237,6 +237,11 @@ const footprintGroups = [...compactGroups, ["LARP_MIP_FOOTPRINTS", ["FP_EXACT", 
     ["FP_DRIVER", "FP_BYPASS", "FP_CHECKED", "FP_UPLOAD", "FP_READ", "FP_MISMATCH"]]];
 export const footprintNames = Object.freeze([...compactNames, "FP_EXACT", "FP_LAYER", "FP_DRIVER",
     "FP_BYPASS", "FP_CHECKED", "FP_UPLOAD", "FP_READ", "FP_MISMATCH"]);
+const recordGroups = [...footprintGroups, ["LARP_MIP_RECORDS", [
+    "MR_DENSE", "MR_LISTED", "MR_REUSE", "MR_ADVANCE", "MR_BANDS",
+], [], ["MR_FULL", "MR_BYTES", "MR_SKIPPED", "MR_MISMATCH"]]];
+export const recordNames = Object.freeze([...footprintNames, "MR_DENSE", "MR_LISTED", "MR_REUSE",
+    "MR_ADVANCE", "MR_BANDS", "MR_FULL", "MR_BYTES", "MR_SKIPPED", "MR_MISMATCH"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -278,6 +283,7 @@ const versions = new Map([
     schema(21, budgetReadNames, budgetReadGroups),
     schema(22, compactNames, compactGroups),
     schema(23, footprintNames, footprintGroups),
+    schema(24, recordNames, recordGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -602,6 +608,13 @@ function describe(values, { revision, fields, definitions }) {
             mismatch: counts.FP_MISMATCH,
         };
     }
+    if (revision >= 24) {
+        report.mipRecords = {
+            dense: counts.MR_DENSE, listed: counts.MR_LISTED, reused: counts.MR_REUSE,
+            advanced: counts.MR_ADVANCE, bands: counts.MR_BANDS, full: counts.MR_FULL,
+            savedBytes: counts.MR_BYTES, skipped: counts.MR_SKIPPED, mismatch: counts.MR_MISMATCH,
+        };
+    }
     return report;
 }
 
@@ -702,6 +715,9 @@ export function reader() {
         }
         if (valid.has("ZLIB_FAILED") && current.ZLIB_FAILED !== 0n) {
             fail("Late peer destination write failed.");
+        }
+        if (valid.has("MR_MISMATCH") && current.MR_MISMATCH !== 0n) {
+            fail("Mip readback record comparison failed.");
         }
         if (valid.has("FP_MISMATCH") && current.FP_MISMATCH !== 0n) {
             fail("Mip footprint comparison failed.");

@@ -18,7 +18,7 @@ function complete(step) {
 
 test("all selectors are literal, bounded, isolated and checked", () => {
     const suites = plan().filter(step => step.kind === "rust");
-    assert.deepEqual(suites.map(s => s.expected.length), [47, 41, 60, 41, 94, 5, 9, 16, 19, 22, 29, 29, 14, 24, 24, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 34, 34, 10, 18, 18, 11, 30, 30, 5, 20, 20, 1, 1, 10, 18, 18, 5, 5, 4, 4, 5, 17, 17, 1, 1, 6, 15, 15, 1, 1, 6, 11, 11, 5, 12, 12, 9, 22, 22, 7, 15, 16, 1, 1, 4, 9, 9, 9, 15, 15, 1, 1, 15, 15, 1, 12, 28, 29, 28, 28, 13, 14, 12, 12, 8, 15, 15, 4, 11, 11, 3, 3, 1, 1, 1, 6, 6, 11, 21, 28, 28, 15, 15, 21, 21, 1, 1, 3, 14, 14, 5, 11, 11, 11, 11, 11, 2, 11, 11, 1, 1, 1, 8, 8, 1, 1, 5, 5, 1, 1, 13, 20, 20, 5, 11, 20, 21, 1, 1]);
+    assert.deepEqual(suites.map(s => s.expected.length), [47, 41, 60, 41, 94, 5, 9, 16, 19, 22, 29, 29, 14, 24, 24, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 34, 34, 10, 18, 18, 11, 30, 30, 5, 20, 20, 1, 1, 10, 18, 18, 5, 5, 4, 4, 5, 17, 17, 1, 1, 6, 15, 15, 1, 1, 6, 11, 11, 5, 12, 12, 9, 22, 22, 7, 15, 16, 1, 1, 4, 9, 9, 9, 15, 15, 1, 1, 15, 15, 1, 12, 28, 29, 28, 28, 13, 14, 12, 12, 8, 15, 15, 4, 11, 11, 3, 3, 1, 1, 1, 6, 6, 11, 21, 28, 28, 15, 15, 21, 21, 1, 1, 3, 14, 14, 5, 11, 11, 11, 11, 11, 2, 11, 11, 1, 1, 1, 8, 8, 1, 1, 5, 5, 1, 1, 13, 20, 20, 5, 11, 20, 21, 1, 1, 18, 27, 27]);
     for (const step of suites) {
         const { args, expected, marker } = step;
         const app = expected.every(n => n.startsWith("evidence::tests::"));
@@ -256,6 +256,11 @@ test("all selectors are literal, bounded, isolated and checked", () => {
     assert.deepEqual(suites[147].expected.slice(0, 20), suites[146].expected);
     assert.ok(suites[148].marker && suites[148].marker === suites[149].marker);
     assert.deepEqual(suites[148].expected, suites[149].expected);
+    assert.ok(suites[150].args.includes("continuation"));
+    assert.ok(suites[151].args.includes("compiler-trials"));
+    assert.ok(suites[152].args.includes("compiler-trials,diagnostics"));
+    assert.deepEqual(suites[151].expected.slice(0, 18), suites[150].expected);
+    assert.deepEqual(suites[151].expected, suites[152].expected);
     assert.equal(suites.filter(s => s.marker).length, 32);
     assert.equal(plan().filter(s => s.kind === "build").length, 3);
 });
@@ -292,7 +297,7 @@ test("reject every interrupted or failed process", () => {
 
 test("Node suites must exercise all tests", () => {
     const steps = plan().filter(s => s.kind === "node");
-    assert.deepEqual(steps.map(s => s.expected.length), [19, 7, 71, 15, 5]);
+    assert.deepEqual(steps.map(s => s.expected.length), [19, 7, 73, 16, 5]);
     function report(names) {
         const results = names.map((name, i) => "ok " + (i + 1) + " - " + name);
         return [...results, "# tests " + names.length, "# pass " + names.length,

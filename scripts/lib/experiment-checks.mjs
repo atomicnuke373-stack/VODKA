@@ -351,6 +351,8 @@ const nodeSuites = [
         "v22 rejects any rank mismatch and refuses mixed or damaged samples",
         "v23 separates mip query misses, checks and both reuse paths",
         "v23 rejects any mip footprint mismatch and refuses mixed or damaged samples",
+        "v24 reports retained record work separately from footprint queries",
+        "v24 rejects a readback record mismatch and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -369,6 +371,7 @@ const nodeSuites = [
         "budget coverage keeps full and pending reads out of shortcut counts",
         "compaction coverage requires an indexed or repeated lookup",
         "mip coverage distinguishes layer reuse from exact worker hits",
+        "readback coverage requires a compact record or an active search or reuse path",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -865,6 +868,45 @@ const mipDiagnostic = [...mipTrial,
 ];
 const mipWarp = "mips::footprints::tests::warp_layouts_preserve_the_driver_answer_for_padded_arrays_and_block_rows";
 const mipMarker = "WARP verified 1200 mip footprint queries including arrays and compressed rows";
+
+const recordControl = [
+    ...names("mips::loaded_tests", [
+        "sent_does_not_block_while_mips_write_lock_is_held",
+        "release_cancels_only_its_own_in_flight_exchange",
+        "sent_drain_race_never_strands_notification",
+        "loaded_detile_parser_defaults_to_worker",
+        "needed_job_is_run_by_the_drain",
+        "claimed_job_bounds_the_drain",
+        "claimed_jobs_share_one_drain_deadline",
+        "pending_cleanup_survives_unwind_and_checks_job_identity",
+        "unused_job_is_not_forced",
+        "no_upload_is_never_ready",
+        "released_handle_job_is_dropped",
+    ]),
+    ...names("mips::row_tests", [
+        "retained_levels_preserve_the_first_copy_and_missing_source_diagnostic",
+        "a_short_placement_keeps_only_the_detiled_level_readable_after_submission_and_compaction",
+        "a_missing_array_slice_rejects_the_whole_level_but_volume_depth_is_one_piece",
+        "compaction_keeps_the_submitted_texture_readable_until_the_copy_is_sent",
+        "an_exchange_without_an_upload_cannot_publish_uninitialized_bytes",
+        "an_object_invalidates_saved_bytes_even_after_release",
+        "an_unknown_handle_reports_its_address_and_reason",
+    ]),
+];
+const recordTrial = [
+    ...recordControl,
+    ...names("mips::records::tests", [
+        "switches_are_explicit_and_independent",
+        "compact_records_are_smaller_and_preserve_all_address_bits",
+        "tight_bytes_match_for_padding_depth_order_and_repeated_ids",
+        "a_hole_rejects_the_entire_request_at_the_first_missing_id",
+        "the_cursor_preserves_the_first_position_in_unordered_and_short_lists",
+        "increasing_queries_skip_only_the_checked_prefix",
+        "contiguous_partial_levels_preserve_shifted_slices_and_empty_levels",
+        "gaps_duplicates_reordering_and_wrapping_slices_keep_the_linear_path",
+        "relocated_offsets_match_for_every_level_of_a_partial_image",
+    ]),
+];
 
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
@@ -1545,6 +1587,9 @@ export function plan() {
         suite("Mip layout diagnostics", gpu, "compiler-trials,diagnostics", mipDiagnostic),
         suite("Mip layout WARP", gpu, "compiler-trials", [mipWarp], mipMarker),
         suite("Mip layout WARP diagnostics", gpu, "compiler-trials,diagnostics", [mipWarp], mipMarker),
+        suite("Mip record control", gpu, "continuation", recordControl),
+        suite("Mip records", gpu, "compiler-trials", recordTrial),
+        suite("Mip record diagnostics", gpu, "compiler-trials,diagnostics", recordTrial),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

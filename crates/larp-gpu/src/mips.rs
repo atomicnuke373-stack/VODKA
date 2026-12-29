@@ -2590,6 +2590,8 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
 
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod footprints;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod records;
 
 type Footprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
 
@@ -2637,12 +2639,23 @@ fn relocated(
     pieces: &[(u32, u32)],
     shift: u32,
 ) -> larp_formats::texture::Layout {
+    relocated_by(layout, slice, offset, len, shift, |id| pieces.contains(&(id, slice)))
+}
+
+fn relocated_by(
+    layout: &larp_formats::texture::Layout,
+    slice: u32,
+    offset: u64,
+    len: u64,
+    shift: u32,
+    mut present: impl FnMut(u32) -> bool,
+) -> larp_formats::texture::Layout {
     let mut r = layout.clone();
     r.slices = 1;
     r.slice_size = len;
     r.size = len;
     for (level, m) in r.mips.iter_mut().enumerate() {
-        m.offset = if pieces.contains(&(level as u32 + shift, slice)) { place(layout, level as u32, slice).0 - offset } else { 0 };
+        m.offset = if present(level as u32 + shift) { place(layout, level as u32, slice).0 - offset } else { 0 };
     }
     r
 }
@@ -2844,13 +2857,26 @@ fn detile(
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
     let mut detile_parts = Vec::new();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mut bands = if !whole && pieces.len() >= 12 {
+        records::Bands::build(&pieces, shift, layout.mips.len(), records::mode())
+    } else {
+        None
+    };
     for these in cpu_parts.chunk_by(|a, b| a.1 == b.1) {
         let slice = these[0].1;
         let moved;
         let (r, in_layout) = if whole {
             (layout, slice)
         } else {
-            moved = relocated(layout, slice, offset, len, &pieces, shift);
+            let ordinary = || relocated(layout, slice, offset, len, &pieces, shift);
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let picked = bands.as_mut().map_or_else(ordinary, |table| {
+                relocated_by(layout, slice, offset, len, shift, |id| table.contains(&pieces, id, slice))
+            });
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let picked = ordinary();
+            moved = picked;
             (&moved, 0)
         };
         let mut cpu_image = None;
@@ -3865,10 +3891,12 @@ impl<T, U> Readback<T, U> {
     /// A CPU image needs every slice of the requested level, whether its
     /// source is upload memory, the original texture or a compacted copy.
     fn for_parts(&self, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)]) -> Result<&Self, u32> {
-        if let Self::Upload(_, Some(ids)) | Self::Card(_, Some(ids)) = self
-            && let Some(&(sub, _)) = parts.iter().find(|p| !ids.contains(&p.0))
-        {
-            return Err(sub);
+        if let Self::Upload(_, Some(ids)) | Self::Card(_, Some(ids)) = self {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let missing = records::missing(ids, parts);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let missing = parts.iter().find(|p| !ids.contains(&p.0)).map(|p| p.0);
+            if let Some(sub) = missing { return Err(sub); }
         }
         Ok(self)
     }
@@ -3932,6 +3960,9 @@ struct Unsent {
     _buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    copies: records::Rows,
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
 // SAFETY: the mapping of a live upload buffer the card only reads; bytes are
@@ -4302,7 +4333,11 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
     }
     let readback = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
         made_ahead(hosted);
-        let upload = Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() };
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let saved = records::Rows::capture(copies, records::mode());
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let saved = copies.clone();
+        let upload = Unsent { _buffer: buffer.clone(), base: d.base, copies: saved };
         Readback::from_upload(upload, copies, hosted.desc())
     } else {
         Readback::Unavailable
@@ -4624,6 +4659,8 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
     // Resolve the opt-in before the handles lock, including on a retry.
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     let layout_mode = footprints::mode();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let record_mode = records::mode();
     enum Got {
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
@@ -4659,13 +4696,21 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
         match l.readback.for_parts(&plan.parts).map_err(missing)? {
             Readback::Upload(u, _) => {
                 // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        return Err(missing(sub));
-                    };
-                    at.push((sub, f));
-                }
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let mut plan = plan;
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let at = u.copies.offsets(&mut plan.parts, record_mode).map_err(missing)?;
+                #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                let at = {
+                    let mut at = Vec::with_capacity(plan.parts.len());
+                    for &(sub, _) in &plan.parts {
+                        let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
+                            return Err(missing(sub));
+                        };
+                        at.push((sub, f));
+                    }
+                    at
+                };
                 // SAFETY: the upload memory's mapping holds each footprint
                 // (the buffer is kept under the lock held here).
                 let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
@@ -5371,7 +5416,7 @@ mod loaded_tests {
 
     fn queued_upload() -> (u64, Arc<Hosted>) {
         let (mut r, _, hosted) = fixture();
-        let upload = Unsent { _buffer: buffer(), base: std::ptr::null(), copies: Vec::new() };
+        let upload = Unsent { _buffer: buffer(), base: std::ptr::null(), copies: Default::default() };
         r.loaded.as_mut().unwrap().readback = Readback::Upload(upload, None);
         let op = Op::Upload { into: hosted.clone(), buffer: buffer(), copies: Vec::new() };
         let (handle, _) = with_mips(|m| insert_loaded(m, r, None, Some(op)));
