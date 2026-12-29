@@ -30,6 +30,8 @@ mod hitch_detail;
 #[cfg(feature = "compiler-trials")]
 mod flow;
 mod sweepfree;
+mod tight_hashes;
+pub(crate) use tight_hashes::committed_buffer_bytes;
 mod vblanks;
 mod fedscatter;
 #[cfg(feature = "compiler-trials")]
@@ -15947,7 +15949,7 @@ impl Host {
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for (shadow, _) in &declared {
             if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(Pool::Copies, crate::shadow::card_hash_bytes(size))?;
+                let before = tight_hashes::buffer(self, crate::shadow::card_hash_bytes(size))?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -24799,6 +24801,11 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer_with_flags(pool, size, D3D12_RESOURCE_FLAG_NONE)
+    }
+
+    #[track_caller]
+    fn uav_buffer_with_flags(&self, pool: Pool, size: u64, extra: D3D12_RESOURCE_FLAGS) -> Option<ID3D12Resource> {
         crate::made::at("card buffer", size);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -24817,7 +24824,7 @@ impl Host {
                 Quality: 0,
             },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | extra,
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;

@@ -11,9 +11,9 @@
 //! write-back heap of `Host::shared_buffer`).
 //!
 //! What is counted, and its bytes:
-//! - A committed resource ([`committed`]): a buffer's width on 64 KiB (the
-//!   step D3D12 places a buffer on), a texture's `GetResourceAllocationInfo`
-//!   size.
+//! - A committed resource ([`committed`]): buffer width rounded to 64 KiB
+//!   or 4 KiB for a tight committed buffer, texture size from
+//!   `GetResourceAllocationInfo`.
 //! - A heap used whole by one maker ([`heap`]): its size. A resource placed
 //!   in it takes nothing more (`Host::uav_buffer_from`).
 //! - A piece of a heap of `crate::heaps`' ([`piece`]): the piece's length,
@@ -400,7 +400,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     // SAFETY: a plain query of a live resource.
     let desc = unsafe { resource.GetDesc() };
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-        desc.Width.next_multiple_of(64 << 10)
+        crate::host::committed_buffer_bytes(desc.Width, desc.Flags)
     } else {
         let Some(host) = crate::host::host() else { return };
         // SAFETY: a plain query on a live device.

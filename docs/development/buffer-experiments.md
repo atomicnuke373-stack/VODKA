@@ -25,3 +25,21 @@ On a dedicated D3D12 adapter run the two ignored tests separately, each in a fre
 Compare the combined candidate and control first. Then alternate rank, bound, rescue and join with the same control to attribute any difference. Include high churn with small resources, a mix of large and small resources, and tight budgets. Record heap creation, committed fallbacks, peak reserved and live bytes, clear volume, allocation time, memory pressure and [frame time tails and visual checks](performance.md). Inspect NVIDIA RTX and AMD RX 6000 or later, including an 8 GB adapter. Separate synthetic traces from timings. A shorter search alone cannot establish a frame rate or memory improvement.
 
 No shader translation, replacement, driver blob or preparation format changes are intended. A rebuilt executable may invalidate startup manifest identity. Keep compatible caches and compare an equally warmed restart. See [cache checks](shader-cache.md).
+
+## Direct3D 12 tight alignment
+
+A separate trial applies [Microsoft's Tight Alignment](https://microsoft.github.io/DirectX-Specs/d3d/D3D12TightPlacedResourceAlignment.html) to the internal committed buffer that tracks changes to a card copy. A 1 MiB copy uses 288 bytes of tracking data. Its nominal buffer charge drops from 64 KiB to 4 KiB if the device accepts the flag. The allocation is still committed and has its original width. These are granularity calculations. Use DXGI samples to assess actual residency and peak VRAM.
+
+The ordinary local copy paths already round their resource widths to 64 KiB in `shadow.rs`. Applying a flag to those padded descriptions alone would save nothing. This experiment never changes their sizes, the title's data, aliases, shared heaps, reserved resources or shader output.
+
+| LARP_TIGHT_HASH_BUFFERS | Behaviour |
+| --- | --- |
+| 0 or unset | Original path |
+| observe | Probe the active device once. Count eligible creations and cumulative potential padding at powers of two while keeping ordinary allocations. |
+| 1 | On a supported native device, try the tight flag when rounding to 4 KiB can reduce padding. |
+
+The continuation build and Wine keep the original path. Require a successful Tier 1 query and confirm the returned width, flags and GPU address alignment. On refusal, stop trying the flag and fall back once if the device is healthy. If it reports removal, suppress subsequent tracking buffer attempts for that device. The existing committed resource accounting uses the returned flags. The projected Windows API uses the SDK's feature value 54 and resource flag 0x400 from [d3d12.h](https://github.com/microsoft/DirectX-Headers/blob/main/include/directx/d3d12.h). No additional runtime files are required by this source change.
+
+Run `cargo test --locked -p larp-gpu --lib host::tight_hashes::tests` with and without the continuation feature. On a supported Windows system, run the ignored `tight_hash_committed_buffer_preserves_every_byte_on_d3d12` test alone with the development switch set to 1. Verify the test process actually loaded a runtime that supports the feature. The test checks flags, GPU addresses and byte-for-byte copies across page boundaries. Separately check normal compute comparison and copy-back, including unchanged and changed pieces. Require identical results, no debug-layer errors and no device removal.
+
+Start with the original control against `bound` plus tight buffers. Separate the two switches and test `rescue` and `join` independently before combining them. Use observe outside scored runs. Record counts of eligible allocations, fallbacks, peak memory, frame time tails and visual checks. An unsupported adapter exercising only the fallback is a compatibility check.
