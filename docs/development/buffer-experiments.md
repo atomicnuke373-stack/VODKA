@@ -63,3 +63,15 @@ Read each `D3D12 device cache snapshot` separately. Pipeline and state objects h
 - The counters can change during a query. Live checkpoints report raw counts only. After preparation workers and canaries drain, require two consistent readings before deriving hits. Suppress nonzero precompiled hits if the default database is absent, since VODKA attaches no explicit database. Empty, changing or inconsistent groups have no derived hit counts. An unsupported interface or unknown result cannot prove a cache miss.
 
 Run `cargo test --locked -p larp-gpu --lib cache_statistics::tests` and repeat with the continuation feature. On a supporting device run `device_cache_query_observes_real_pipeline_creation` alone with `-- --ignored --test-threads=1`. Require positive creation and inspect the preparation and warm-play logs separately. Keep this diagnostic off for performance scoring. This observes cache use and does not supply a Microsoft Advanced Shader Delivery package.
+
+Before interpreting a device test, check the loaded D3D12Core version and adapter for that test process. A library test executable does not inherit the application's Agility SDK exports. A missing interface or native feature in that process leaves the packaged application unverified.
+
+## Batched clears on an isolated copy list
+
+The native [Direct3D 12 asynchronous copy API](https://microsoft.github.io/DirectX-Specs/d3d/D3D12AsyncCommands.html) can record disjoint buffer clears as a single `CopyBufferRegions` call. This trial changes only the existing copy-queue path for pending reusable slab clears. It keeps the same permanent source and byte ranges.
+
+Set `LARP_COPY_SLAB_BATCH=observe` for eligible group counts with ordinary commands. Use `native` for the development trial. Unset it or set 0 for the control. The continuation build, Wine, emulation, failed capability or interface queries, mixed command lists, counts outside 4 to 128, repeated destinations and invalid sizes retain the ordinary path. Graphics-queue preludes are unchanged. An eligibility count is not a speed measurement.
+
+The owning resource tags keep every slot disjoint and pinned. Reject a destination equal to the source. No earlier commands are allowed on the copy list. No later command can be appended. The caller immediately executes this one list in a [separate submission](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-executecommandlists), preserving previous waits, destination lifetimes and the later upload boundary. Do not reuse this helper for dependent or aliasing work.
+
+Run `cargo test --locked -p larp-gpu --lib clear_batch::tests` with and without the continuation feature. On a native supporting device, run the ignored `batched_slab_clears_execute_before_readback_and_leave_a_live_pin_untouched` test alone with the native switch. It seeds a heap, requires one real batched dispatch and checks the cleared slots and a neighbouring live allocation. Check device diagnostics and the fallback on unsupported hardware. Compare copy list counts, command recording time, copy queue time and frame tails in matching scenes. Keep observer runs separate.

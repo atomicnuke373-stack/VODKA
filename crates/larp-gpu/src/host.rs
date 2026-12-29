@@ -25,6 +25,7 @@ use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 pub(crate) mod cache_statistics;
+pub(crate) mod clear_batch;
 mod cardwait;
 mod ending;
 mod hitch_detail;
@@ -14981,13 +14982,19 @@ impl Host {
         }
         // Behind what a prelude wrote to these slots' buffers before.
         self.copies_behind_uploads();
+        let fresh = batch.open.is_none();
         let (_, list) = batch.open.get_or_insert_with(|| {
             self.copy_list().unwrap_or_else(|| fail(format_args!("no list for copy slab clears")))
         });
-        for (dst, len) in &zeros {
-            // SAFETY: the source is permanent. keep_copy retains every
-            // destination through this submission, including abandoned copies.
-            unsafe { list.CopyBufferRegion(dst, 0, source, 0, *len) };
+        // SAFETY: each pending clear owns one disjoint pinned slot. The
+        // source is a separate permanent buffer. Only an empty copy list
+        // can take the new command. flush executes it alone and keep_copy
+        // retains its destinations, including abandoned copies.
+        if !unsafe { clear_batch::record(&self.device, list, fresh, source, &zeros) } {
+            for (dst, len) in &zeros {
+                // SAFETY: same lifetimes, original ordered copy commands.
+                unsafe { list.CopyBufferRegion(dst, 0, source, 0, *len) };
+            }
         }
         batch.zeros = zeros;
         // Overlapping uploads must execute in a later ExecuteCommandLists.

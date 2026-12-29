@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Direct3D12::{
 /// Legacy and system memory heap capacity.
 const HEAP: u64 = 16 << 20;
 /// Maximum size eligible for placement.
-const LARGEST: u64 = 1 << 20;
+pub(crate) const LARGEST: u64 = 1 << 20;
 /// A buffer's placement alignment.
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
@@ -1284,6 +1284,53 @@ mod tests {
     fn joined_slot_clears_both_sides_on_d3d12() {
         assert_eq!(REUSE_SLABS.search, Search::Join);
         verify_zero_fill(true);
+    }
+
+    #[test]
+    #[ignore = "requires native async COPY commands and LARP_COPY_SLAB_BATCH=native, run alone"]
+    fn batched_slab_clears_execute_before_readback_and_leave_a_live_pin_untouched() {
+        use crate::host::clear_batch::{RECORDED, require_native_test_device};
+        use crate::hostmem::Pool;
+        let host = crate::host::host().expect("D3D12 device");
+        require_native_test_device(&host.device);
+        let width = LARGEST / 2;
+        let count = reuse_capacity(crate::cardmem::tight_budget()) / width;
+        let take = || reuse_buffer(width, PoolKind::Uploaded).unwrap();
+        let (upload, data) = host.upload_buffer(Pool::Copies, width).unwrap();
+        let readback = host.read_back_buffer(Pool::Copies, width).unwrap();
+        // SAFETY: the upload remains mapped and is written before the first copy.
+        unsafe { data.write_bytes(0xa5, width as usize) };
+        let check = |resource: &ID3D12Resource, expected: u8| {
+            host.slab_test_copy(resource, &readback, width);
+            let mut data = std::ptr::null_mut();
+            // SAFETY: slab_test_copy has waited for completion of the copy.
+            let matches = unsafe {
+                readback.Map(0, None, Some(&mut data)).unwrap();
+                let ok = std::slice::from_raw_parts(data.cast::<u8>(), width as usize)
+                    .iter().all(|&v| v == expected);
+                readback.Unmap(0, None);
+                ok
+            };
+            assert!(matches, "expected {expected:#x} for every byte");
+        };
+        let (pin, _pin_slot) = take();
+        host.slab_test_copy(&upload, &pin, width);
+        let old: Vec<_> = (1..count).map(|_| take()).collect();
+        for (resource, _) in &old {
+            host.slab_test_copy(&upload, resource, width);
+            check(resource, 0xa5);
+        }
+        assert!(!zeros_waiting());
+        drop(old);
+        let targets: Vec<_> = (1..count).map(|_| take()).collect();
+        assert!(zeros_waiting());
+        let before = RECORDED.load(Relaxed);
+        for (resource, _) in &targets {
+            check(resource, 0);
+        }
+        assert!(!zeros_waiting());
+        assert_eq!(RECORDED.load(Relaxed) - before, 1, "must use one real batched command");
+        check(&pin, 0xa5);
     }
 
     fn verify_zero_fill(join: bool) {
