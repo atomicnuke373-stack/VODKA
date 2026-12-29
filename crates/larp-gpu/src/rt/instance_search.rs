@@ -6,11 +6,15 @@
 use super::{ID3D12Device, INSTANCES, INSTANCES_ROOT, Pass, pass};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Two,
     Three,
     Wide,
+    Pivot,
+    PivotPair,
 }
+
+mod pivots;
 
 fn allowed(rt: Option<&str>, no_mods: Option<&str>, mixed: bool, native: bool) -> bool {
     !mixed && native && rt == Some("hardware") && no_mods == Some("1")
@@ -21,12 +25,32 @@ fn choose(value: Option<&str>) -> Option<Mode> {
         "two" => Some(Mode::Two),
         "three" => Some(Mode::Three),
         "wide" => Some(Mode::Wide),
+        "pivot" => Some(Mode::Pivot),
+        "pivot_pair" => Some(Mode::PivotPair),
         _ => None,
     }
 }
 
 fn requested() -> Option<Mode> {
-    choose(trial_value("LARP_RT_INSTANCE_SEARCH").as_deref())
+    static MODE: std::sync::OnceLock<Option<Mode>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| choose(trial_value("LARP_RT_INSTANCE_SEARCH").as_deref()))
+}
+
+pub(super) fn for_snapshot(table: &[u64], awaited: &[super::Awaited]) -> u64 {
+    if matches!(requested(), Some(Mode::Pivot | Mode::PivotPair)) {
+        pivots::stable(table, awaited)
+    } else {
+        0
+    }
+}
+
+#[inline]
+pub(super) fn constants(installed: Option<Mode>, words: [u32; 4], key: u64) -> [u32; 4] {
+    if matches!(installed, Some(Mode::Pivot | Mode::PivotPair)) {
+        pivots::pack(words, key)
+    } else {
+        words
+    }
 }
 
 pub(super) fn trial_value(key: &str) -> Option<String> {
@@ -72,27 +96,32 @@ fn source(base: &str, mode: Mode) -> Option<String> {
     if !head.ends_with("        uint hi = entries;\n") || tail.contains(LOOP) {
         return None;
     }
-    let limit = match mode {
-        Mode::Two => "2u",
-        Mode::Three => "3u",
-        Mode::Wide => "16u",
+    let (head, limit) = match mode {
+        Mode::Pivot => (pivots::prologue(head)?, None),
+        Mode::PivotPair => (pivots::prologue(head)?, Some("2u")),
+        Mode::Two => (head.to_owned(), Some("2u")),
+        Mode::Three => (head.to_owned(), Some("3u")),
+        Mode::Wide => (head.to_owned(), Some("16u")),
     };
-    let probes = PROBES.replace("LIMIT", limit);
-    Some([head, &probes, LOOP, tail].concat())
+    let mut probes = limit.map(|n| PROBES.replace("LIMIT", n)).unwrap_or_default();
+    if mode == Mode::PivotPair {
+        probes = format!("        if (useKey) {{\n{probes}        }}\n");
+    }
+    Some([head.as_str(), &probes, LOOP, tail].concat())
 }
 
-fn install<T>(mode: Option<Mode>, mut compile: impl FnMut(&str) -> Option<T>) -> Option<T> {
+fn install<T>(mode: Option<Mode>, mut compile: impl FnMut(&str) -> Option<T>) -> Option<(T, Option<Mode>)> {
     if let Some(mode) = mode {
         if let Some(shader) = source(INSTANCES, mode).and_then(|s| compile(&s)) {
-            tracing::info!(?mode, "host ray tracing: paired instance probes enabled");
-            return Some(shader);
+            tracing::info!(?mode, "host ray tracing: instance lookup trial enabled");
+            return Some((shader, Some(mode)));
         }
         tracing::warn!(?mode, "host ray tracing: using original instance lookup");
     }
-    compile(INSTANCES)
+    compile(INSTANCES).map(|shader| (shader, None))
 }
 
-pub(super) fn make(device: &ID3D12Device) -> Option<Pass> {
+pub(super) fn make(device: &ID3D12Device) -> Option<(Pass, Option<Mode>)> {
     install(requested(), |text| pass(device, "instances with their copies", text, &INSTANCES_ROOT))
 }
 
@@ -101,10 +130,11 @@ mod tests {
     use super::*;
 
     const MODES: [Mode; 3] = [Mode::Two, Mode::Three, Mode::Wide];
+    const ALL: [Mode; 5] = [Mode::Two, Mode::Three, Mode::Wide, Mode::Pivot, Mode::PivotPair];
 
     #[test]
     fn only_explicit_native_unmodified_hardware_runs_select_a_variant() {
-        for (token, mode) in ["two", "three", "wide"].into_iter().zip(MODES) {
+        for (token, mode) in ["two", "three", "wide", "pivot", "pivot_pair"].into_iter().zip(ALL) {
             for hardware in [false, true] {
                 for clean in [false, true] {
                     for mixed in [false, true] {
@@ -143,7 +173,7 @@ mod tests {
                 attempts.push(text.to_owned());
                 (text == INSTANCES).then_some(9)
             });
-            assert_eq!(result, Some(9));
+            assert_eq!(result, Some((9, None)));
             assert_eq!(attempts, [candidate.clone(), INSTANCES.to_owned()]);
             assert!(source(&candidate, mode).is_none());
             assert!(source(&format!("{INSTANCES}{LOOP}"), mode).is_none());
@@ -152,11 +182,11 @@ mod tests {
                 calls += 1;
                 assert_eq!(text, candidate);
                 Some(7)
-            }), Some(7));
+            }), Some((7, Some(mode))));
             assert_eq!(calls, 1);
             assert!(install::<()>(Some(mode), |_| None).is_none());
         }
-        assert_eq!(install(None, |s| (s == INSTANCES).then_some(1)), Some(1));
+        assert_eq!(install(None, |s| (s == INSTANCES).then_some(1)), Some((1, None)));
     }
 
     // For a sorted table every possible query is one of n+1 ranks.
@@ -221,6 +251,7 @@ mod tests {
     const POISON: u32 = 0xa5c3_d97e;
 
     struct Case {
+        pivot: u64,
         constants: [u32; 4],
         inputs: [usize; 3],
         outputs: [usize; 3],
@@ -249,7 +280,7 @@ mod tests {
         [x as u32, (x >> 32) as u32]
     }
 
-    fn table(n: usize) -> Vec<u64> {
+    fn table(n: usize) -> (Vec<u64>, u64) {
         let mut keys = (0..n).map(key).collect::<Vec<_>>();
         let pending: Vec<_> = (0..n)
             .filter(|&i| i % 11 == 4 || i % 11 == 5 || (n >= 7 && i < 2))
@@ -260,9 +291,12 @@ mod tests {
                 previous: if entry == 0 { 0 } else { key(entry - 1) },
             })
             .collect();
+        let raw = keys.iter().flat_map(|&k| [k, 0]).collect::<Vec<_>>();
+        let pivot = pivots::stable(&raw, &pending);
         hide_unbuilt(&pending, |_| false, |i, k| keys[i] = k);
         assert!(keys.is_sorted());
-        keys
+        assert!(pivot == 0 || keys[n / 2] == pivot);
+        (keys, pivot)
     }
 
     fn query(t: usize, n: usize) -> u64 {
@@ -295,7 +329,8 @@ mod tests {
             let misses = carve(&mut initial, 1);
             let array = carve(&mut initial, THREADS);
             initial[misses] = 0;
-            for (i, name) in table(n).into_iter().enumerate() {
+            let (keys, pivot) = table(n);
+            for (i, name) in keys.into_iter().enumerate() {
                 let at = names + 4 * i;
                 let gpu = if name == key(i) { 0x18_0000_0100 + 256 * i as u64 } else { 0 };
                 input[at..at + 2].copy_from_slice(&pair(name));
@@ -310,6 +345,7 @@ mod tests {
                 input[at + 14..at + 16].copy_from_slice(&pair(query(t, n)));
             }
             cases.push(Case {
+                pivot,
                 constants: [COUNT as u32, n as u32, 4 * bias as u32, 0],
                 inputs: [src, names, copies],
                 outputs: [out, misses, array],
@@ -358,6 +394,8 @@ mod tests {
         let f = fixture();
         let mut biases = 0;
         assert_eq!(f.cases.len(), 26);
+        assert!(f.cases.iter().any(|c| c.pivot != 0 && c.constants[1] > 4096));
+        assert!(f.cases.iter().any(|c| c.pivot == 0 && c.constants[1] >= 7));
         for case in &f.cases {
             let [dst, count, array] = case.outputs;
             let n = case.constants[1] as usize;
@@ -385,6 +423,7 @@ mod tests {
     #[test]
     #[ignore = "explicit WARP compute readback on Windows"]
     fn warp_verifies_the_instance_lookup_and_every_output_word() {
+        use super::super::input_writes;
         use crate::device_test::{submit, warp, warp_heap_buffer};
         use crate::host::transition;
         use windows::Win32::Graphics::Direct3D12::*;
@@ -412,7 +451,10 @@ mod tests {
             };
             let initial = upload(&f.initial);
             let input = upload(&f.input);
-            for mode in std::iter::once(None).chain(MODES.map(Some)) {
+            let paths = std::iter::once((None, false))
+                .chain(ALL.map(|mode| (Some(mode), false)))
+                .chain([(Some(Mode::Pivot), true), (Some(Mode::PivotPair), true)]);
+            for (mode, partial) in paths {
                 let text = match mode {
                     Some(m) => source(INSTANCES, m).unwrap(),
                     None => INSTANCES.to_owned(),
@@ -434,9 +476,15 @@ mod tests {
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )]);
                 list.SetComputeRootSignature(&shader.root);
+                let mut patches = partial.then(|| input_writes::test_span::<4>(input_writes::Pass::Instances));
                 for case in &f.cases {
-                    list.SetComputeRoot32BitConstants(0, 4, case.constants.as_ptr().cast(), 0);
-                    for (i, at) in case.inputs.into_iter().enumerate() {
+                    let words = constants(mode, case.constants, case.pivot);
+                    let src = input.GetGPUVirtualAddress() + 4 * case.inputs[0] as u64;
+                    if !input_writes::bind(&mut patches, &list, src, words) {
+                        list.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+                        list.SetComputeRootShaderResourceView(1, src);
+                    }
+                    for (i, at) in case.inputs.into_iter().enumerate().skip(1) {
                         let addr = input.GetGPUVirtualAddress() + 4 * at as u64;
                         list.SetComputeRootShaderResourceView(1 + i as u32, addr);
                     }
@@ -462,9 +510,9 @@ mod tests {
                 let actual = std::slice::from_raw_parts(ptr.cast::<u32>(), f.expected.len());
                 let first = actual.iter().zip(&f.expected).position(|(a, b)| a != b);
                 readback.Unmap(0, None);
-                assert_eq!(first, None, "unexpected instance word in {mode:?}");
+                assert_eq!(first, None, "unexpected instance word in {mode:?} with partial={partial}");
             }
         }
-        eprintln!("WARP instance conversion verified for 26 tables and four search paths");
+        eprintln!("WARP instance conversion verified for 26 tables, six search paths and two partial root update checks");
     }
 }

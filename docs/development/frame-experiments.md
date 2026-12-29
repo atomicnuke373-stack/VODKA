@@ -486,20 +486,40 @@ This measures the streaming request. It cannot verify the texture actually shown
 
 During top-level construction, the conversion shader maps each named bottom-level structure to its current GPU address and position offset. The normal shader uses a binary search. Each new address depends on the preceding read. On an unmodified Windows hardware RT trial, `LARP_RT_INSTANCE_SEARCH` can ask for the midpoint and both possible next probes together. Strict comparison preserves the first occurrence of a key when the submission path hides pending builds by repeating an earlier key.
 
-| Value | Additional probes |
+| Value | First steps of each lookup |
 | --- | --- |
 | Unset | Original binary search |
 | `two` | Pair the first four binary steps in two rounds |
 | `three` | Pair the first six steps in three rounds |
 | `wide` | Pair steps whenever both children are in bounds, up to sixteen rounds |
+| `pivot` | Supply a stable midpoint from the CPU, then continue the ordinary search |
+| `pivot_pair` | Supply the stable midpoint, then pair up to two rounds |
 
-Each round needs three valid entries. The original loop handles the remainder, including empty tables. The shorter chain costs one extra key read per pair. Limit the pairs near the top to share more of those reads between nearby lanes. The actual balance depends on occupancy, compiler scheduling, table size and address locality. No extra GPU storage or CPU table construction is needed.
+Each paired round needs three valid entries. The original loop handles the remainder, including empty tables. The shorter chain costs one extra key read per pair. Limit the pairs near the top to share more of those reads between nearby lanes. The actual balance depends on occupancy, compiler scheduling, table size and address locality. No extra GPU storage or CPU table construction is needed.
 
 This path requires `compiler-trials` without `continuation`, native Windows, `LARP_RT=hardware` and `LARP_NO_MODS=1`. Keep the joint and decode comparison overrides absent. Check the selected mode in the startup log and reject a fallback for timing. A missing source anchor, compile failure or rejected pipeline retries the original shader. The alternate pass uses the same roots, dispatches, ordering, visibility masks and outputs. It compiles at device setup, outside prepared title programs and saved pipeline identities. Keep the same cache for a paired comparison and verify a separate warm restart.
 
-The [focused checks](check-experiments.md) include a private WARP test that compiles all four paths directly. It checks the full instance descriptors, missing-name counts, position offsets and untouched padding for 26 tables, from empty to 65,535 entries. It includes zero names, hidden duplicates, mixed high and low halves of addresses, four input alignments and a partial final group. This exercises conversion only. Check actual ray tracing and motion on NVIDIA and AMD separately.
+The [focused checks](check-experiments.md) include a private WARP test that compiles all six paths directly and repeats the two pivot paths with partial root updates. It checks the full instance descriptors, missing-name counts, position offsets and untouched padding for 26 tables, from empty to 65,535 entries. It includes zero names, hidden duplicates, mixed high and low halves of addresses, four input alignments and a partial final group. This exercises conversion only. Check actual ray tracing and motion on NVIDIA and AMD separately.
 
 For separate diagnostics use the existing `VODKA_TEST_INSTANCE_TIMES=1`, `LARP_CARD_TIMES=1`, `LARP_EVIDENCE_TELEMETRY=1` with a valid inventory and hardware RT. Compare complete timestamp intervals on the same queue with similar table sizes, instance counts and repeated-array waits. Reject missing or truncated intervals. Do not combine queue times into a predicted frame gain. Alternate capture-free runs with timing diagnostics off and inspect images and motion separately.
+
+### A stable midpoint in the current binding
+
+An earlier simulation loaded several search keys for each group. That reduced dependent reads for a diverse set of requests, yet also fetched keys that a group with one repeated address never needed. The two pivot modes instead pass the first key through the existing [root constants](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-constants-directly-in-the-root-signature). They add no group barrier, root parameter, descriptor or GPU allocation.
+
+Take the title address of the middle row before the CPU arrays can be reused. The table stays in order when a pending build is hidden. Its row can change at submission or during a fallback upload. If the midpoint itself is pending, keep the ordinary four words. The same applies to an empty table, a zero key or any field that does not fit. Use the ordinary words whenever the original shader was installed, even after a trial compiler or pipeline failure.
+
+The alternate shader treats word four equal to zero as ordinary input. Otherwise the upper four bits of the first word carry the input byte offset, the second word still carries the table length, and the last two words carry the midpoint key, with one added to the high half. An all-ones high half declines encoding. A strict comparison takes exactly the original first step. The final table read still supplies the GPU address and position offset. The paired variant only groups later probes when the midpoint was usable.
+
+An isolated model checked 272,400 parameter combinations and two searches on each of 250,000 generated ranks. The resulting positions matched the original. The model counted the search loop's key loads and dependent rounds. It excludes the final descriptor read and hardware effects such as cache sharing, branching, compiler scheduling and register pressure.
+
+| Method | Key loads | Dependent table rounds |
+| --- | ---: | ---: |
+| Ordinary | 4,153,977 | 4,153,977 |
+| Pivot | 3,945,579 | 3,945,579 |
+| Pivot and paired probes | 4,362,340 | 3,528,818 |
+
+These counts depend on the distribution of table sizes and pending midpoints. They do not establish an FPS gain. Track eligible calls and fallbacks separately. Check alternating ordinary and encoded dispatches, repeated tables, position offsets, hidden names and the existing partial input writer. No change to the title shader cache or its compatibility keys.
 
 ## Building live instance tables on the CPU
 

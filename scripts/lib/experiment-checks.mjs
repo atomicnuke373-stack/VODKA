@@ -508,6 +508,12 @@ const instanceBase = [
 ];
 const instanceChecks = [
     ...instanceBase,
+    ...names("rt::instance_search::pivots::tests", [
+        "root_words_preserve_count_bias_and_both_address_halves",
+        "only_unpatchable_midpoints_reach_the_root",
+        "first_duplicate_and_all_insertion_points_survive_the_cached_step",
+        "a_refused_pivot_shader_cannot_receive_encoded_words",
+    ]),
     ...names("rt::instance_times::tests", [
         "instance_timing_requires_all_four_exact_switches",
         "instance_timing_marks_only_nonempty_batches_once",
@@ -521,7 +527,7 @@ const instanceChecks = [
     ]),
 ];
 const instanceReadback = "rt::instance_search::tests::warp_verifies_the_instance_lookup_and_every_output_word";
-const instanceMarker = "WARP instance conversion verified for 26 tables and four search paths";
+const instanceMarker = "WARP instance conversion verified for 26 tables, six search paths and two partial root update checks";
 
 const detailChecks = [
     "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",

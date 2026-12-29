@@ -205,6 +205,8 @@ struct Copies {
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
     instances: Pass,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    instance_mode: Option<instance_search::Mode>,
 }
 
 // SAFETY: D3D12 objects are free-threaded; `counts_data` is a persistent mapping only read.
@@ -411,7 +413,7 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    let instances = instance_search::make(device)?;
+    let (instances, instance_mode) = instance_search::make(device)?;
     #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
@@ -435,7 +437,11 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let gpu = unsafe { pool.GetGPUVirtualAddress() };
     WHOLE_POSITIONS.store(if sparse.is_none() { size } else { 0 }, Ordering::Relaxed);
     *ranges() = Some(Pool::new(size, sparse));
-    Some(Copies { _pool: pool, gpu, triangles, copy, instances })
+    Some(Copies {
+        _pool: pool, gpu, triangles, copy, instances,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        instance_mode,
+    })
 }
 
 /// The first dwords of the counts buffer: the sites' counters, the instance misses, then the
@@ -2381,6 +2387,8 @@ struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
     entries: u32,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pivot_key: u64,
     gpu: Option<LiveGpu>,
     holds: Arc<Holds>,
     ranges: Arc<Vec<Arc<Range>>>,
@@ -2691,6 +2699,8 @@ fn live_build(
         (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside)
     };
     let entries = (table.len() / 2) as u32;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let pivot_key = instance_search::for_snapshot(&table, &awaited);
     let gpu = upload(&table, &offsets);
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     let (table, offsets) = kept.spares.finish(
@@ -2704,6 +2714,8 @@ fn live_build(
         table,
         offsets,
         entries,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        pivot_key,
         gpu,
         ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
@@ -7362,6 +7374,8 @@ fn record_jobs(
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, table.live.entries, bias, 0];
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let constants = instance_search::constants(ready.copies.instance_mode, constants, table.live.pivot_key);
             let input = source - u64::from(bias);
             #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
             let handled = input_writes::bind(&mut instance_inputs, &l.list, input, constants);
