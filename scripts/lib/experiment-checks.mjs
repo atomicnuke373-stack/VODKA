@@ -296,6 +296,10 @@ const nodeSuites = [
         "v6 separates proposals from actual adjacent sends and paired commands",
         "v6 refuses submission errors even outside the last sample",
         "v6 accepts every valid unsigned field and rejects resets and mixed versions",
+        "v7 separates actual packed calls from empty calls and reuse",
+        "v7 keeps proposed refresh windows out of live work",
+        "v7 keeps existing file groups unique across retries and allocation reuse",
+        "v7 validates all counters and never merges older records",
         "published Rust field names and the reader agree",
     ]],
     ["experiment-checks", [
@@ -839,6 +843,7 @@ const packedReads = [
     ...names("rt::packed_reads::tests", [
         "only_explicit_packed_read_modes_try_a_second_program",
         "packed_decoder_uses_the_original_bindings_and_group_width",
+        "packed_work_excludes_empty_calls_and_hits",
         "reference_distinguishes_word_halves_and_invalid_neighbours",
         "both_packed_programs_compile_for_the_live_decoder_profile",
     ]),

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -637,16 +637,120 @@ test("v6 accepts every valid unsigned field and rejects resets and mixed version
     }
 });
 
+function detail(n, values = {}, phase = "play") {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v7 phase=" + phase + " sample=" + n + " ";
+    return prefix + detailNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+const rejectedDetails = [...invalidCounts, ...rejectedBoundaries, "REFRESH_MISMATCH"];
+
+test("v7 separates actual packed calls from empty calls and reuse", () => {
+    const earlier = { PACK_REUSED: 55, PACK_ORIGINAL: 5, PACK_EMPTY: 17, PACK_INPUTS: 207 };
+    const first = read(detail(1, earlier)).cumulative;
+    assert.deepEqual(first.work, []);
+    assert.deepEqual(first.observed, ["LARP_RT_PACKED_READS"]);
+    assert.equal(Object.hasOwn(read(submission(1)).cumulative, "details"), false);
+    for (const [field, route] of [["PACK_WORDS", "words"], ["PACK_BLOCKS", "blocks"], ["PACK_REFUSED", "refused"]]) {
+        const next = { ...earlier, [field]: 7, PACK_INPUTS: 550, PACK_REUSED: 56 };
+        const report = read(detail(1, earlier) + detail(2, next), 13);
+        assert.equal(report.format, "vodka-trials-v7");
+        assert.equal(report.scored, false);
+        assert.equal(report.hardwareVerified, false);
+        const change = report.afterFirstSample;
+        assert.equal(change.details.packed[route], "7");
+        assert.equal(change.details.packed.inputs, "343");
+        assert.equal(change.details.packed.reused, "1");
+        assert.ok(change[route === "refused" ? "fallback" : "work"].includes("LARP_RT_PACKED_READS"));
+        assert.deepEqual(change[route === "refused" ? "work" : "fallback"], []);
+    }
+});
+
+test("v7 keeps proposed refresh windows out of live work", () => {
+    const one = { REFRESH_CHECK: 90, REFRESH_TRY_RESUME: 8, REFRESH_TRY_NARROW: 12,
+        REFRESH_TRY_AVOID: 191, REFRESH_TRY_ROWS: 26 };
+    const first = read(detail(1, one)).cumulative;
+    assert.deepEqual(first.work, []);
+    assert.deepEqual(first.observed, ["LARP_CARD_REFRESH_SEARCH"]);
+    const two = { ...one, REFRESH_RESUMED: 3, REFRESH_NARROWED: 9, REFRESH_AVOIDED: 11, REFRESH_ROWS: 17 };
+    const result = read(detail(1, one) + detail(2, two)).afterFirstSample;
+    assert.deepEqual(result.work, ["LARP_CARD_REFRESH_SEARCH"]);
+    assert.deepEqual(result.details.refresh, {
+        resumed: "3", narrowed: "9", avoided: "11", selected: "17", checked: "0", mismatch: "0",
+        proposedResume: "0", proposedNarrow: "0", proposedAvoided: "0", proposedRows: "0",
+    });
+    for (const key of rejectedDetails) {
+        assert.throws(() => read(detail(1, { [key]: 1n })), TrialError);
+        assert.throws(() => read(detail(1, one) + detail(2, { ...two, [key]: 1n })), TrialError);
+    }
+    for (const text of ["card refresh search mismatch", "card refresh searches since startup mismatch=1"]) {
+        assert.throws(() => read(detail(1) + text + "\n", 1), TrialError);
+    }
+});
+
+test("v7 keeps existing file groups unique across retries and allocation reuse", () => {
+    const stats = {
+        BLOB_FRESH: 8, BLOB_BUSY: 2, BLOB_REUSED_BYTES: 192, RECORD_STARTED: 4,
+        RECORD_INIT_BYTES: 205, RECORD_WARM_BYTES: 304, RECORD_MOVED_BYTES: 900,
+    };
+    const observed = read(detail(1, stats)).cumulative;
+    assert.deepEqual(observed.work, []);
+    assert.deepEqual(observed.observed, ["LARP_PIPELINE_BLOB_READ", "LARP_INFLATE_REUSE"]);
+    const report = read(detail(1, {
+        ...stats, BLOB_BORROW_BYTES: 200, BLOB_RECYCLED: 1, BLOB_EMPTY: 9, BLOB_LOCKS: 3,
+        BLOB_BYPASS: 7, BLOB_UNALIGNED: 2, INFLATE_INSERT: 7, RECORD_MOVED: 4, RECORD_RETRY: 2,
+        TRI_PAIR: 3, RT_LOOKUP_PIVOT: 2, SCRATCH_NEW_FULL: 11,
+    })).cumulative;
+    for (const group of ["LARP_PIPELINE_BLOB_READ", "LARP_INFLATE_REUSE"]) {
+        assert.equal(report.work.filter(key => key === group).length, 1);
+        assert.equal(report.fallback.filter(key => key === group).length, 1);
+        assert.equal(report.observed.includes(group), false);
+    }
+    assert.deepEqual(report.details.files, {
+        recycled: "1", empty: "9", locks: "3", bypassed: "7", reusedBytes: "192", fresh: "8", busy: "2",
+    });
+    assert.deepEqual(report.details.records, {
+        moved: "4", retry: "2", started: "4", initializedBytes: "205", warmBytes: "304", movedBytes: "900",
+    });
+    assert.equal(report.submissions.triangles.pairs, "3");
+    assert.equal(report.routes.instances.pivot, "2");
+    assert.equal(report.recording.scratch.newFullChunks, "11");
+});
+
+test("v7 validates all counters and never merges older records", () => {
+    assert.equal(detailNames.length, 199);
+    assert.equal(new Set(detailNames).size, detailNames.length);
+    assert.deepEqual(detailNames.slice(0, submissionNames.length), submissionNames);
+    for (const old of [sample, next, memory, transfer, routed, submission]) {
+        assert.throws(() => read(old(1) + detail(2)), TrialError);
+        assert.throws(() => read(detail(1) + old(2)), TrialError);
+    }
+    const limit = (1n << 64n) - 1n;
+    const fields = Object.fromEntries(detailNames.map(k => [k, rejectedDetails.includes(k) ? 0 : limit]));
+    const all = read(detail(1, fields, "prepare")).cumulative;
+    assert.equal(all.work.length, 28);
+    assert.equal(new Set(all.work).size, 28);
+    assert.deepEqual(all.unseen, []);
+    const log = detail(1);
+    for (const name of detailNames) {
+        const token = " " + name + "=0";
+        for (const bad of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(log.replace(token, bad)), TrialError);
+        }
+        assert.throws(() => read(detail(1, { [name]: limit + 1n })), TrialError);
+        assert.throws(() => read(detail(1, { [name]: 1 }) + detail(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...submissionNames].sort());
-    assert.ok(src.includes('"VODKA trials v6 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...detailNames].sort());
+    assert.ok(src.includes('"VODKA trials v7 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v6 phase=play sample=1 ";
-    const value = (key, i) => [...invalidCounts, ...rejectedBoundaries].includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v7 phase=play sample=1 ";
+    const value = (key, i) => rejectedDetails.includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));

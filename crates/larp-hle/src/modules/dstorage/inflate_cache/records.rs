@@ -114,8 +114,11 @@ fn note_prepare(_len: usize, _warm: usize) {
     {
         use std::sync::atomic::Ordering::Relaxed;
         counts::ATTEMPTS.fetch_add(1, Relaxed);
+        larp_gpu::trial_counts::RECORD_STARTED.add(1);
         counts::INITIALIZED.fetch_add((_len - _warm) as u64, Relaxed);
+        larp_gpu::trial_counts::RECORD_INIT_BYTES.add((_len - _warm) as u64);
         counts::REUSED.fetch_add(_warm as u64, Relaxed);
+        larp_gpu::trial_counts::RECORD_WARM_BYTES.add(_warm as u64);
     }
 }
 
@@ -124,13 +127,17 @@ fn note_handoff(_len: usize) {
     {
         use std::sync::atomic::Ordering::Relaxed;
         counts::MOVED.fetch_add(1, Relaxed);
+        larp_gpu::trial_counts::RECORD_MOVED.add(1);
         counts::MOVED_BYTES.fetch_add(_len as u64, Relaxed);
+        larp_gpu::trial_counts::RECORD_MOVED_BYTES.add(_len as u64);
     }
 }
 
 pub(in crate::modules::dstorage) fn retry() {
     #[cfg(feature = "diagnostics")]
     counts::RETRIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::trial_counts::RECORD_RETRY.add(1);
 }
 
 #[cfg(feature = "diagnostics")]

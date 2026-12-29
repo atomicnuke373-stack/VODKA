@@ -125,6 +125,30 @@ const submissionGroups = [...routedGroups, ...submissions];
 export const submissionNames = Object.freeze([...routeNames,
     ...submissions.flatMap(([, work, fallback, observed]) => [...work, ...fallback, ...observed]),
 ]);
+// Extend two existing groups without duplicating their labels in the
+// report. The comparison path never counts as a live card refresh.
+const detailGroups = [
+    ["LARP_RT_PACKED_READS", ["PACK_BLOCKS", "PACK_WORDS"], ["PACK_REFUSED"],
+        ["PACK_ORIGINAL", "PACK_INPUTS", "PACK_EMPTY", "PACK_REUSED"]],
+    ["LARP_CARD_REFRESH_SEARCH", ["REFRESH_RESUMED", "REFRESH_NARROWED"], [],
+        ["REFRESH_AVOIDED", "REFRESH_ROWS", "REFRESH_CHECK", "REFRESH_MISMATCH",
+            "REFRESH_TRY_RESUME", "REFRESH_TRY_NARROW", "REFRESH_TRY_AVOID", "REFRESH_TRY_ROWS"]],
+    ["LARP_PIPELINE_BLOB_READ", ["BLOB_RECYCLED", "BLOB_EMPTY", "BLOB_LOCKS"], ["BLOB_BYPASS"],
+        ["BLOB_REUSED_BYTES", "BLOB_FRESH", "BLOB_BUSY"]],
+    ["LARP_INFLATE_REUSE", ["RECORD_MOVED"], ["RECORD_RETRY"],
+        ["RECORD_STARTED", "RECORD_INIT_BYTES", "RECORD_WARM_BYTES", "RECORD_MOVED_BYTES"]],
+];
+const completeGroups = submissionGroups.map(([key, work, fallback, observed = []]) => {
+    const extra = detailGroups.find(([name]) => name === key);
+    return extra ? [key, [...work, ...extra[1]], [...fallback, ...extra[2]], [...observed, ...extra[3]]] :
+        [key, work, fallback, observed];
+});
+for (const item of detailGroups) {
+    if (!submissionGroups.some(([key]) => key === item[0])) completeGroups.push(item);
+}
+export const detailNames = Object.freeze([...submissionNames,
+    ...detailGroups.flatMap(([, work, fallback, observed]) => [...work, ...fallback, ...observed]),
+]);
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
 const mismatches = ["SNAP_MISMATCH", "RETURN_MISMATCH", "SCAN_MISMATCH"];
 // An error can arrive after the last complete sample. Fail closed on
@@ -139,6 +163,7 @@ const versions = new Map([
     ["v1", new Set(names)], ["v2", new Set(allNames)],
     ["v3", new Set(recordingNames)], ["v4", new Set(transferNames)],
     ["v5", new Set(routeNames)], ["v6", new Set(submissionNames)],
+    ["v7", new Set(detailNames)],
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -215,7 +240,8 @@ function describe(values, fields, extended) {
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === submissionNames ? submissionGroups : fields === routeNames ? routedGroups :
+    const definitions = fields === detailNames ? completeGroups :
+        fields === submissionNames ? submissionGroups : fields === routeNames ? routedGroups :
         fields === transferNames ? transferGroups :
         fields === recordingNames ? currentGroups : extended ? expanded : groups;
     for (const [key, active, other, checks = []] of definitions) {
@@ -233,7 +259,8 @@ function describe(values, fields, extended) {
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
     if (!extended) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    const hasRoutes = fields === routeNames || fields === submissionNames;
+    const hasSubmissions = fields === submissionNames || fields === detailNames;
+    const hasRoutes = fields === routeNames || hasSubmissions;
     const hasTransfers = fields === transferNames || hasRoutes;
     if (fields === recordingNames || hasTransfers) report.recording = recording(values);
     if (hasTransfers) {
@@ -277,7 +304,7 @@ function describe(values, fields, extended) {
             },
         };
     }
-    if (fields === submissionNames) {
+    if (hasSubmissions) {
         report.submissions = {
             triangles: {
                 pairs: counts.TRI_PAIR, shared: counts.TRI_SHARED,
@@ -291,6 +318,32 @@ function describe(values, fields, extended) {
                 ordinarySent: counts.CUT_SENT_BASE, waits: counts.CUT_WAIT, mismatch: counts.CUT_MISMATCH,
                 order: counts.CUT_ORDER, dependency: counts.CUT_DEPENDENCY, unmatched: counts.CUT_UNMATCHED,
                 visited: counts.CUT_VISITED,
+            },
+        };
+    }
+    if (fields === detailNames) {
+        report.details = {
+            packed: {
+                blocks: counts.PACK_BLOCKS, words: counts.PACK_WORDS, refused: counts.PACK_REFUSED,
+                original: counts.PACK_ORIGINAL, inputs: counts.PACK_INPUTS,
+                empty: counts.PACK_EMPTY, reused: counts.PACK_REUSED,
+            },
+            refresh: {
+                resumed: counts.REFRESH_RESUMED, narrowed: counts.REFRESH_NARROWED,
+                avoided: counts.REFRESH_AVOIDED, selected: counts.REFRESH_ROWS,
+                checked: counts.REFRESH_CHECK, mismatch: counts.REFRESH_MISMATCH,
+                proposedResume: counts.REFRESH_TRY_RESUME, proposedNarrow: counts.REFRESH_TRY_NARROW,
+                proposedAvoided: counts.REFRESH_TRY_AVOID, proposedRows: counts.REFRESH_TRY_ROWS,
+            },
+            files: {
+                recycled: counts.BLOB_RECYCLED, empty: counts.BLOB_EMPTY, locks: counts.BLOB_LOCKS,
+                bypassed: counts.BLOB_BYPASS, reusedBytes: counts.BLOB_REUSED_BYTES,
+                fresh: counts.BLOB_FRESH, busy: counts.BLOB_BUSY,
+            },
+            records: {
+                moved: counts.RECORD_MOVED, retry: counts.RECORD_RETRY, started: counts.RECORD_STARTED,
+                initializedBytes: counts.RECORD_INIT_BYTES, warmBytes: counts.RECORD_WARM_BYTES,
+                movedBytes: counts.RECORD_MOVED_BYTES,
             },
         };
     }
@@ -388,10 +441,11 @@ export function reader() {
             }
             current[item[1]] = value;
         }
-        if ((parts[2] === "v4" || parts[2] === "v5" || parts[2] === "v6") && mismatches.some(key => current[key] !== 0n)) {
+        if (mismatches.some(key => valid.has(key) && current[key] !== 0n)) {
             fail("Snapshot comparison failed.");
         }
-        if (parts[2] === "v6" && invalidSubmissions.some(key => current[key] !== 0n)) {
+        if (invalidSubmissions.some(key => valid.has(key) && current[key] !== 0n) ||
+            (valid.has("REFRESH_MISMATCH") && current.REFRESH_MISMATCH !== 0n)) {
             fail("Submission check failed.");
         }
         phase = scope;
@@ -417,7 +471,8 @@ export function reader() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
             const extended = version !== "v1";
-            const fields = version === "v6" ? submissionNames : version === "v5" ? routeNames :
+            const fields = version === "v7" ? detailNames :
+                version === "v6" ? submissionNames : version === "v5" ? routeNames :
                 version === "v4" ? transferNames :
                 version === "v3" ? recordingNames : extended ? allNames : names;
             const delta = samples < 2 ? null :

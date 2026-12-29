@@ -18,20 +18,72 @@ fn choose(value: Option<&str>) -> Option<Mode> {
     }
 }
 
-pub(super) fn make(device: &ID3D12Device) -> Option<Pass> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Route {
+    Original,
+    Refused,
+    Blocks,
+    Words,
+}
+
+// Accumulate only real calls to the cursor's dispatch callback, never
+// its forecast. Publish after any indirect batch has recorded or replayed.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Default)]
+pub(super) struct Recording {
+    nonempty: u64,
+    empty: u64,
+    inputs: u64,
+    reused: u64,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl Recording {
+    pub(super) fn add(&mut self, triangles: u32) {
+        if triangles == 0 {
+            self.empty += 1;
+        } else {
+            self.nonempty += 1;
+            self.inputs += u64::from(triangles);
+        }
+    }
+
+    pub(super) fn reused(&mut self, hits: u64) {
+        self.reused += hits;
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn finish(self, route: Route) {
+        use crate::trial_counts as c;
+        let slot = match route {
+            Route::Original => &c::PACK_ORIGINAL,
+            Route::Refused => &c::PACK_REFUSED,
+            Route::Blocks => &c::PACK_BLOCKS,
+            Route::Words => &c::PACK_WORDS,
+        };
+        slot.add(self.nonempty);
+        c::PACK_INPUTS.add(self.inputs);
+        c::PACK_EMPTY.add(self.empty);
+        c::PACK_REUSED.add(self.reused);
+    }
+}
+
+pub(super) fn make(device: &ID3D12Device) -> Option<(Pass, Route)> {
     let request = super::instance_search::trial_value("LARP_RT_PACKED_READS");
     install(choose(request.as_deref()), |src| pass(device, "packed indices", src, &DECODE_ROOT))
 }
 
-fn install<T>(mode: Option<Mode>, mut compile: impl FnMut(&str) -> Option<T>) -> Option<T> {
+fn install<T>(mode: Option<Mode>, mut compile: impl FnMut(&str) -> Option<T>) -> Option<(T, Route)> {
     if let Some(mode) = mode {
         if let Some(program) = compile(&source(mode)) {
             tracing::info!(?mode, "host ray tracing: packed index read trial enabled");
-            return Some(program);
+            let route = match mode { Mode::Blocks => Route::Blocks, Mode::Words => Route::Words };
+            return Some((program, route));
         }
         tracing::warn!(?mode, "host ray tracing: using original packed index decoder");
     }
-    compile(DECODE)
+    let route = if mode.is_some() { Route::Refused } else { Route::Original };
+    compile(DECODE).map(|program| (program, route))
 }
 
 fn source(mode: Mode) -> String {
@@ -312,7 +364,7 @@ mod tests {
         for value in [None, Some(""), Some("1"), Some("Blocks"), Some("words ")] {
             assert_eq!(choose(value), None);
             let mut calls = 0;
-            assert_eq!(install(choose(value), |s| { calls += 1; Some(s == DECODE) }), Some(true));
+            assert_eq!(install(choose(value), |s| { calls += 1; Some(s == DECODE) }), Some((true, Route::Original)));
             assert_eq!(calls, 1);
         }
         for (key, mode) in [("blocks", Mode::Blocks), ("words", Mode::Words)] {
@@ -323,10 +375,23 @@ mod tests {
                 (text == DECODE).then_some(5)
             });
             assert_eq!(calls, [false, true]);
-            assert_eq!(answer, Some(5));
-            assert_eq!(install(Some(mode), |s| Some(s == source(mode))), Some(true));
+            assert_eq!(answer, Some((5, Route::Refused)));
+            let installed = if key == "blocks" { Route::Blocks } else { Route::Words };
+            assert_eq!(install(Some(mode), |s| Some(s == source(mode))), Some((true, installed)));
             assert_eq!(install(Some(mode), |_| None::<u8>), None);
         }
+    }
+
+    #[test]
+    fn packed_work_excludes_empty_calls_and_hits() {
+        let mut work = Recording::default();
+        work.reused(33);
+        for n in [0, 0, 1, 129, u32::MAX, 0] {
+            work.add(n);
+        }
+        work.reused(7);
+        assert_eq!((work.nonempty, work.empty, work.reused), (3, 3, 40));
+        assert_eq!(work.inputs, u64::from(u32::MAX) + 130);
     }
 
     #[test]

@@ -171,9 +171,12 @@ fn read_from(
                         use std::sync::atomic::Ordering::Relaxed;
                         if old == Some(bytes.as_ptr()) {
                             counts::REUSED.fetch_add(1, Relaxed);
+                            crate::trial_counts::BLOB_RECYCLED.add(1);
                             counts::REUSED_BYTES.fetch_add(bytes.len() as u64, Relaxed);
+                            crate::trial_counts::BLOB_REUSED_BYTES.add(bytes.len() as u64);
                         } else {
                             counts::FRESH.fetch_add(1, Relaxed);
+                            crate::trial_counts::BLOB_FRESH.add(1);
                         }
                     }
                     Found::Blob(Storage::Pooled(Held { bytes, spares }), BlobSource::Disk)
@@ -186,6 +189,8 @@ fn read_from(
     // not been consumed, so retain the existing whole-file validation.
     #[cfg(feature = "diagnostics")]
     counts::BYPASS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    crate::trial_counts::BLOB_BYPASS.add(1);
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes)?;
     Ok(from_file(bytes, true))

@@ -36,11 +36,13 @@ impl Queue {
             use std::sync::TryLockError;
             use std::sync::atomic::Ordering::Relaxed;
             counts::LOCKS.fetch_add(1, Relaxed);
+            crate::trial_counts::BLOB_LOCKS.add(1);
             match self.entries.try_lock() {
                 Ok(guard) => return guard,
                 Err(TryLockError::Poisoned(error)) => return error.into_inner(),
                 Err(TryLockError::WouldBlock) => {
                     counts::BUSY.fetch_add(1, Relaxed);
+                    crate::trial_counts::BLOB_BUSY.add(1);
                 }
             }
         }
@@ -54,6 +56,8 @@ impl Queue {
         {
             #[cfg(feature = "diagnostics")]
             counts::EMPTY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::BLOB_EMPTY.add(1);
             return None;
         }
         let guard = self.lock();

@@ -181,6 +181,8 @@ struct Ready {
     device: ID3D12Device5,
     rt_host: &'static crate::vendor::HostPolicy,
     decode: Pass,
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    packed_route: packed_reads::Route,
     positions: Pass,
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     dispatch: decode_dispatch::Programs,
@@ -368,7 +370,7 @@ fn make_ready() -> Option<Ready> {
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    let decode = packed_reads::make(&host.device)?;
+    let (decode, _packed_route) = packed_reads::make(&host.device)?;
     #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
@@ -401,6 +403,8 @@ fn make_ready() -> Option<Ready> {
         device,
         rt_host: crate::vendor::policy(),
         decode,
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        packed_route: _packed_route,
         positions,
         empty,
         empty_gpu,
@@ -6891,6 +6895,8 @@ fn record_jobs(
         let mut index_roots = crate::joint_gpu::Roots::<5>::new(joint_active);
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         let mut index_inputs = input_writes::begin::<5>(input_writes::Pass::Indices);
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        let mut packed_work = packed_reads::Recording::default();
         #[cfg(feature = "compiler-trials")]
         if joint_active {
             indices.extra = crate::joint_gpu::Extra::new(base, decoded, cursor.packed);
@@ -6910,6 +6916,8 @@ fn record_jobs(
                 let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
                 let constants = index_key(triangles, swap, bias, vertex_count, ib_bytes);
                 let gpu = cursor.output(&mut indices, source, constants, decoded_indices(triangles), |next| {
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    packed_work.add(triangles);
                     let groups = triangles.div_ceil(2).div_ceil(64).max(1);
                     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
                     if let Some(batch) = &mut index_batch {
@@ -6947,6 +6955,8 @@ fn record_jobs(
             #[cfg(feature = "diagnostics")]
             {
                 job.decode_counts.indices = std::mem::take(&mut indices.counts);
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                packed_work.reused(job.decode_counts.indices.reused);
             }
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
@@ -6955,6 +6965,8 @@ fn record_jobs(
             // DecodeCursor supplied disjoint outputs in this live buffer.
             unsafe { batch.finish(l, &mut index_inputs) };
         }
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        packed_work.finish(ready.packed_route);
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         let mut position_batch = if joint_active { None } else { ready.dispatch.positions(l, &jobs) };
         if jobs.iter().any(|j| !j.positions.is_empty()) {

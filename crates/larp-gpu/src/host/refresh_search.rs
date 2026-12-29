@@ -169,7 +169,24 @@ impl<'a> Plan<'a> {
 
     #[cfg(feature = "diagnostics")]
     pub(super) fn finish(&self) {
+        use crate::trial_counts as c;
+        if self.mode.is_none() {
+            return;
+        }
         let s = &self.stats;
+        if self.mode == Some(Mode::Check) {
+            c::REFRESH_CHECK.add(s.checked);
+            c::REFRESH_MISMATCH.add(s.mismatch);
+            c::REFRESH_TRY_RESUME.add(s.resumed);
+            c::REFRESH_TRY_NARROW.add(s.narrowed);
+            c::REFRESH_TRY_AVOID.add(s.avoided);
+            c::REFRESH_TRY_ROWS.add(s.selected);
+        } else {
+            c::REFRESH_RESUMED.add(s.resumed);
+            c::REFRESH_NARROWED.add(s.narrowed);
+            c::REFRESH_AVOIDED.add(s.avoided);
+            c::REFRESH_ROWS.add(s.selected);
+        }
         if s.mismatch != 0 {
             tracing::error!(mismatch = s.mismatch, "card refresh search mismatch");
         }
