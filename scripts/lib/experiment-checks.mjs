@@ -327,6 +327,9 @@ const nodeSuites = [
         "v12 distinguishes texture and snapshot work from prefix observations and capacity refusals",
         "v12 retains earlier observations and separates cumulative and interval barrier totals",
         "v12 rejects any barrier discrepancy and missing mixed duplicate or regressing fields",
+        "v13 distinguishes real snapshot repairs from ordinary or already aligned batches",
+        "v13 keeps exact byte deltas and the prior barrier and placement readings",
+        "v13 rejects earlier discrepancies and mixed missing or decreasing repair data",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -665,9 +668,18 @@ const snapshotChecks = [
         "shapes_keep_partial_groups_and_the_maximum_table_address",
         "every_stripe_and_lane_own_each_word_exactly_once",
     ]),
+    ...names("host::fedscatter::mixed::tests", [
+        "only_rare_exceptions_in_a_long_run_can_replace_the_copy_fallback",
+        "invalid_offsets_overflow_overlaps_and_unknown_sources_use_the_original_fallback",
+        "repaired_slots_load_no_shader_payload_and_keep_their_exact_padding",
+    ]),
+    "host::fed_prelude_tests::replay_fence_requires_the_exact_signal_before_releasing_lists",
+    "barriers::repair_tests::copy_after_shader_transitions_both_buffers_and_returns_the_ordinary_read_scopes",
 ];
 const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
 const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for six paths";
+const repairReadback = "host::fed_prelude_tests::warp_checks_mixed_snapshot_repairs_and_replay";
+const repairMarker = "WARP verified mixed snapshot repairs with replay on both queues";
 
 const slotBase = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
@@ -1268,6 +1280,8 @@ export function plan() {
         suite("Barrier continuation", gpu, "continuation", barrierBase),
         suite("Barrier search", gpu, "compiler-trials", barrierTrial),
         suite("Barrier diagnostics", gpu, "compiler-trials,diagnostics", barrierTrial),
+        suite("Snapshot repair replay", gpu, "compiler-trials", [repairReadback], repairMarker),
+        suite("Snapshot diagnostic repair replay", gpu, "compiler-trials,diagnostics", [repairReadback], repairMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

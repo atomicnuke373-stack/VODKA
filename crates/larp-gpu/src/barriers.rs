@@ -1735,6 +1735,52 @@ pub(crate) fn fed_snapshots<'a>(
     record_buffers_on(list, &after);
 }
 
+// Shader first, then exact byte copies into slots it has zeroed. Enter
+// through the ordinary dispatch source scope and leave through both
+// ordinary copy scopes. The destination is a fresh prelude slab.
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+fn repair_groups(
+    compute: bool,
+    src: *mut core::ffi::c_void,
+    dst: *mut core::ffi::c_void,
+) -> ([Buffer; 1], [Buffer; 2], [Buffer; 2]) {
+    let read = Capture::Dispatch.source(compute, src);
+    let write = Capture::Dispatch.destination(compute, dst);
+    let copy = Capture::Copy.source(compute, src);
+    let ready = Capture::Copy.destination(compute, dst);
+    let bridge = [
+        Buffer {
+            sync: [write.sync[0], ready.sync[0]],
+            access: [write.access[0], ready.access[0]],
+            ..write
+        },
+        Buffer {
+            sync: [read.sync[1], copy.sync[1]],
+            access: [read.access[1], copy.access[1]],
+            ..read
+        },
+    ];
+    ([read], bridge, [ready, reversed(copy)])
+}
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn fed_snapshot_repairs(
+    list: &ID3D12GraphicsCommandList7,
+    source: &ID3D12Resource,
+    destination: &ID3D12Resource,
+    dispatch: impl FnOnce(),
+    copies: impl FnOnce(),
+) {
+    // SAFETY: same live open prelude as fed_snapshots, on its own queue.
+    let compute = unsafe { list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let (before, between, after) = repair_groups(compute, source.as_raw(), destination.as_raw());
+    record_buffers_on(list, &before);
+    dispatch();
+    record_buffers_on(list, &between);
+    copies();
+    record_buffers_on(list, &after);
+}
+
 /// Scoped enhanced buffer barriers before copying a GPU shadow into the list's
 /// private `card_constants` slab (`HostList::card_constants_at` /
 /// `HostList::card_srv_padded`).
@@ -4690,6 +4736,38 @@ mod copy_source_layout_tests {
             assert_eq!(after[0].resource, dst);
             assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
             assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+mod repair_tests {
+    use super::*;
+
+    #[test]
+    fn copy_after_shader_transitions_both_buffers_and_returns_the_ordinary_read_scopes() {
+        let a = 0x1234usize as *mut core::ffi::c_void;
+        let b = 0x4567usize as *mut core::ffi::c_void;
+        for compute in [true, false] {
+            let (before, bridge, after) = repair_groups(compute, a, b);
+            let begin = Capture::Dispatch.source(compute, a);
+            assert_eq!(before[0].resource, a);
+            assert_eq!((before[0].sync, before[0].access), (begin.sync, begin.access));
+            assert_eq!(bridge[0].resource, b);
+            assert_eq!(bridge[1].resource, a);
+            assert_eq!(bridge[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST]);
+            assert_eq!(bridge[1].access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE]);
+            let end = [card_destination(compute, b), reversed(card_source(compute, a))];
+            for i in 0..2 {
+                assert_eq!(bridge[i].sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
+                assert_eq!((bridge[i].offset, bridge[i].size), (0, u64::MAX));
+                assert_eq!(bridge[i].sync[1], after[i].sync[0]);
+                assert_eq!(bridge[i].access[1], after[i].access[0]);
+                assert_eq!(after[i].resource, end[i].resource);
+                assert_eq!((after[i].sync, after[i].access), (end[i].sync, end[i].access));
+            }
+            assert_eq!(before[0].sync[1], bridge[1].sync[0]);
+            assert_eq!(before[0].access[1], bridge[1].access[0]);
         }
     }
 }

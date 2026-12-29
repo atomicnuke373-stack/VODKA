@@ -6,6 +6,7 @@ const settings = new Map([
     ["LARP_COPY_SLAB_SEARCH", ["bound", "rank", "rescue", "join"]],
     ["LARP_COPY_SLAB_BATCH", ["native"]],
     ["LARP_BARRIER_SEARCH", ["combined", "texture", "snapshot"]],
+    ["LARP_SNAPSHOT_SCATTER", ["mixed", "trimmed", "balanced", "quad", "pair", "vector"]],
     ["LARP_DIRECT_SLAB_FIT", ["compact", "index", "join", "hint", "small"]],
     ["LARP_TIGHT_HASH_BUFFERS", ["1"]],
     ["LARP_PIPELINE_BLOB_READ", ["borrow", "reuse", "striped", "combined"]],
@@ -118,6 +119,8 @@ const programs = new Map([
     ["LARP_RT_POSITION_READS", { adjacent: "POS_ADJACENT", striped: "POS_STRIPED" }],
     [placement, { index: "DS_INDEX", join: "DS_JOIN", hint: "DS_HINT", compact: "DS_COMPACT", small: "DS_SMALL" }],
     ["LARP_BARRIER_SEARCH", { texture: "BS_TEXTURE", snapshot: "BS_SNAPSHOT", combined: "BS_COMBINED" }],
+    ["LARP_SNAPSHOT_SCATTER", { vector: "SS_VECTOR", pair: "SS_PAIR", quad: "SS_QUAD", balanced: "SS_BALANCED",
+        trimmed: "SS_TRIMMED", mixed: "SS_MIXED" }],
 ]);
 
 function observations(plan, report) {
@@ -162,8 +165,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v12" || report.phase !== "play") {
-        throw new PlanError("Use a v12 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v13" || report.phase !== "play") {
+        throw new PlanError("Use a v13 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

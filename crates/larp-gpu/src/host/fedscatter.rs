@@ -14,6 +14,8 @@ use super::*;
 
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod packed;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod mixed;
 
 const SCATTER_HLSL: &str = r#"
 cbuffer Params : register(b0) { uint first; };
@@ -61,6 +63,8 @@ pub(super) struct Table {
     gpu: u64,
     runs: Runs,
     shader: &'static Shader,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    repairs: mixed::Repairs,
 }
 
 struct Shader {
@@ -207,11 +211,17 @@ fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
 
 /// The table for `copies` in `list`'s scratch memory, or `None` if they are
 /// to be copied. At submission, once a batch.
-pub(super) fn table(list: &HostList, copies: &[FedSnapshot]) -> Option<Table> {
+pub(super) fn table(list: &HostList, batch: &FedSnapshots) -> Option<Table> {
     if !on() {
         return None;
     }
-    let table = make(list, copies);
+    let table = make(list, batch);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
+    if packed::requested() != packed::Mode::Original
+        && table.as_ref().is_none_or(|t| t.shader.mode == packed::Mode::Original)
+    {
+        crate::trial_counts::SS_FALLBACK.add(1);
+    }
     count(table.is_some());
     table
 }
@@ -227,21 +237,49 @@ fn count(dispatched: bool) {
     }
 }
 
-fn make(list: &HostList, copies: &[FedSnapshot]) -> Option<Table> {
+fn make(list: &HostList, batch: &FedSnapshots) -> Option<Table> {
+    let copies = &batch.copies;
+    #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
     let runs = plan(copies)?;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let (runs, repairs) = match plan(copies) {
+        Some(runs) => (runs, mixed::Repairs::default()),
+        None if packed::requested() == packed::Mode::Mixed => mixed::plan(batch)?,
+        None => return None,
+    };
     let shader = shader(host()?)?;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if repairs.active() && shader.mode != packed::Mode::Mixed {
+        return None;
+    }
     let (gpu, data) = list.scratch(copies.len() as u64 * 16)?;
     let data = data.cast::<[u32; 4]>();
     for (i, copy) in copies.iter().enumerate() {
-        let entry = entry(copy).expect("planned snapshot");
+        let item = entry(copy);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let item = item.or_else(|| repairs.zero(i, copy));
+        let entry = item.expect("planned snapshot");
         // SAFETY: the scratch range has 16 bytes a snapshot, on 256 bytes,
         // is this caller's alone, and is only written.
         unsafe { data.add(i).write(entry) };
     }
-    Some(Table { gpu, runs, shader })
+    Some(Table {
+        gpu, runs, shader,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        repairs,
+    })
 }
 
 impl Table {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pub(super) fn record_repaired(&self, list: &ID3D12GraphicsCommandList7, batch: &FedSnapshots) -> bool {
+        if !self.repairs.active() {
+            return false;
+        }
+        mixed::record(&self.repairs, list, batch, || self.record(list, batch));
+        true
+    }
+
     /// Records the dispatches. The barriers around them are the caller's
     /// ([`crate::barriers::fed_snapshots`]). The slots are disjoint, so there
     /// is none between them. Leaves its own compute root and pipeline, as the
@@ -262,6 +300,8 @@ impl Table {
                 self.shader.dispatch(list, run);
             }
         }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
+        mixed::recorded(self.shader.mode, &self.repairs, self.runs.len(), &batch.copies);
     }
 }
 
@@ -308,4 +348,9 @@ mod tests {
         let long = plan(&vec![read(0, 0); MOST_GROUPS as usize + 1]).unwrap();
         assert_eq!(long.as_slice(), [run(0, 0, 0, MOST_GROUPS), run(0, 0, MOST_GROUPS, 1)]);
     }
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+pub(super) fn repaired_payloads() -> u64 {
+    mixed::COPIED.load(std::sync::atomic::Ordering::Relaxed)
 }

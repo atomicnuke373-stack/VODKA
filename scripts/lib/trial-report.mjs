@@ -178,6 +178,11 @@ const barrierGroup = ["LARP_BARRIER_SEARCH", ["BS_TEXTURE", "BS_SNAPSHOT", "BS_C
     ["BS_CHECK", "BS_MISMATCH", "BS_PREFIX", "BS_TABLE", "BS_SINGLE", "BS_SOURCE"]];
 const barrierGroups = [...directGroups, barrierGroup];
 export const barrierNames = Object.freeze([...directNames, ...barrierGroup.slice(1).flat()]);
+const scatterGroup = ["LARP_SNAPSHOT_SCATTER",
+    ["SS_VECTOR", "SS_PAIR", "SS_QUAD", "SS_BALANCED", "SS_TRIMMED", "SS_MIXED"], ["SS_FALLBACK"],
+    ["SS_ORIGINAL", "SS_CLEAN", "SS_RUNS", "SS_SLOTS", "SS_COPIES", "SS_BYTES"]];
+const scatterGroups = [...barrierGroups, scatterGroup];
+export const scatterNames = Object.freeze([...barrierNames, ...scatterGroup.slice(1).flat()]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -197,7 +202,7 @@ const versions = new Map([
     ["v7", new Set(detailNames)],
     ["v8", new Set(buildNames)], ["v9", new Set(blockNames)],
     ["v10", new Set(positionNames)], ["v11", new Set(directNames)],
-    ["v12", new Set(barrierNames)],
+    ["v12", new Set(barrierNames)], ["v13", new Set(scatterNames)],
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -274,7 +279,8 @@ function describe(values, fields, extended) {
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === barrierNames ? barrierGroups : fields === directNames ? directGroups :
+    const definitions = fields === scatterNames ? scatterGroups : fields === barrierNames ? barrierGroups :
+        fields === directNames ? directGroups :
         fields === positionNames ? positionGroups :
         fields === blockNames ? blockGroups :
         fields === buildNames ? buildGroups :
@@ -297,7 +303,8 @@ function describe(values, fields, extended) {
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
     if (!extended) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    const hasDirect = fields === directNames || fields === barrierNames;
+    const hasBarrier = fields === barrierNames || fields === scatterNames;
+    const hasDirect = fields === directNames || hasBarrier;
     const hasPositions = fields === positionNames || hasDirect;
     const hasBlocks = fields === blockNames || hasPositions;
     const hasBuilds = fields === buildNames || hasBlocks;
@@ -441,11 +448,19 @@ function describe(values, fields, extended) {
             original: counts.DS_ORIGINAL, joined: counts.DS_JOINED, cached: counts.DS_CACHED, new: counts.DS_NEW,
         };
     }
-    if (fields === barrierNames) {
+    if (hasBarrier) {
         report.barrierSearch = {
             texture: counts.BS_TEXTURE, snapshot: counts.BS_SNAPSHOT, combined: counts.BS_COMBINED,
             fallback: counts.BS_FALLBACK, checked: counts.BS_CHECK, mismatch: counts.BS_MISMATCH,
             prefix: counts.BS_PREFIX, table: counts.BS_TABLE, single: counts.BS_SINGLE, source: counts.BS_SOURCE,
+        };
+    }
+    if (fields === scatterNames) {
+        report.snapshotScatter = {
+            vector: counts.SS_VECTOR, pair: counts.SS_PAIR, quad: counts.SS_QUAD, balanced: counts.SS_BALANCED,
+            trimmed: counts.SS_TRIMMED, mixed: counts.SS_MIXED, fallback: counts.SS_FALLBACK,
+            original: counts.SS_ORIGINAL, clean: counts.SS_CLEAN, runs: counts.SS_RUNS,
+            slots: counts.SS_SLOTS, copies: counts.SS_COPIES, bytes: counts.SS_BYTES,
         };
     }
     return report;
@@ -582,7 +597,8 @@ export function reader() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
             const extended = version !== "v1";
-            const fields = version === "v12" ? barrierNames : version === "v11" ? directNames :
+            const fields = version === "v13" ? scatterNames : version === "v12" ? barrierNames :
+                version === "v11" ? directNames :
                 version === "v10" ? positionNames :
                 version === "v9" ? blockNames :
                 version === "v8" ? buildNames :

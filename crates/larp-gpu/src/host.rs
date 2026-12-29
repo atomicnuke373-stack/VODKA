@@ -7065,6 +7065,10 @@ impl FedSnapshots {
         use crate::barriers::Capture;
         let sources = self.sources.iter().map(|s| &s.buffer);
         if let Some(table) = &self.table {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if table.record_repaired(list, self) {
+                return;
+            }
             crate::barriers::fed_snapshots(list, Capture::Dispatch, sources, &self.destinations, || table.record(list, self));
             return;
         }
@@ -20470,7 +20474,7 @@ impl HostList {
         for source in &batch.sources {
             self.hold_copy(source);
         }
-        batch.table = fedscatter::table(self, &batch.copies);
+        batch.table = fedscatter::table(self, &batch);
         for (shadow, address, len, _) in slots.into_keys() {
             if len != 0 {
                 let from = address as usize;
@@ -28465,7 +28469,7 @@ mod fed_prelude_tests {
         dispatched.extend((0..fedscatter::LEAST as u64).map(|i| (96 + 4 * i, 8, 256)));
         for (slots, dispatch) in [(copied, false), (wiped, false), (dispatched, true)] {
             for compute in [false, true] {
-                check_replay(host, &shadow, compute, &slots, dispatch);
+                check_replay::<4096>(host, &shadow, compute, &slots, dispatch);
             }
         }
 
@@ -28475,6 +28479,54 @@ mod fed_prelude_tests {
         assert_barrier_scaling(&list);
         list.close();
         eprintln!("fed prelude test: ran on WARP");
+    }
+
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    #[test]
+    #[ignore = "requires an isolated D3D12 software device and enhanced barriers"]
+    fn warp_checks_mixed_snapshot_repairs_and_replay() {
+        const CHILD: &str = "VODKA_TEST_SNAPSHOT_REPAIRS_CHILD";
+        const DONE: &str = "isolated mixed snapshot replay complete";
+        if std::env::var_os(CHILD).is_none() {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact", "host::fed_prelude_tests::warp_checks_mixed_snapshot_repairs_and_replay",
+                    "--ignored", "--nocapture", "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("LARP_ASYNC_COMPUTE", "1")
+                .env("LARP_RT", "hardware")
+                .env("LARP_NO_MODS", "1")
+                .env("LARP_SNAPSHOT_SCATTER", "mixed")
+                .env_remove("LARP_SNAPSHOT_WIPE")
+                .env_remove("LARP_ONE_QUEUE")
+                .env_remove("VODKA_TEST_JOINT")
+                .output()
+                .expect("launch WARP worker");
+            let messages = String::from_utf8_lossy(&child.stderr);
+            assert!(child.status.success() && messages.lines().any(|s| s == DONE), "{} {messages}", child.status);
+            eprintln!("WARP verified mixed snapshot repairs with replay on both queues");
+            return;
+        }
+        let host = initialize_once(&HOST, || create(HostUse::ShaderPreparation, warp)).unwrap();
+        let shadow = crate::shadow::Shadow::fed_for_test(0x10000, 512);
+        let mut clean: Vec<_> = (0..64u64).map(|i| (4 + 4 * i, 20u64, 256u64)).collect();
+        clean[10] = (0, 0, 256);
+        clean[34] = (0, 256, 256);
+        let mut mixed = clean.clone();
+        mixed[0] = (1, 13, 256);
+        mixed[17] = (124, 11, 256);
+        mixed[36] = (263, 4, 256);
+        mixed[63] = (499, 13, 256);
+        let mut fallback = mixed.clone();
+        fallback[20] = (123, 1, 256);
+        for compute in [false, true] {
+            check_replay::<32768>(host, &shadow, compute, &clean, true);
+            check_replay::<32768>(host, &shadow, compute, &mixed, true);
+            check_replay::<32768>(host, &shadow, compute, &fallback, false);
+        }
+        assert_eq!(fedscatter::repaired_payloads(), 8);
+        eprintln!("{DONE}");
     }
 
     fn check_lifetime(host: &Host, shadow: &Arc<crate::shadow::Shadow>) {
@@ -28646,6 +28698,44 @@ mod fed_prelude_tests {
         list.close();
     }
 
+    // Both WARP tests use a fresh fence with one signal in a child
+    // process. A removed device reports MAX, which is not completion.
+    fn replay_fence(
+        signalled: bool, mut completed: impl FnMut() -> u64, mut pause: impl FnMut() -> bool,
+    ) -> Result<(), i32> {
+        if !signalled {
+            return Err(81);
+        }
+        loop {
+            match completed() {
+                1 => return Ok(()),
+                0 if pause() => {}
+                0 => return Err(82),
+                _ => return Err(83),
+            }
+        }
+    }
+
+    #[test]
+    fn replay_fence_requires_the_exact_signal_before_releasing_lists() {
+        assert_eq!(replay_fence(false, || unreachable!(), || unreachable!()), Err(81));
+        assert_eq!(replay_fence(true, || 1, || unreachable!()), Ok(()));
+        for lost in [2, u64::MAX] {
+            assert_eq!(replay_fence(true, || lost, || unreachable!()), Err(83));
+        }
+        for result in [None, Some(1), Some(u64::MAX)] {
+            let mut values = [0, 0, result.unwrap_or(0)].into_iter();
+            let mut polls = 0;
+            let done = replay_fence(true, || values.next().unwrap(), || {
+                polls += 1;
+                polls <= 2
+            });
+            assert_eq!(done, match result { None => Err(82), Some(1) => Ok(()), _ => Err(83) });
+            assert_eq!(values.next(), None);
+            assert_eq!(polls, if result.is_none() { 3 } else { 2 });
+        }
+    }
+
     fn execute_compute_tail(host: &Host, list: &HostList) {
         let tail = host.new_list_for(true).unwrap();
         assert!(tail.compute && list.compute);
@@ -28657,25 +28747,48 @@ mod fed_prelude_tests {
         assert_eq!(work.is_empty(), list.repeat().again);
         Host::record_prelude(&tail.list, &mut work, Some(&tail.list7));
         tail.close();
-        // SAFETY: these closed compute lists and their resources stay live
-        // through the synchronous fence wait on the same queue.
+        // Neither closed list, its retained resources nor the caller's
+        // readback may be dropped while a submission could still own them.
+        // This helper runs only in the isolated WARP children. A failed
+        // signal, timeout, device loss or unwind ends that child in place.
+        struct InFlight;
+        impl Drop for InFlight {
+            fn drop(&mut self) {
+                std::process::exit(84);
+            }
+        }
+        // SAFETY: finish all casts before submission. Keep the command
+        // references and fresh fence alive until the exact signal arrives.
         unsafe {
             let queue = &host.queues[crate::queues::COMPUTE];
             let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            queue.ExecuteCommandLists(&[Some(tail.list.cast().unwrap()), Some(list.list.cast().unwrap())]);
-            queue.Signal(&fence, 1).unwrap();
-            fence.SetEventOnCompletion(1, Default::default()).unwrap();
-            assert_eq!(fence.GetCompletedValue(), 1);
+            let lists = [Some(tail.list.cast().unwrap()), Some(list.list.cast().unwrap())];
+            let active = InFlight;
+            queue.ExecuteCommandLists(&lists);
+            let started = std::time::Instant::now();
+            if let Err(code) = replay_fence(
+                queue.Signal(&fence, 1).is_ok(),
+                || fence.GetCompletedValue(),
+                || {
+                    if started.elapsed() >= std::time::Duration::from_secs(30) {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    true
+                },
+            ) {
+                std::process::exit(code);
+            }
+            std::mem::forget(active);
         }
     }
 
     /// The slots hold the bytes the source had at the list's first run and
     /// zeros behind them, on a run after the source changed too, and nothing
     /// past the slots is written.
-    fn check_replay(
+    fn check_replay<const BYTES: usize>(
         host: &Host, shadow: &Arc<crate::shadow::Shadow>, compute: bool, slots: &[(u64, u64, u64)], dispatch: bool,
     ) {
-        const BYTES: usize = 4096;
         let (upload, data) = host.upload_buffer(Pool::Bind, BYTES as u64).unwrap();
         let readback = host.read_back_buffer(Pool::Diagnostics, BYTES as u64).unwrap();
         let list = host.new_list_for(compute).unwrap();

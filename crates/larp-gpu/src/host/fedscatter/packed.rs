@@ -56,7 +56,7 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode { Original, Vector, Pair, Quad, Balanced, Trimmed }
+pub(super) enum Mode { Original, Vector, Pair, Quad, Balanced, Trimmed, Mixed }
 
 fn select(value: &str, native: bool, unmodified: bool, joint: bool) -> Mode {
     if !native || !unmodified || joint {
@@ -68,13 +68,22 @@ fn select(value: &str, native: bool, unmodified: bool, joint: bool) -> Mode {
         "quad" => Mode::Quad,
         "balanced" => Mode::Balanced,
         "trimmed" => Mode::Trimmed,
+        "mixed" => Mode::Mixed,
         _ => Mode::Original,
     }
 }
 
 pub(super) fn requested() -> Mode {
+    static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(read_request)
+}
+
+fn read_request() -> Mode {
     let Ok(value) = std::env::var("LARP_SNAPSHOT_SCATTER") else { return Mode::Original };
-    if !matches!(value.as_str(), "vector" | "pair" | "quad" | "balanced" | "trimmed") {
+    if value == "mixed" && std::env::var("LARP_RT").as_deref() != Ok("hardware") {
+        return Mode::Original;
+    }
+    if !matches!(value.as_str(), "vector" | "pair" | "quad" | "balanced" | "trimmed" | "mixed") {
         return Mode::Original;
     }
     select(
@@ -123,16 +132,16 @@ fn shape(mode: Mode, count: u32, extent: Extent) -> Shape {
         Mode::Vector => 0,
         Mode::Pair => 1,
         Mode::Quad => 2,
-        Mode::Balanced | Mode::Trimmed if count >= 4 && extent.max <= 128 => 2,
-        Mode::Balanced | Mode::Trimmed if count >= 2 && extent.max <= 256 => 1,
-        Mode::Balanced | Mode::Trimmed => 0,
+        Mode::Balanced | Mode::Trimmed | Mode::Mixed if count >= 4 && extent.max <= 128 => 2,
+        Mode::Balanced | Mode::Trimmed | Mode::Mixed if count >= 2 && extent.max <= 256 => 1,
+        Mode::Balanced | Mode::Trimmed | Mode::Mixed => 0,
     };
     let groups = count.div_ceil(1 << log_slots);
     // Size the second dimension from the shortest entry. One very large
     // slot should not cause extra stripes across a whole batch of tiny ones.
-    let stripes = if matches!(mode, Mode::Balanced | Mode::Trimmed) {
+    let stripes = if matches!(mode, Mode::Balanced | Mode::Trimmed | Mode::Mixed) {
         let rows = extent.min.div_ceil(256 >> log_slots).clamp(1, 16);
-        if mode == Mode::Trimmed {
+        if matches!(mode, Mode::Trimmed | Mode::Mixed) {
             // Limit repeated table loads. Take the cap from the LONGEST
             // slot so a mixed run never grows from two turns to three.
             // An empty slot must still leave a valid dispatch dimension.
@@ -176,7 +185,7 @@ mod tests {
     fn native_snapshot_trials_exclude_previous_and_mixed_choices() {
         for (name, mode) in [
             ("vector", Mode::Vector), ("pair", Mode::Pair), ("quad", Mode::Quad), ("balanced", Mode::Balanced),
-            ("trimmed", Mode::Trimmed),
+            ("trimmed", Mode::Trimmed), ("mixed", Mode::Mixed),
         ] {
             assert_eq!(select(name, true, true, false), mode);
             assert_eq!(select(name, false, true, false), Mode::Original);
@@ -250,7 +259,7 @@ mod tests {
 
     #[test]
     fn shapes_keep_partial_groups_and_the_maximum_table_address() {
-        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced, Mode::Trimmed] {
+        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced, Mode::Trimmed, Mode::Mixed] {
             for n in 1..=MOST_GROUPS {
                 let s = shape(mode, n, Extent::new(64));
                 let slots = 1u32 << s.log_slots;
@@ -265,7 +274,7 @@ mod tests {
 
     #[test]
     fn every_stripe_and_lane_own_each_word_exactly_once() {
-        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced, Mode::Trimmed] {
+        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced, Mode::Trimmed, Mode::Mixed] {
             for size in [1, 2, 3, 4, 5, 31, 64, 65, 127, 128, 129, 255, 256, 257, 1025, 4097, 262_144] {
                 let count = if size > 4097 { 1 } else { 5 };
                 let s = shape(mode, count, Extent::new(size));

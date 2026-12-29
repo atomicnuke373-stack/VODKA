@@ -17,7 +17,7 @@ The first command only prints the plan and works on other platforms. The second 
 
 | Stage | Required result |
 | --- | --- |
-| Diagnostic tools | 19 pipeline tests, 7 PresentMon tests, 47 counter reader tests, 6 comparison plan tests and 5 verification tests |
+| Diagnostic tools | 19 pipeline tests, 7 PresentMon tests, 50 counter reader tests, 6 comparison plan tests and 5 verification tests |
 | Default | 47 GPU library tests and 41 streaming tests |
 | Continuation | 60 GPU library tests and 41 streaming tests |
 | Combined development build | 94 GPU library tests |
@@ -41,7 +41,7 @@ The first command only prints the plan and works on other platforms. The second 
 | Instance lookup | 5 continuation controls and 17 tests in each trial build |
 | Texture selection | 5 GPU tests and 4 Play binary tests in each trial build |
 | Translator queue | 10 continuation controls and 16 tests in each trial build |
-| Fed snapshot planning | Five continuation controls and 12 tests in each trial build |
+| Fed snapshot planning | Five continuation controls and 17 tests in each trial build |
 | Triangle copies | Fifteen tests in each trial build |
 | Barrier searches | 15 tests in the standard and continuation builds and 21 tests in each trial build |
 | Direct slab placement | 11 standard controls, 21 continuation controls and 28 tests in each trial build |
@@ -52,10 +52,10 @@ The first command only prints the plan and works on other platforms. The second 
 | Submission boundaries | 12 continuation controls, 28 trial tests and 29 in diagnostics |
 | Pipeline file reads and queue | 14 continuation controls and 28 tests in each trial build |
 | Disk to RAM storage | The 13 checks included in each streaming suite also run with diagnostics |
-| WARP | Twenty-two separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot, build target and scan fence tests |
+| WARP | Twenty-four separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot, repair replay, build target and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1553 Rust test executions including repeated controls, 84 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1565 Rust test executions including repeated controls, 87 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -63,7 +63,7 @@ The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-contr
 
 Use a separate, unscored `compiler-trials,diagnostics` build with the same switches as the trial and `LARP_LOG_TRIAL_COUNTS=1`. Keep this variable unset for performance runs. These counters are absent from a build without diagnostics. The release policy cannot enable them. They run only in the CLI process, without any background service.
 
-Look for `VODKA trials v12` in the private log. A successful device preparation checkpoint and each periodic gameplay report emit cumulative, process-wide integer totals. Start a fresh process for each arm and keep each process log separate. Compare the latest totals in a log, never the sum of its lines. Each field is read independently. A worker can straddle two adjacent samples. A truncated log, missing sample or unfinished preparation needs another run. A zero means no observation by that checkpoint. It cannot prove a missing feature or a failure.
+Look for `VODKA trials v13` in the private log. A successful device preparation checkpoint and each periodic gameplay report emit cumulative, process-wide integer totals. Start a fresh process for each arm and keep each process log separate. Compare the latest totals in a log, never the sum of its lines. Each field is read independently. A worker can straddle two adjacent samples. A truncated log, missing sample or unfinished preparation needs another run. A zero means no observation by that checkpoint. It cannot prove a missing feature or a failure.
 
 | Path | What the counts mean |
 | --- | --- |
@@ -91,10 +91,10 @@ With one completed plain-text diagnostic log containing the standard INFO target
 node scripts/trial-report.mjs trial.log
 ```
 
-The reader checks all 254 unsigned counters in every v12 record, beginning with sample one. It handles separate v11, v10, v9, v8, v7, v6, v5, v4, v3 and v2 logs with 244, 233, 225, 220, 199, 169, 145, 117, 86 and 67 counters. It also accepts a separate log from the v1 writer with 44 counters, validating and excluding its optional clamp and split summaries. Versions cannot be mixed. Earlier releases of the reader rejected those summaries as unexpected records. It rejects decreases, dropped-event notices, missing sequence numbers, mixed phases and unterminated lines. It can only cover the last complete sample in the file. Confirm normal exit separately. Use a single UTF-8 log up to 512 MiB, with lines no longer than 1,048,576 characters. Keep the original log private.
+The reader checks all 267 unsigned counters in every v13 record, beginning with sample one. It handles separate v12, v11, v10, v9, v8, v7, v6, v5, v4, v3 and v2 logs with 254, 244, 233, 225, 220, 199, 169, 145, 117, 86 and 67 counters. It also accepts a separate log from the v1 writer with 44 counters, validating and excluding its optional clamp and split summaries. Versions cannot be mixed. Earlier releases of the reader rejected those summaries as unexpected records. It rejects decreases, dropped-event notices, missing sequence numbers, mixed phases and unterminated lines. It can only cover the last complete sample in the file. Confirm normal exit separately. Use a single UTF-8 log up to 512 MiB, with lines no longer than 1,048,576 characters. Keep the original log private.
 
 - `cumulative` shows the most recent totals. `afterFirstSample` subtracts the first checkpoint to help separate initial setup from later work. It is null for a single sample.
-- `work` lists paths with observed activity. `fallback` lists paths with fallback observations, including modes that also did some work. In v2 through v12, `observed` lists paths with only checks or preparation counts and no recorded use or fallback. `unseen` lists switches with none of those observations. When a switch is unseen, check the requested value, feature set, adapter support and the workload.
+- `work` lists paths with observed activity. `fallback` lists paths with fallback observations, including modes that also did some work. In v2 through v13, `observed` lists paths with only checks or preparation counts and no recorded use or fallback. `unseen` lists switches with none of those observations. When a switch is unseen, check the requested value, feature set, adapter support and the workload.
 - Counts and indirect upload bytes are decimal strings to preserve 64-bit integers. The report contains no source log lines, paths, shader names or device identifiers. Check only for evidence that an arm ran. Do not deduce which modes were selected from the counters.
 
 Use these observations to choose focused follow-ups. Counts alone cannot establish saved time, peak memory, driver completion or output quality. The logging key already belongs to the runtime-only prefix. It changes no shader or cache format.
@@ -123,7 +123,7 @@ These counts do not measure GPU completion, memory bandwidth, latency or FPS. Ke
 
 ### Confirm paired copies and queue submissions
 
-The v6 through v12 `submissions` section reports two separate kinds of work. A count records what the CPU did. It cannot prove the GPU finished the work or saved time.
+The v6 through v13 `submissions` section reports two separate kinds of work. A count records what the CPU did. It cannot prove the GPU finished the work or saved time.
 
 - Under `triangles`, `pairs` and `shared` count position dispatches recorded with that program and the pairing flag set. `refused` is a requested program that fell back during setup. `generic` means a trial shader handled an ineligible mesh on its ordinary branch. `original` is the ordinary control. `inputs` covers all submitted triangle records, including original and fallback paths. `packedPairs` and `groupsAvoided` use each encoded command, accounting for bias, singleton triangles and the group limit. Check inputs separately from packed pairs. These counters cannot reveal vertex reuse, cache hits or bytes transferred.
 - Under `boundaries`, `visited` and `rejected` describe the search. `skipped` counts only bypassed rejections within the first four positions that the control would inspect. `restricted` counts a search stopped at that limit with unused attempts and further boundaries because of tracked restrictions. `shortTail` records an insufficient suffix. `veto` counts readback vetoes of the new searches. `checked` records comparisons that retained the control, and `report` records the existing report mode. The control and report arms can still do CPU work.
@@ -133,7 +133,7 @@ Reject any comparison failure, ordering violation, dependency warning or unmatch
 
 ### Confirm the paths each command uses
 
-The v5 through v12 `routes` section includes counts for the following experiments. Each is active only with its own prerequisites. Reads of separate fields can straddle a checkpoint.
+The v5 through v13 `routes` section includes counts for the following experiments. Each is active only with its own prerequisites. Reads of separate fields can straddle a checkpoint.
 
 | Path | Interpretation |
 | --- | --- |
@@ -174,7 +174,7 @@ Check new full chunks separately from reused full chunks. When new allocations f
 
 ### Interpret split calls
 
-The [split command experiment](frame-experiments.md#group-split-dispatches) writes one route and size per issued batch. A prepared record that fails to bind contributes no issued work. In v2 through v12 the `split` section counts explicit `ExecuteIndirect` and root writes. It excludes the writer, signature setup, words per write, state changes and work inside the driver.
+The [split command experiment](frame-experiments.md#group-split-dispatches) writes one route and size per issued batch. A prepared record that fails to bind contributes no issued work. In v2 through v13 the `split` section counts explicit `ExecuteIndirect` and root writes. It excludes the writer, signature setup, words per write, state changes and work inside the driver.
 
 | Active parts | Ordinary calls | Grouped calls | Late fallback calls |
 | --- | --- | --- | --- |
@@ -195,6 +195,7 @@ node scripts/trial-report.mjs --plan
 node scripts/trial-report.mjs --plan combined
 node scripts/trial-report.mjs --plan scatter-combined
 node scripts/trial-report.mjs --plan direct-scatter-combined
+node scripts/trial-report.mjs --plan direct-scatter-combined/LARP_SNAPSHOT_SCATTER/trimmed
 node scripts/trial-report.mjs --plan direct-scatter-combined/LARP_BARRIER_SEARCH/texture
 node scripts/trial-report.mjs --plan direct-combined/LARP_DIRECT_SLAB_FIT/index
 node scripts/trial-report.mjs --plan scatter-combined/LARP_HEAP_SCATTER_GROUP/omit
@@ -206,7 +207,7 @@ Each plan gives a matched reference and separate `timing` and `diagnostics` fiel
 
 To isolate heap grouping, compare `scatter-combined` against `scatter-combined/LARP_HEAP_SCATTER_GROUP/omit`. Both use heap scatter. This holds the other 28 choices fixed. For a one-factor repair, append the exact switch and one listed choice to the original combined name. To test the scan, use `LARP_SNAPSHOT_SCAN/fenced`. Omitting the scan would disable merging too, so the reader rejects that comparison. The first command lists the choices. Observation, check and disk-store modes need their own comparisons. Keep optional size bins, worker scheduling, promoted constants and first-use handoff separate.
 
-`--coverage` expects the requested comparison name and a v12 gameplay log. It shows cumulative activity by family and activity since the first sample when available. A family can include multiple code paths. In `programs`, check the specific triangle copy, packed read, instance search and position read programs, the direct slab allocator and the barrier search mode, especially `other` and `seen`. Linear copies are shared by two shaders and cannot identify which program handled indexed data. Review `buildWork` for the individual CPU shortcuts. The array reuse portion of the instance-table experiment is inactive in diagnostics. Investigate work outside the plan, fallback, unused modes and missing coverage before timing. These observations do not establish the environment, correct rendering, GPU completion or FPS.
+`--coverage` expects the requested comparison name and a v13 gameplay log. It shows cumulative activity by family and activity since the first sample when available. A family can include multiple code paths. In `programs`, check the specific triangle copy, packed read, instance search and position read programs, the direct slab allocator, barrier search mode and snapshot schedule, especially `other` and `seen`. Linear copies are shared by two shaders and cannot identify which program handled indexed data. Review `buildWork` for the individual CPU shortcuts. The array reuse portion of the instance-table experiment is inactive in diagnostics. Investigate work outside the plan, fallback, unused modes and missing coverage before timing. These observations do not establish the environment, correct rendering, GPU completion or FPS.
 
 ## Combined hardware comparison
 
@@ -232,7 +233,7 @@ Verify [submission boundaries](frame-experiments.md#finding-safe-submission-boun
 
 Compare [translator queue lookup and ranking](frame-experiments.md#finding-pending-work-on-the-cpu) with the same worker limits and other trial settings. Keep list submission order and worker admission unchanged. Confirm the diagnostic counts before testing with diagnostics off.
 
-Check the [fed snapshot shader](frame-experiments.md#fed-snapshot-shader) on its ordinary path first. Keep the rest of the group fixed when adding each of the vector, pair, quad, balanced and trimmed schedules. Verify the actual dispatch and the unchanged fallback for odd byte counts.
+Check the [fed snapshot shader](frame-experiments.md#fed-snapshot-shader) on its ordinary path first. Hold the full group fixed and compare mixed with trimmed to isolate [exact payload repairs](frame-experiments.md#mixed-snapshot-repairs). Compare each of the other four schedules with the same parent. Verify ordinary dispatch, repaired batches and fallback separately.
 
 Keep slot reuse enabled for [reuse of equal-sized buffers](buffer-experiments.md#reuse-of-equal-sized-buffers). Add the short, long and tight sizing trials separately to the same complete group. Check the 4 MiB budget class and sustained identical widths before scoring tight. Compare the previous bump-only bins with reuse disabled in a separate pair. Confirm that shortened heaps were published before attributing any memory change to sizing.
 
@@ -242,7 +243,7 @@ Repeat the same group with the [promoted constant experiment](frame-experiments.
 
 Build one private `compiler-trials` binary without `continuation` and record its digest. Use exactly this binary for both arms with isolated saves and settings. Start each arm in a fresh process on the same adapter. For both arms use hardware RT, all original shadows and graphics, native 3440 × 1440, no mods, no upscaling and no frame generation. Verify the internal render resolution and output mode. Use `LARP_RT=hardware` and `LARP_NO_MODS=1` in both arms. Leave joint, packing, tracing, counter collection and observation switches unset.
 
-The table defines four starting comparisons. For `control` and `combined`, leave heap scatter off and its grouping switch unset. For `scatter-control` and `scatter-combined`, set `LARP_HEAP_SCATTER=1` in both arms. These groups leave `LARP_FED_DIRECT` unset and request 29 and 30 switches respectively. The corresponding comparisons with the `direct-` prefix set `LARP_FED_DIRECT=1` in both arms and add one placement switch in the combined arm. Only `direct-scatter-combined` requests all 31 choices. Check device support and do not override an alias opt-out. Start each control with all table switches unset. These are experimental comparisons. For a second comparison keep the full group fixed and vary the existing [first-use handoff](frame-experiments.md#first-use-of-unrelated-pipelines) between `1`, `wide` and `spread`. Retain the winning combination only after the complete comparison with its matched control. Never disable the first-use lock.
+The table defines four starting comparisons. For `control` and `combined`, leave heap scatter off and its grouping switch unset. For `scatter-control` and `scatter-combined`, set `LARP_HEAP_SCATTER=1` in both arms. These groups leave `LARP_FED_DIRECT` unset and request 30 and 31 switches respectively. The corresponding comparisons with the `direct-` prefix set `LARP_FED_DIRECT=1` in both arms and add one placement switch in the combined arm. Only `direct-scatter-combined` requests all 32 choices. Check device support and do not override an alias opt-out. Start each control with all table switches unset. These are experimental comparisons. For a second comparison keep the full group fixed and vary the existing [first-use handoff](frame-experiments.md#first-use-of-unrelated-pipelines) between `1`, `wide` and `spread`. Retain the winning combination only after the complete comparison with its matched control. Never disable the first-use lock.
 
 | Switch | Combined value | Compare if this factor regresses |
 | --- | --- | --- |
@@ -250,6 +251,7 @@ The table defines four starting comparisons. For `control` and `combined`, leave
 | `LARP_COPY_SLAB_SEARCH` | `bound` | `rank`, then separate `rescue` and `join` memory trials |
 | `LARP_COPY_SLAB_BATCH` | `native` | Check actual device support and eligible groups separately |
 | `LARP_BARRIER_SEARCH` | `combined` | `texture`, `snapshot` |
+| `LARP_SNAPSHOT_SCATTER` | `mixed` | `trimmed`, `balanced`, `quad`, `pair`, `vector` |
 | `LARP_DIRECT_SLAB_FIT` | `compact` | `index`, `join`, `hint`, `small` in direct comparisons |
 | `LARP_TIGHT_HASH_BUFFERS` | `1` | Check driver support and padding with `observe` separately |
 | `LARP_PIPELINE_BLOB_READ` | `borrow` | Compare `reuse`, `striped` and `combined` separately on cold and warm loads |
@@ -285,6 +287,8 @@ The table defines four starting comparisons. For `control` and `combined`, leave
 5. If any result regresses, remove one factor at a time from the same complete group to locate interactions. Test the implicated alternatives with the remaining factors fixed. Repair the cause, repeat the focused test and the combined comparison, and keep the failed runs. Require credible speed and visual evidence before proposing a default change.
 
 Check [packed index reads](frame-experiments.md#packed-index-reads) and [card refresh searches](frame-experiments.md#finding-writers-during-a-card-refresh) individually and with the same group. Reject a card refresh mismatch even after the last sample.
+
+Version 13 adds [`snapshotScatter`](frame-experiments.md#mixed-snapshot-repairs). Each mode counts recorded batches. `mixed` requires a real repair. `clean` counts ordinary aligned batches using that schedule. `original` counts batches using the original shader. `fallback` counts requested batches that could not use the selected shader. `runs` and `slots` cover all shader batches. `copies` and `bytes` cover just the repaired payloads. A clean hit alone cannot verify the repair path.
 
 Version 12 adds [`barrierSearch`](frame-experiments.md#searching-pending-barriers). A checked decision contributes to one selected mode. Check texture and source activity independently in a combined run. `prefix` counts prior texture records already checked for ordering boundaries. `table` and `single` count indexed texture decisions and their single-resource subset. `source` counts indexed source decisions. `fallback` reports capacity limits or allocation failures. Any nonzero `mismatch` invalidates the entire diagnostic.
 
