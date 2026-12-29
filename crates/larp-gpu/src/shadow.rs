@@ -889,6 +889,43 @@ pub(crate) fn test_retirements(
     free
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn protect_scans() -> bool {
+    scan_results::mode() != scan_results::Mode::Original
+}
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+impl Flights {
+    /// The most recent submission that still holds at least one of these
+    /// bytes. Ranges of a single host copy, joined and sorted. Submission
+    /// numbers are monotone and the relay retires them in FIFO order.
+    fn latest_in(&self, ranges: &[(usize, usize)]) -> u64 {
+        let Some(&(lo, _)) = ranges.first() else { return 0 };
+        let hi = ranges.last().unwrap().1;
+        self.0.iter().filter_map(|(&(a, b), &(count, last))| {
+            if count == 0 || a >= b || b <= lo || a >= hi {
+                return None;
+            }
+            let i = ranges.partition_point(|&(_, end)| end <= a);
+            ranges.get(i).is_some_and(|&(from, _)| from < b).then_some(last)
+        }).max().unwrap_or(0)
+    }
+}
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+impl Shadow {
+    pub(crate) fn scan_pending(&self) -> bool {
+        !self.owned && !self.carded() && self.has_pending.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn scan_through(&self, ranges: &[(usize, usize)]) -> u64 {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.flights.lock().unwrap_or_else(|e| e.into_inner()).latest_in(ranges)
+    }
+}
+
 /// The merge of what the card wrote in a stretch of a copy. `now` is what
 /// the card's memory holds there, read once; `was` is the copy's reference
 /// for the stretch (its snapshot, or the CPU's side of a copy in the card's
@@ -1938,7 +1975,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     match scan_results::mode() {
         scan_results::Mode::Slots => return scan_results::ordered::<false>(groups, count),
         scan_results::Mode::Check => return scan_results::ordered::<true>(groups, count),
-        scan_results::Mode::Original => {}
+        scan_results::Mode::Original | scan_results::Mode::Fenced => {}
     }
     original_pieces(groups, count)
 }
@@ -3928,6 +3965,13 @@ impl Shadow {
                     .collect()
             };
             drop(written);
+            // A CPU refresh can update both sides of a comparison. In
+            // protected trials, hand a dirty pending page back to the
+            // existing settle and write-watch retry before changing it.
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if !stale.is_empty() && self.card.is_none() && protect_scans() {
+                return true;
+            }
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {

@@ -12131,6 +12131,8 @@ struct RefreshSpan {
 
 #[derive(Default)]
 struct SubmitCopies {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    scan_owners: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
     items: Vec<CardStep>,
     has_run: bool,
     // (list, from, to) for each shadow. Keep disjoint shader writes separate.
@@ -12158,14 +12160,48 @@ impl SubmitCopies {
         &mut self.spans[*index]
     }
 
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    fn wait_for_scans(&mut self) {
+        if self.scan_owners.is_empty() {
+            return;
+        }
+        let mut last = 0;
+        let mut ranges = Vec::new();
+        for (owner, shadow) in self.scan_owners.drain() {
+            let writes = &self.gpu_writes[&owner];
+            ranges.clear();
+            join_ranges(&mut ranges, writes.iter().map(|&(_, a, b)| (a, b)));
+            last = last.max(shadow.scan_through(&ranges));
+        }
+        // There are no list, copy, snapshot or flight locks held here.
+        // FINISHED advances only after the relay has compared, merged
+        // and retired the landed declarations. The submission lock keeps
+        // subsequent writes out while we pick and wait for this point.
+        if last > finished() {
+            sendprep::blocked();
+            relay_wait(WHY_READ, |_| finished() >= last);
+            self.snapshot(&line());
+        }
+    }
+
     fn gather(&mut self, list: usize, steps: &[Step]) {
         let checking = !self.written.is_empty();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let protect = checking && crate::shadow::protect_scans();
         for (i, step) in steps.iter().enumerate() {
             if checking && let Some(item) = CardStep::of(list, i, step) {
                 match item.kind {
                     CardKind::Run => self.has_run = true,
                     CardKind::GpuWrite => {
                         self.gpu_writes.entry(item.shadow_ptr).or_default().push((list, item.from, item.to));
+                        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                        if protect
+                            && let Step::GpuWrite(shadow, ..) = step
+                            && shadow.scan_pending()
+                            && touches(&self.written, item.from, item.to)
+                        {
+                            self.scan_owners.entry(item.shadow_ptr).or_insert_with(|| shadow.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -12187,6 +12223,8 @@ impl SubmitCopies {
     }
 
     fn reset(&mut self) {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        self.scan_owners.clear();
         self.items.clear();
         self.has_run = false;
         self.gpu_writes.reuse();
@@ -12229,6 +12267,14 @@ fn prepare_copies(runs: &[&HostList], late: bool, copies: &mut SubmitCopies) -> 
     }
     for (i, list) in runs.iter().enumerate() {
         copies.gather(i, &list.deferred().copies);
+    }
+    // Ordinary title copies already wait for overlapping destinations.
+    // Card-planned copies reject such destinations and card refreshes
+    // exclude another writer of their target range. Guard shader writes
+    // before building those plans, while the line can only shrink.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if late {
+        copies.wait_for_scans();
     }
     if planning && !copies.has_run && !copies.items.is_empty() {
         #[cfg(feature = "compiler-trials")]

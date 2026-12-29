@@ -336,6 +336,10 @@ const clampTrial = [
     ]),
 ];
 const scanBase = [
+    ...names("host::lazy_touch_and_submit_tests", [
+        "gathered_steps_match_recorded_order_and_blocking_across_repeated_lists",
+        "repeated_list_waits_before_its_first_cpu_fill",
+    ]),
     "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
     ...names("shadow::wide_pool_tests", [
         "wide_for_each_handles_empty_single_and_large_batches",
@@ -357,6 +361,8 @@ const scanChecks = [
         "an_unpublished_slot_cannot_mean_no_changes",
         "unaligned_and_empty_scans_use_the_same_bytes_on_the_worker_pool",
         "many_tiny_scans_and_empty_gaps_share_jobs_without_sharing_masks",
+        "overlapping_writes_wait_for_the_last_holder_on_that_copy_only",
+        "latest_in_matches_a_fifo_with_closed_and_repeated_declarations",
     ]),
 ];
 

@@ -563,8 +563,17 @@ For CPU-side comparisons, the existing worker pool compares each 64 KiB piece wi
 | Value | Result collector |
 | --- | --- |
 | Unset | Original append and sort |
+| `fenced` | Use the original collector with the same overlap protection as the other scan trials |
 | `slots` | Keep one 32-bit mask per part. Publish it at an assigned index and expand changed pieces in the original scan order. Direct output for a single job |
 | `check` | Feed both collectors from the same comparisons. Log disagreements and use the original result |
+
+### Overlapping writes during comparison
+
+The relay can still be looking at an older submission when a later one writes the same CPU mirror. A [Rust slice](https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html) requires stable bytes. A [mapped resource](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12resource-map) alone does not order CPU and GPU access.
+
+All three scan trials check active writes to that mirror before planning. For intersecting shader writes, wait for the last submission that holds those bytes, including ranges closed by a copy. Recheck the line before planning after a wait. Do not wait with a list, snapshot or range lock held. A dirty pending page that could change both inputs uses the existing settle and write-watch retry. GPU-only comparisons keep their own path. This protection can introduce waits and change the outcome of conflicting title writes. The ordinary path stays unchanged.
+
+Run the same scene with the switch unset, then `fenced`, `check`, then `slots`. Compare `slots` to `fenced` to isolate collection time. Compare each to unset for total effect. Record added read and stale waits, stale pages, relay activity, comparisons, visual motion and frame tails. Stop on a new race, missing output, device removal or an unaccounted ordering change. Simulation cannot prove device ordering.
 
 A job can contain many parts. Each part covers at most 1 MiB, touching up to 17 pieces with an unaligned start. The mask reserves an invalid value so an unpublished result cannot silently look unchanged. Only the returned list is compacted. The checks never re-read the live data to simulate a second instant. The comparison width, bytes, ordering, worker count, snapshots and GPU work are unchanged. No cache invalidation is needed.
 

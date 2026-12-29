@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Original,
+    Fenced,
     Slots,
     Check,
 }
@@ -17,6 +18,7 @@ fn select(value: &str, no_mods: bool, mixed: bool) -> Mode {
         return Mode::Original;
     }
     match value {
+        "fenced" => Mode::Fenced,
         "slots" => Mode::Slots,
         "check" => Mode::Check,
         _ => Mode::Original,
@@ -150,7 +152,7 @@ mod tests {
 
     #[test]
     fn scan_modes_require_no_mods_and_exclude_joint_runs() {
-        for (name, value) in [("slots", Mode::Slots), ("check", Mode::Check)] {
+        for (name, value) in [("slots", Mode::Slots), ("check", Mode::Check), ("fenced", Mode::Fenced)] {
             assert_eq!(select(name, true, false), value);
             assert_eq!(select(name, false, false), Mode::Original);
             assert_eq!(select(name, true, true), Mode::Original);
@@ -270,5 +272,71 @@ mod tests {
             views.push((PIECE - 5, at, at + n));
         }
         compare(&now, &old, &views);
+    }
+
+    #[test]
+    fn overlapping_writes_wait_for_the_last_holder_on_that_copy_only() {
+        let mut first = super::super::Flights::default();
+        let mut other = super::super::Flights::default();
+        first.declare((10, 20), 2);
+        first.declare((10, 20), 2);
+        first.declare((12, 16), 5);
+        first.declare((10, 20), 8);
+        first.declare((21, 22), 9);
+        other.declare((10, 20), 11);
+        let writes = [(0, 9), (12, 14), (20, 21), (23, 31)];
+        assert_eq!(first.latest_in(&writes), 8);
+        assert_eq!(other.latest_in(&writes), 11);
+        assert_eq!(first.latest_in(&[(20, 21)]), 0);
+        assert_eq!(first.latest_in(&[(8, 10), (22, 23)]), 0);
+        assert!(first.done(&[(10, 20)]).is_empty());
+        assert_eq!(first.latest_in(&writes), 8);
+        assert_eq!(first.done(&[(12, 16)]), [(12, 16)]);
+        assert_eq!(first.done(&[(10, 20)]), [(10, 20)]);
+        assert_eq!(first.latest_in(&writes), 0);
+        assert_eq!(first.latest_in(&[(21, 23)]), 9);
+        assert_eq!(first.latest_in(&[]), 0);
+    }
+
+    #[test]
+    fn latest_in_matches_a_fifo_with_closed_and_repeated_declarations() {
+        let mut seed = 0x276358dbusize;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 12) % n
+        };
+        let mut flights = super::super::Flights::default();
+        let mut fifo = std::collections::VecDeque::new();
+        for number in 1..=4096u64 {
+            let mut row = Vec::new();
+            for _ in 0..next(14) {
+                let a = next(200);
+                let span = (a, a + next(8));
+                flights.declare(span, number);
+                // Both closing and writing declare the same way.
+                flights.declare(span, number);
+                if !row.contains(&span) {
+                    row.push(span);
+                }
+            }
+            fifo.push_back((number, row));
+            if fifo.len() > 9 || next(3) == 0 {
+                let (_, old) = fifo.pop_front().unwrap();
+                let _ = flights.done(&old);
+            }
+            let mut query = Vec::new();
+            for _ in 0..next(12) {
+                let a = next(210);
+                query.push((a, a + 1 + next(7)));
+            }
+            let expected = fifo.iter().rev().find(|(_, row)| {
+                row.iter().any(|&(a, b)| a < b && query.iter().any(|&(lo, hi)| a < hi && lo < b))
+            }).map_or(0, |(k, _)| *k);
+            assert_eq!(flights.latest_in(&super::super::joined(query)), expected);
+        }
+        for (_, row) in fifo {
+            let _ = flights.done(&row);
+        }
+        assert_eq!(flights.latest_in(&[(0, usize::MAX)]), 0);
     }
 }
