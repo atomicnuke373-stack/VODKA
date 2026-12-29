@@ -60,6 +60,11 @@ counters! {
     TILED_UPLOADS, TILED_ROW_FALLBACK, TILE_GROUPS_AVOIDED, TILE_PASS_FALLBACK,
 }
 
+// Keep the original v1 record and its offline reader compatible.
+pub(crate) static CLAMP_CHECKED: Counter = Counter(AtomicU64::new(0));
+pub(crate) static CLAMP_ELIGIBLE: Counter = Counter(AtomicU64::new(0));
+pub(crate) static CLAMP_SINGLE: Counter = Counter(AtomicU64::new(0));
+
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
     let mut text = format!("VODKA trials v1 phase={phase} sample={sample}");
     for &(name, counter) in fields {
@@ -73,6 +78,15 @@ fn report(phase: &str) {
     if ENABLED.load(Relaxed) {
         let sample = SERIAL.fetch_add(1, Relaxed) + 1;
         tracing::info!("{}", line(phase, sample, FIELDS));
+        let checked = CLAMP_CHECKED.0.load(Relaxed);
+        if checked > 0 {
+            tracing::info!(
+                phase, sample, checked,
+                eligible = CLAMP_ELIGIBLE.0.load(Relaxed),
+                single = CLAMP_SINGLE.0.load(Relaxed),
+                "Indirect argument clamp selection"
+            );
+        }
     }
 }
 

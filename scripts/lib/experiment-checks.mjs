@@ -230,6 +230,45 @@ const prebuildTrial = names("rt::prebuild::deferred::tests", [
     "title_hits_skip_copies_but_bypasses_keep_adjusted_inputs",
 ]);
 
+const clampBase = [
+    ...names("indirect::guarded_tests", [
+        "clamp_hoist_off_keeps_legacy_recording",
+        "clamp_hoist_separates_budgeted_outputs_and_rejects_stale_sources",
+        "guarded_is_sorted_and_unique",
+        "every_guarded_program_is_found",
+        "indirect_records_use_the_supplied_buffers_even_with_wider_aliases",
+        "indirect_records_check_both_ends_and_preserve_64_bit_ranges",
+        "indirect_host_offsets_and_scratch_dispatch_must_fit",
+        "guarded_dispatch_layout_preserves_padding_and_checks_offsets",
+        "guarded_programs_otherwise_run_unclamped",
+    ]),
+    ...names("indirect::tests", [
+        "adaptive_parts_round_up_and_preserve_the_full_clamp_limit",
+        "adaptive_lists_use_the_current_render_grid",
+        "adaptive_lists_require_matching_capacities",
+        "pipeline_flags_match_indirect_program_classification",
+        "native_decal_parts_require_live_word_and_mask_lengths",
+        "adaptive_split_is_opt_in_and_requires_a_known_one_dimensional_list",
+        "oversized_scattering_and_trail_passes_split_in_parts",
+        "both_final_gathers_split_through_native_5k2k",
+        "final_gather_capacity_depends_on_render_grid_and_checkerboarding",
+        "split_records_fit_the_host_signature_and_scratch",
+        "expand_rect_vertices_scales_three_to_six",
+        "validate_layout_accepts_draw_and_indexed_rect_expand",
+        "indirect_clamp_source_compiles_with_rect_expand",
+    ]),
+];
+const clampTrial = [
+    ...clampBase,
+    ...names("indirect::single::tests", [
+        "request_requires_supported_native_trials",
+        "refuses_repeats_rectangles_checks_bad_layouts_and_multiple_records",
+        "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
+    ]),
+];
+const clampReadback = "indirect::single::readback::warp_matches_scalar_and_selected_clamps_to_groups_and_cpu";
+const clampMarker = "WARP clamp verified 414 cases on two queues for three paths";
+
 const warp = [
     ["Indirect geometry", "rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues",
         "WARP decoder dispatch verified for 208 direct and 80 indirect outputs"],
@@ -284,6 +323,11 @@ export function plan() {
             "rt::prebuild::tests::sampled_hit_returns_direct_value_and_disables_on_mismatch",
             "rt::prebuild::deferred::tests::sampled_projected_disagreement_disables_the_same_device_cache",
         ]),
+        suite("Indirect control", gpu, "continuation", clampBase),
+        suite("Single argument", gpu, "compiler-trials", clampTrial),
+        suite("Single argument diagnostics", gpu, "compiler-trials,diagnostics", clampTrial),
+        suite("Clamp readback", gpu, "compiler-trials", [clampReadback], clampMarker),
+        suite("Clamp diagnostic readback", gpu, "compiler-trials,diagnostics", [clampReadback], clampMarker),
         ...warp.map(([title, name, marker]) => suite(title, gpu, "compiler-trials", [name], marker)),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {

@@ -41,16 +41,26 @@ use windows::core::s;
 
 use crate::host::{HostList, host};
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod single;
+
 // Build once when compiling the clamp. Even when draw.rs can skip a suffix,
 // the shader writes the full set with the same group bases and scratch stride.
 fn clamp_source(parts: u32) -> String {
+    program_source(parts, GROUP_ENTRY, GROUP_INIT, GROUP_CHARGE, GROUP_REPORT)
+}
+
+// Both variants share the exact input checks, cost calculation, change
+// detection, record expansion and output layout. Only the participants
+// and the charge for a group of active records can differ.
+fn program_source(parts: u32, entry: &str, init: &str, charge: &str, report: &str) -> String {
     format!(
         "static const uint SPLIT = {parts}u;\n\
          static const uint BUDGET = {BUDGET}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
          static const uint RUN = {RUN}u;\n\
          static const uint PART = {PART}u;\n\
-         static const uint PART_WORDS = {}u;\n{SOURCE}",
+         static const uint PART_WORDS = {}u;\n{BINDINGS}{entry}{LOAD}{init}{CONSTRAIN}{charge}{CHANGED}{report}{OUTPUT}",
         PART_BYTES / 4
     )
 }
@@ -59,7 +69,7 @@ fn clamp_source(parts: u32) -> String {
 // Wine, vkd3d-shader's, which lacks `ByteAddressBuffer`/`RWByteAddressBuffer`
 // methods, `[allow_uav_condition]`, and embedded `[RootSignature(...)]`.
 // Root SRVs/UAVs take structured word buffers identically.
-const SOURCE: &str = r#"
+const BINDINGS: &str = r#"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -85,7 +95,9 @@ RWStructuredBuffer<uint> budget : register(u1);
 static const uint MOST_DRAW = 1u << 23;
 // Groups of one dispatch; more run empty.
 static const uint GROUPS = 1u << 20;
-// Each group charges the budget once: the costs of its records go here,
+"#;
+
+const GROUP_ENTRY: &str = r#"// Each group charges the budget once: the costs of its records go here,
 // one thread charges their sum, saturating as each record would in lane
 // order, and every thread then reads whether its own record fitted. A
 // compare and swap per record, 64 threads racing for one word, cost a
@@ -99,7 +111,9 @@ groupshared uint all_asked;
 groupshared uint changed_count;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    uint eff_count = records;
+"#;
+
+const LOAD: &str = r#"    uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
     // diagnostics): budget word 7 counts a record that asks more than
     // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
@@ -169,13 +183,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
     uint3 orig = uint3(0, 0, 0);
-    if (gi == 0) {
+"#;
+
+const GROUP_INIT: &str = r#"    if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
         changed_count = 0;
         group_all_fit = 0;
     }
-    if (active && rkind <= 1) {
+"#;
+
+const CONSTRAIN: &str = r#"    if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
         orig = uint3(want.x, want.y, 0u);
@@ -230,7 +248,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
-    costs[gi] = cost;
+"#;
+
+const GROUP_CHARGE: &str = r#"    costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
     if (active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
@@ -303,7 +323,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     bool over = active && group_all_fit == 0u && fits[gi] == 0u;
     if (active) {
         // Aggregate changed records in groupshared memory instead of per-thread global atomics (#1477).
-        bool changed;
+"#;
+
+const CHANGED: &str = r#"        bool changed;
         if (rkind <= 1) {
             uint2 out2 = over ? uint2(0, 0) : draw_counts;
             changed = out2.x != orig.x || out2.y != orig.y;
@@ -311,7 +333,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             uint3 out3 = over ? uint3(0, 0, 0) : groups;
             changed = out3.x != orig.x || out3.y != orig.y || out3.z != orig.z;
         }
-        if (changed) {
+"#;
+
+const GROUP_REPORT: &str = r#"        if (changed) {
             uint was;
             InterlockedAdd(changed_count, 1u, was);
         }
@@ -328,7 +352,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], changed_count, was);
         }
     }
-    if (!active) {
+"#;
+
+const OUTPUT: &str = r#"    if (!active) {
         return;
     }
     if (rkind <= 1) {
@@ -368,6 +394,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 struct Clamp {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    single: Option<single::Trial>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -397,7 +425,13 @@ pub(crate) fn own_pipeline() -> Option<&'static ID3D12PipelineState> {
 
 fn make() -> windows::core::Result<Clamp> {
     let device = &host().ok_or_else(windows::core::Error::empty)?.device;
-    make_for(device)
+    let baseline = make_for(device)?;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let baseline = Clamp {
+        single: single::Trial::configured(device, &baseline.root),
+        ..baseline
+    };
+    Ok(baseline)
 }
 
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
@@ -408,11 +442,16 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let root = root_signature(device)?;
     let pso = make_pass(device, source, &root)?;
-    Ok(Clamp { root, pso })
+    Ok(Clamp {
+        root,
+        pso,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        single: None,
+    })
 }
 
 /// A compute pipeline over arguments from `source`, with `root`: made by any `D3DCompile`, so
-/// `source` keeps to what [`SOURCE`] does.
+/// `source` keeps to what [`clamp_source`] does.
 pub(crate) fn make_pass(
     device: &ID3D12Device,
     source: &str,
@@ -1269,7 +1308,11 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
             }
             if !bound {
                 l.SetComputeRootSignature(&c.root);
-                l.SetPipelineState(&c.pso);
+                #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+                let pipeline = &c.pso;
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let pipeline = single::pipeline(c, passes);
+                l.SetPipelineState(pipeline);
                 l.SetComputeRootUnorderedAccessView(4, budget);
                 bound = true;
             }
