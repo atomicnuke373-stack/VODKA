@@ -58,6 +58,8 @@ pub(crate) mod indirect_pixel;
 mod constant_scan;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod pipeline_holds;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod cbv_reuse;
 mod inline_bind;
 mod water;
 
@@ -1147,6 +1149,8 @@ struct DrawFlags {
     transient_mode: TransientMode,
     unified: bool,
     cbv_scratch_reuse: bool,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    cbv_policy: cbv_reuse::Mode,
     /// [`host_view_cache_enabled`].
     host_view_cache: bool,
 }
@@ -1177,6 +1181,8 @@ impl Default for DrawFlags {
             transient_mode: transient_mode(),
             unified: bind_unified(),
             cbv_scratch_reuse: State::cbv_scratch_reuse_enabled(),
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            cbv_policy: cbv_reuse::mode(),
             host_view_cache: host_view_cache_enabled(),
         }
     }
@@ -14264,8 +14270,11 @@ impl State {
             .any(|b| b.start < end && address < b.start.saturating_add(b.len));
         #[cfg(feature = "compiler-trials")]
         upload_search::Site::FillOverlap.result(self.upload_blocks.len(), overlap, false);
-        !overlap
-            && !crate::regions::touches_owned(address as usize, size as usize)
+        !overlap && Self::cbv_region_clear((address, size))
+    }
+
+    fn cbv_region_clear((address, size): (u64, u32)) -> bool {
+        !crate::regions::touches_owned(address as usize, size as usize)
             && !crate::regions::in_execute_read(address as usize, size as usize)
     }
 
@@ -14456,20 +14465,45 @@ impl State {
         // Fast path 2: per-list cache for upload blocks, unwritten pieces, aligned
         // on-card buffers (scoped by prepare_cbv_cache),
         // and deferred CPU scratch fills.
-        if let Some(gpu) = self.cached_cbv(range, CbvFill::Title, || {
+        let current_cpu = || {
             !crate::heapfeed::holds(address, len)
                 && !crate::pieces::holds(address, len)
                 && promoted_mirror_source(list, address, len) == PromotedSource::Cpu
-        }) {
+        };
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let searched = if self.flags.cbv_policy != cbv_reuse::Mode::Original {
+            let result = cbv_reuse::lookup(
+                self.flags.cbv_policy, &mut self.cbv_gpu_cache, self.cbv_epoch, &self.upload_blocks, range,
+                || Self::cbv_region_clear(range) && current_cpu(),
+            );
+            match result {
+                cbv_reuse::Decision::Hit(gpu) => return Ok(gpu),
+                cbv_reuse::Decision::Miss(index, clear) => Some((index, clear)),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let searched: Option<(Option<usize>, bool)> = None;
+        if searched.is_none()
+            && let Some(gpu) = self.cached_cbv(range, CbvFill::Title, current_cpu)
+        {
             return Ok(gpu);
         }
+        // The same exclusive borrow of State covers this search and the
+        // eventual fill. No block is appended, removed or resized here.
+        let block = if let Some((index, _)) = searched {
+            match index { Some(i) => Some(&mut self.upload_blocks[i]), None => None }
+        } else {
+            self.upload_for_site(
+                address,
+                #[cfg(feature = "compiler-trials")]
+                upload_search::Site::PromotedCbv,
+            )
+        };
         // A short block cannot supply the entire aligned root view. Limit
         // the CPU read to the block as well as padding the destination.
-        if let Some(block) = self.upload_for_site(
-            address,
-            #[cfg(feature = "compiler-trials")]
-            upload_search::Site::PromotedCbv,
-        ) {
+        if let Some(block) = block {
             let Some((_, gpu, block_left)) = Self::upload_view_left(block, list, address) else {
                 PromotedNull::Missed.mark(steady_out);
                 return Ok(crate::shadow::zeros().unwrap_or(0));
@@ -14513,8 +14547,22 @@ impl State {
         }
         if let Some((sg, to)) = cbv_scratch(list, len, len) {
             let disposition = list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-            let cpu = source == PromotedSource::Cpu && !crate::heapfeed::holds(address, len) && self.cbv_fill_range(range);
-            self.cache_cbv(range, sg, CbvFill::Title.deferred(disposition, cpu));
+            let original = || {
+                let cpu = source == PromotedSource::Cpu
+                    && !crate::heapfeed::holds(address, len) && self.cbv_fill_range(range);
+                CbvFill::Title.deferred(disposition, cpu)
+            };
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let fill = if let Some((_, clear)) = searched {
+                cbv_reuse::admit(clear, source, disposition, || {
+                    !crate::heapfeed::holds(address, len) && Self::cbv_region_clear(range)
+                })
+            } else {
+                original()
+            };
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let fill = original();
+            self.cache_cbv(range, sg, fill);
             return Ok(sg);
         }
         PromotedNull::Missed.mark(steady_out);
@@ -21775,8 +21823,14 @@ mod tests {
         let first = state.promoted_cbv_gpu(&list, false, 0, 0).unwrap();
         assert_ne!(first, 0);
         assert_eq!(state.cbv_gpu_cache[&(address, 16)].gpu, first);
-        assert_eq!(state.cbv_gpu_cache[&(address, 16)].fill, Some(CbvFill::Title));
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let classify_first = matches!(state.flags.cbv_policy, cbv_reuse::Mode::Original | cbv_reuse::Mode::Checked);
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let classify_first = true;
+        assert_eq!(state.cbv_gpu_cache[&(address, 16)].fill, classify_first.then_some(CbvFill::Title));
         let reuse = State::cbv_scratch_reuse_enabled();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let reuse = reuse || state.flags.cbv_policy == cbv_reuse::Mode::Checked;
         list.bump_indirect_epoch();
         state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
         let second = state.promoted_cbv_gpu(&list, false, 0, 0).unwrap();
@@ -21784,6 +21838,16 @@ mod tests {
             assert_eq!(second, first);
         } else {
             assert_ne!(second, first);
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if state.flags.cbv_policy == cbv_reuse::Mode::Repeat {
+            // Epoch one was unclassified. Epoch two admits a fresh CPU
+            // fill. Only a third clean epoch can demonstrate actual reuse.
+            assert_eq!(state.cbv_gpu_cache[&(address, 16)].fill, Some(CbvFill::Title));
+            list.bump_indirect_epoch();
+            state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
+            assert_eq!(state.promoted_cbv_gpu(&list, false, 0, 0).unwrap(), second);
+            assert_eq!(state.cbv_gpu_cache[&(address, 16)].epoch, list.indirect_epoch());
         }
         state.set_table(true, 0, handle);
         assert_eq!(state.promoted_cbv_gpu(&list, true, 0, 0).unwrap(), second);

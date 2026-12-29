@@ -313,6 +313,37 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const cbvBase = [
+    ...names("draw::tests", [
+        "promoted_shadow_is_optional_only_for_ordered_cpu_fills",
+        "promoted_same_list_write_forces_card_reads_for_padded_srv_and_cbv",
+        "promoted_cpu_fills_exclude_in_flight_writes_to_the_source",
+        "unaligned_fed_cbvs_only_fill_transient_cpu_ranges",
+        "fed_cbv_card_snapshots_reuse_only_within_an_unwritten_epoch",
+        "fed_frame_snapshot_never_falls_back_to_deferred_transient_read",
+        "promoted_cbv_scratch_zeroes_only_the_aligned_tail",
+        "promoted_cbv_upload_requires_the_whole_aligned_view",
+        "promoted_cbv_scratch_expires_on_indirect_epoch_change",
+        "deferred_cbvs_revalidate_independently_and_raw_slots_expire",
+        "disabled_cbv_revalidation_always_misses_stale_epoch_entries",
+        "cbv_scope_and_epoch_reuse_invalidate_all_entries",
+        "cbv_revalidation_rejects_ambiguous_sources_and_uses_exact_bytes",
+    ]),
+    "pipeline::manifest::tests::nonrt_vram_switches_preserve_blob_and_manifest_identity",
+];
+const cbvChecks = [
+    ...cbvBase,
+    ...names("draw::cbv_reuse::tests", [
+        "keep_original_switches_and_independent_guards",
+        "one_search_matches_point_and_whole_range_references",
+        "a_partial_overlap_must_not_hide_a_later_point_hit",
+        "first_repeat_requires_a_fresh_original_deferred_fill",
+        "every_stale_entry_rechecks_cpu_ownership_and_uploads",
+        "redirected_transient_or_card_data_is_never_admitted",
+        "single_scan_and_legacy_cache_agree_across_epochs_and_appends",
+    ]),
+];
+
 const decoderStorage = [
     ...names("rt::record_storage::tests", [
         "returned_capacity_is_empty_and_never_shared_by_nested_work",
@@ -425,6 +456,9 @@ export function plan() {
         suite("Decoder overflow diagnostics", gpu, "compiler-trials,diagnostics", decoderGuide),
         suite("Decoder recording storage", gpu, "compiler-trials", decoderStorage),
         suite("Decoder storage diagnostics", gpu, "compiler-trials,diagnostics", decoderStorage),
+        suite("Promoted constant control", gpu, "continuation", cbvBase),
+        suite("Promoted constant reuse", gpu, "compiler-trials", cbvChecks),
+        suite("Promoted constant diagnostics", gpu, "compiler-trials,diagnostics", cbvChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

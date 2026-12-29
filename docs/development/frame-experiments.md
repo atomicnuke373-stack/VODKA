@@ -61,6 +61,28 @@ A synthetic comparison with twelve workers made 301,548 requests for temporary v
 
 Only recording and the exact runtime switch are involved. No new shader, pipeline description, cache version or binary format is introduced. Compare the same warm cache with preparation and runtime separately. See [shader cache](shader-cache.md).
 
+## Promoted constant fills
+
+[ENG-0004](../engineering/lessons.md#eng-0004--2026-12-16--v077-opt-in-ab-screen) recorded worse p99 in the 8 GB streaming screen for the earlier cross-epoch constant-buffer setting. The existing path can search upload blocks twice to find a block, and again to exclude partial overlap when classifying a fill. Classification was performed even when reuse was off. The extra work is a candidate cause. The original observation alone cannot identify the cause.
+
+Compare `LARP_CBV_SCRATCH_REUSE` in the independent trial build on native Windows with `LARP_NO_MODS=1`, joint and upload-search comparisons unset. Use the same quality, RT, shadow and resolution controls for every arm.
+
+| Value | What to compare |
+| --- | --- |
+| Unset | Existing current-epoch cache |
+| `1` | Original cross-epoch reuse and checks |
+| `local` | A single point search with no cross-epoch eligibility work |
+| `checked` | A single search for the first matching block and any partial overlap, keeping the original reuse decisions |
+| `repeat` | The same search, admitting only a fresh fill made after observing an older entry for that range |
+
+A block that touches only the end of a request prevents reuse. Keep looking for the first block covering the start. An overflowing range end always declines classification. Keep short-block padding, frame snapshots, GPU writers, descriptor changes and list resets on their existing paths. Only an original deferred CPU fill can be admitted. Recheck ownership, execute-read regions, heap coverage, pieces, pending writes and the current source before returning a cached cross-epoch address.
+
+An in-memory model ran 639,360 requests per configuration. The original enabled path examined 28,237,546 block entries. The checked path examined 17,370,698 and made the same 150,199 cross-epoch reuse decisions. Waiting for repeat demand left 80,963 such decisions. Local matched the disabled path's selections. The model counts entries examined. It excludes the cost of extra comparisons and does not measure contention or frame time.
+
+Require the diagnostic message `promoted constant upload search used` with the expected mode. For actual cross-epoch reuse check `promoted constant fill revalidated`. Check mixed partial overlaps, a later GPU writer, a same-address remap, indirect epoch changes, command-list reset, and submission with different CPU bytes. Run the isolated device test `draw::tests::promoted_constants_after_unrelated_barrier_reuse_cpu_scratch` separately when a D3D12 test device is available. In repeat mode a third clean epoch must use the second fill before a GPU writer forces a miss. The ordinary suite includes the reference cache and pure range tests. It excludes this hardware test.
+
+Compare local with the unset control and checked with the original enabled mode before comparing repeat. Revisit high-speed streaming on the same adapter and check p99, p99.9, hitches per minute, local and shared memory, repeated draws, transforms and lighting in motion. No cache or shader format change is required. Keep all new modes opt-in pending comparable timing and visual results.
+
 ## CPU cost of changing root constants
 
 The draw path keeps words for each root parameter separately for graphics and compute. The control searches an append-only vector and finds the exact first and last changed words. Keep the same root validity checks, full writes after a size or signature change, single contiguous write for a partial update and no command on exact equality.
