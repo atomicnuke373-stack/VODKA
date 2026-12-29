@@ -93,6 +93,24 @@ const transferGroups = [...currentGroups, ...transfers];
 export const transferNames = Object.freeze([...recordingNames,
     ...transfers.flatMap(([, work, fallback, observations]) => [...work, ...fallback, ...observations]),
 ]);
+const routes = [
+    ["LARP_RT_INSTANCE_SEARCH",
+        ["RT_LOOKUP_TWO", "RT_LOOKUP_THREE", "RT_LOOKUP_WIDE", "RT_LOOKUP_PIVOT", "RT_LOOKUP_PIVOT_PAIR"],
+        ["RT_LOOKUP_REFUSED", "RT_LOOKUP_NO_KEY", "RT_LOOKUP_SHORT"],
+        ["RT_LOOKUP_ORIGINAL", "RT_LOOKUP_EMPTY", "RT_LOOKUP_ENCODED_INPUTS"]],
+    ["LARP_RT_INSTANCE_TABLE", ["RT_TABLE_FIRST", "RT_TABLE_SECOND"], ["RT_TABLE_MAP"],
+        ["RT_TABLE_WALKS", "RT_TABLE_PAUSED", "RT_TABLE_RESUMED"]],
+    ["LARP_COPY_SLAB_BINS", ["BIN_SHORTENED"], [], ["BIN_ORDINARY", "BIN_OMITTED_BYTES"]],
+    ["LARP_COPY_SLAB_RETURN", ["SLOT_DIRECT", "SLOT_MOVED"], ["SLOT_SCAN"], []],
+];
+const scanPaths = [["SCAN_LINEAR"], ["SCAN_SORT"], ["SCAN_INPUT", "SCAN_OUTPUT", "SCAN_REFERENCE"]];
+const routedGroups = [...transferGroups.map(([key, active, fallback, observed = []]) =>
+    key === "LARP_SNAPSHOT_SCAN" ? [key, [...active, ...scanPaths[0]], [...fallback, ...scanPaths[1]],
+        [...observed, ...scanPaths[2]]] : [key, active, fallback, observed]), ...routes];
+export const routeNames = Object.freeze([...transferNames,
+    ...routes.flatMap(([, work, fallback, observed]) => [...work, ...fallback, ...observed]),
+    ...scanPaths.flat(),
+]);
 const mismatches = ["SNAP_MISMATCH", "RETURN_MISMATCH", "SCAN_MISMATCH"];
 // An error can arrive after the last complete sample. Fail closed on
 // a reported comparison failure even if that counter never reached disk.
@@ -105,6 +123,7 @@ const invalidOutput = [
 const versions = new Map([
     ["v1", new Set(names)], ["v2", new Set(allNames)],
     ["v3", new Set(recordingNames)], ["v4", new Set(transferNames)],
+    ["v5", new Set(routeNames)],
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -181,7 +200,7 @@ function describe(values, fields, extended) {
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === transferNames ? transferGroups :
+    const definitions = fields === routeNames ? routedGroups : fields === transferNames ? transferGroups :
         fields === recordingNames ? currentGroups : extended ? expanded : groups;
     for (const [key, active, other, checks = []] of definitions) {
         const hit = active.some(name => values[name] > 0n);
@@ -198,8 +217,9 @@ function describe(values, fields, extended) {
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
     if (!extended) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    if (fields === recordingNames || fields === transferNames) report.recording = recording(values);
-    if (fields === transferNames) {
+    const hasTransfers = fields === transferNames || fields === routeNames;
+    if (fields === recordingNames || hasTransfers) report.recording = recording(values);
+    if (hasTransfers) {
         // Preserve independently sampled totals. Never subtract allocations
         // across a sample boundary and present them as saved bytes.
         report.transfers = {
@@ -213,6 +233,31 @@ function describe(values, fields, extended) {
             temporaryPageBytes: String(values.MERGE_ALLOC * 65536n),
             budgetRefusals: counts.MERGE_DECLINE,
             streamedBytes: counts.MERGE_STREAM_BYTES,
+        };
+    }
+    if (fields === routeNames) {
+        // One recorded command can include null descriptors. Keep the input
+        // count separate from route counts, without estimating shader reads.
+        report.routes = {
+            instances: {
+                two: counts.RT_LOOKUP_TWO, three: counts.RT_LOOKUP_THREE, wide: counts.RT_LOOKUP_WIDE,
+                pivot: counts.RT_LOOKUP_PIVOT, pivotPair: counts.RT_LOOKUP_PIVOT_PAIR,
+                refused: counts.RT_LOOKUP_REFUSED, noKey: counts.RT_LOOKUP_NO_KEY,
+                short: counts.RT_LOOKUP_SHORT, original: counts.RT_LOOKUP_ORIGINAL,
+                empty: counts.RT_LOOKUP_EMPTY, encodedInputs: counts.RT_LOOKUP_ENCODED_INPUTS,
+            },
+            tables: {
+                walks: counts.RT_TABLE_WALKS, first: counts.RT_TABLE_FIRST, second: counts.RT_TABLE_SECOND,
+                map: counts.RT_TABLE_MAP, paused: counts.RT_TABLE_PAUSED, resumed: counts.RT_TABLE_RESUMED,
+            },
+            buffers: {
+                shortened: counts.BIN_SHORTENED, ordinary: counts.BIN_ORDINARY, omittedBytes: counts.BIN_OMITTED_BYTES,
+                direct: counts.SLOT_DIRECT, moved: counts.SLOT_MOVED, scanned: counts.SLOT_SCAN,
+            },
+            scan: {
+                linear: counts.SCAN_LINEAR, sorted: counts.SCAN_SORT, input: counts.SCAN_INPUT,
+                output: counts.SCAN_OUTPUT, reference: counts.SCAN_REFERENCE,
+            },
         };
     }
     return report;
@@ -293,7 +338,7 @@ export function reader() {
             }
             current[item[1]] = value;
         }
-        if (parts[2] === "v4" && mismatches.some(key => current[key] !== 0n)) {
+        if ((parts[2] === "v4" || parts[2] === "v5") && mismatches.some(key => current[key] !== 0n)) {
             fail("Snapshot comparison failed.");
         }
         phase = scope;
@@ -319,7 +364,7 @@ export function reader() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
             const extended = version !== "v1";
-            const fields = version === "v4" ? transferNames :
+            const fields = version === "v5" ? routeNames : version === "v4" ? transferNames :
                 version === "v3" ? recordingNames : extended ? allNames : names;
             const delta = samples < 2 ? null :
                 describe(Object.fromEntries(fields.map(name => [name, last[name] - first[name]])), fields, extended);

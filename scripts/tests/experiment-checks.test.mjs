@@ -18,7 +18,7 @@ function complete(step) {
 
 test("all selectors are literal, bounded, isolated and checked", () => {
     const suites = plan().filter(step => step.kind === "rust");
-    assert.deepEqual(suites.map(s => s.expected.length), [47, 28, 60, 28, 94, 5, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 21, 21, 10, 18, 18, 11, 30, 30, 5, 12, 12, 1, 1, 10, 16, 16, 5, 5, 4, 4, 5, 16, 16, 1, 1, 6, 14, 14, 1, 1, 6, 11, 11, 5, 12, 12, 9, 22, 22, 7, 15, 16, 1, 1, 4, 9, 9, 9, 15, 15, 1, 1]);
+    assert.deepEqual(suites.map(s => s.expected.length), [47, 28, 60, 28, 94, 5, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 21, 21, 10, 18, 18, 11, 30, 30, 5, 12, 12, 1, 1, 10, 16, 16, 5, 5, 4, 4, 5, 17, 17, 1, 1, 6, 15, 15, 1, 1, 6, 11, 11, 5, 12, 12, 9, 22, 22, 7, 15, 16, 1, 1, 4, 9, 9, 9, 15, 15, 1, 1]);
     for (const step of suites) {
         const { args, expected, marker } = step;
         const app = expected.every(n => n.startsWith("evidence::tests::"));
@@ -99,13 +99,13 @@ test("all selectors are literal, bounded, isolated and checked", () => {
     assert.ok(suites[51].args.includes("continuation"));
     assert.ok(suites[51].expected.every(n => !n.includes("::instance_search::") && suites[52].expected.includes(n)));
     assert.deepEqual(suites[52].expected, suites[53].expected);
-    assert.equal(suites[52].expected.filter(n => n.includes("::instance_search::")).length, 8);
+    assert.equal(suites[52].expected.filter(n => n.includes("::instance_search::")).length, 9);
     assert.deepEqual(suites[54].expected, suites[55].expected);
     assert.ok(suites[54].marker && suites[54].marker === suites[55].marker);
     assert.ok(suites[56].args.includes("continuation"));
     assert.ok(suites[56].expected.every(n => !n.includes("::live_work::") && suites[57].expected.includes(n)));
     assert.deepEqual(suites[57].expected, suites[58].expected);
-    assert.equal(suites[57].expected.filter(n => n.includes("::live_work::")).length, 7);
+    assert.equal(suites[57].expected.filter(n => n.includes("::live_work::")).length, 8);
     assert.deepEqual(suites[59].expected, suites[60].expected);
     assert.ok(suites[59].marker && suites[59].marker === suites[60].marker);
     assert.ok(suites[61].args.includes("continuation"));
@@ -180,7 +180,7 @@ test("reject every interrupted or failed process", () => {
 
 test("Node suites must exercise all tests", () => {
     const steps = plan().filter(s => s.kind === "node");
-    assert.deepEqual(steps.map(s => s.expected.length), [13, 7, 20, 5]);
+    assert.deepEqual(steps.map(s => s.expected.length), [13, 7, 23, 5]);
     function report(names) {
         const results = names.map((name, i) => "ok " + (i + 1) + " - " + name);
         return [...results, "# tests " + names.length, "# pass " + names.length,

@@ -154,7 +154,12 @@ pub(super) fn published(mode: Mode, nominal: u64, actual: u64) {
         EVENTS[0].fetch_add(1, super::Relaxed);
         if actual < nominal {
             EVENTS[1].fetch_add(1, super::Relaxed);
-            EVENTS[2].fetch_add(nominal - actual, super::Relaxed);
+            let gap = nominal - actual;
+            EVENTS[2].fetch_add(gap, super::Relaxed);
+            crate::trial_counts::BIN_SHORTENED.add(1);
+            crate::trial_counts::BIN_OMITTED_BYTES.add(gap);
+        } else {
+            crate::trial_counts::BIN_ORDINARY.add(1);
         }
     }
 }

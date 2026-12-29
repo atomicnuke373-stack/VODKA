@@ -2696,6 +2696,8 @@ fn live_build(
                 }
             }
         }
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        seen_bufs.report();
         (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside)
     };
     let entries = (table.len() / 2) as u32;
@@ -7413,6 +7415,8 @@ fn record_jobs(
                 });
             }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            instance_search::issued(ready.copies.instance_mode, job.count, constants);
         }
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;

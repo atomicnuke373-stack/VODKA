@@ -521,6 +521,8 @@ An isolated model checked 272,400 parameter combinations and two searches on eac
 
 These counts depend on the distribution of table sizes and pending midpoints. They do not establish an FPS gain. Track eligible calls and fallbacks separately. Check alternating ordinary and encoded dispatches, repeated tables, position offsets, hidden names and the existing partial input writer. No change to the title shader cache or its compatibility keys.
 
+[Check which conversion commands actually carried an encoded key](check-experiments.md#confirm-the-paths-each-command-uses) in a separate diagnostic run. Require repeated use across samples before attributing a change to that shader. Check backing-map traffic separately when combining it with the CPU table trial.
+
 ## Building live instance tables on the CPU
 
 Rebuilding a ray tracing snapshot visits the map of bottom-level structures while holding its read lock. Many entries can share one buffer. The original path hashes each buffer identity, builds two CPU arrays, then discards those arrays after an upload unless diagnostics needs them. `LARP_RT_INSTANCE_TABLE` controls an experiment under the same startup restrictions as [instance search](#searching-the-ray-tracing-instance-table).

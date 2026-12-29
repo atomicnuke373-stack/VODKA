@@ -265,6 +265,9 @@ const nodeSuites = [
         "v4 never credits a refusal or an overlap wait as a faster path",
         "any snapshot mismatch invalidates the entire input even after its last sample",
         "v4 validates every unsigned total and preserves older formats separately",
+        "v5 separates recorded dispatches from preparation and fallback",
+        "v5 keeps routes separate even when samples split a command",
+        "v5 rejects mixed versions and broken cumulative counters",
         "published Rust field names and the reader agree",
     ]],
     ["experiment-checks", [
@@ -490,6 +493,7 @@ const workChecks = [
         "small_and_large_snapshots_reuse_only_empty_bounded_arrays",
         "refused_uploads_and_diagnostics_keep_independent_cpu_data",
         "paused_walk_resumes_on_the_first_cached_identity",
+        "lookup_counts_separate_slot_hits_from_backing_map_probes",
         "repeated_pauses_preserve_lookup_results_and_first_use_order",
         "a_sweep_moves_both_spares_away_with_the_stale_generation",
     ]),
@@ -521,6 +525,7 @@ const instanceChecks = [
     ]),
     ...names("rt::instance_search::tests", [
         "only_explicit_native_unmodified_hardware_runs_select_a_variant",
+        "dispatch_records_the_selected_shader_and_actual_root_layout",
         "original_shader_is_the_only_fallback_and_keeps_the_tail_and_outputs",
         "paired_pivots_match_every_rank_and_keep_both_children_in_range",
         "settled_fixtures_cover_hidden_duplicates_misses_and_all_root_offsets",

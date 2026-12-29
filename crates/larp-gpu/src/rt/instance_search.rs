@@ -125,12 +125,82 @@ pub(super) fn make(device: &ID3D12Device) -> Option<(Pass, Option<Mode>)> {
     install(requested(), |text| pass(device, "instances with their copies", text, &INSTANCES_ROOT))
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    Empty, Original, Refused, Short, Two, Three, Wide, NoKey, Pivot, PivotPair,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+fn route(requested: bool, installed: Option<Mode>, count: u32, words: [u32; 4]) -> Route {
+    if count == 0 || words[1] == 0 {
+        return Route::Empty;
+    }
+    match installed {
+        None if requested => Route::Refused,
+        None => Route::Original,
+        Some(Mode::Pivot | Mode::PivotPair) if words[3] == 0 => Route::NoKey,
+        Some(Mode::Pivot) => Route::Pivot,
+        Some(Mode::PivotPair) => Route::PivotPair,
+        Some(_) if words[1] < 3 => Route::Short,
+        Some(Mode::Two) => Route::Two,
+        Some(Mode::Three) => Route::Three,
+        Some(Mode::Wide) => Route::Wide,
+    }
+}
+
+/// Only count a command once it has been recorded. A descriptor can
+/// contain a null address, so counts here do not prove a shader read.
+#[cfg(feature = "diagnostics")]
+pub(super) fn issued(installed: Option<Mode>, count: u32, words: [u32; 4]) {
+    use crate::trial_counts as c;
+    let path = route(requested().is_some(), installed, count, words);
+    let event = match path {
+        Route::Empty => &c::RT_LOOKUP_EMPTY,
+        Route::Original => &c::RT_LOOKUP_ORIGINAL,
+        Route::Refused => &c::RT_LOOKUP_REFUSED,
+        Route::Short => &c::RT_LOOKUP_SHORT,
+        Route::Two => &c::RT_LOOKUP_TWO,
+        Route::Three => &c::RT_LOOKUP_THREE,
+        Route::Wide => &c::RT_LOOKUP_WIDE,
+        Route::NoKey => &c::RT_LOOKUP_NO_KEY,
+        Route::Pivot => &c::RT_LOOKUP_PIVOT,
+        Route::PivotPair => &c::RT_LOOKUP_PIVOT_PAIR,
+    };
+    event.add(1);
+    if matches!(path, Route::Pivot | Route::PivotPair) {
+        c::RT_LOOKUP_ENCODED_INPUTS.add(u64::from(count));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const MODES: [Mode; 3] = [Mode::Two, Mode::Three, Mode::Wide];
     const ALL: [Mode; 5] = [Mode::Two, Mode::Three, Mode::Wide, Mode::Pivot, Mode::PivotPair];
+
+    #[test]
+    fn dispatch_records_the_selected_shader_and_actual_root_layout() {
+        let plain = [131, 13, 12, 0];
+        assert_eq!(route(false, None, 131, plain), Route::Original);
+        assert_eq!(route(true, None, 131, plain), Route::Refused);
+        for (mode, expected) in ALL.into_iter().zip([
+            Route::Two, Route::Three, Route::Wide, Route::Pivot, Route::PivotPair,
+        ]) {
+            let words = constants(Some(mode), plain, 0x1234_5678_9abc_def0);
+            assert_eq!(route(true, Some(mode), 131, words), expected);
+            assert_eq!(route(true, Some(mode), 0, [0, 5, 12, 0]), Route::Empty);
+            assert_eq!(route(true, Some(mode), 8, [8, 0, 12, 0]), Route::Empty);
+            if matches!(mode, Mode::Pivot | Mode::PivotPair) {
+                assert_eq!(route(true, Some(mode), 131, plain), Route::NoKey);
+                let single = constants(Some(mode), [1, 1, 4, 0], 1);
+                assert_eq!(route(true, Some(mode), 1, single), expected);
+            } else {
+                assert_eq!(route(true, Some(mode), 131, [131, 2, 12, 0]), Route::Short);
+            }
+        }
+    }
 
     #[test]
     fn only_explicit_native_unmodified_hardware_runs_select_a_variant() {

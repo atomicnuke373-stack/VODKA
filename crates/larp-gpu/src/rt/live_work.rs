@@ -43,6 +43,8 @@ const PAUSE: u8 = 8;
 /// The caller's retained COM references keep raw identities unique.
 #[derive(Default)]
 pub(super) struct Resources {
+    #[cfg(any(test, feature = "diagnostics"))]
+    counts: LookupCounts,
     recent: bool,
     guarded: bool,
     misses: u8,
@@ -65,10 +67,17 @@ impl Resources {
         // for streams of new resources. An occupied entry is a repeat and
         // immediately makes the pair useful again, even late in the walk.
         if self.misses == PAUSE {
+            #[cfg(any(test, feature = "diagnostics"))]
+            {
+                self.counts.map += 1;
+                self.counts.paused += 1;
+            }
             use std::collections::hash_map::Entry;
             match self.seen.entry(key) {
                 Entry::Vacant(slot) => return *slot.insert(retain()),
                 Entry::Occupied(slot) => {
+                    #[cfg(any(test, feature = "diagnostics"))]
+                    { self.counts.resumed += 1; }
                     let bounds = *slot.get();
                     if self.first.is_none_or(|(id, _)| id != key) {
                         self.second = self.first.replace((key, bounds));
@@ -81,12 +90,16 @@ impl Resources {
         if let Some((id, bounds)) = self.first
             && key == id
         {
+            #[cfg(any(test, feature = "diagnostics"))]
+            { self.counts.first += 1; }
             self.misses = 0;
             return bounds;
         }
         if let Some((id, bounds)) = self.second
             && key == id
         {
+            #[cfg(any(test, feature = "diagnostics"))]
+            { self.counts.second += 1; }
             self.misses = 0;
             std::mem::swap(&mut self.first, &mut self.second);
             return bounds;
@@ -99,12 +112,42 @@ impl Resources {
             if self.guarded {
                 self.misses += 1;
             }
+            #[cfg(any(test, feature = "diagnostics"))]
+            { self.counts.map += 1; }
             *self.seen.entry(key).or_insert_with(retain)
         } else {
             retain()
         };
         self.second = self.first.replace((key, bounds));
         bounds
+    }
+}
+
+// Accumulate locally during the walk. Publish once per built snapshot
+// so a large instance table does not perform an atomic operation per key.
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Default, Debug, PartialEq, Eq)]
+struct LookupCounts {
+    first: u64,
+    second: u64,
+    map: u64,
+    paused: u64,
+    resumed: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Resources {
+    pub(super) fn report(&self) {
+        if !self.recent {
+            return;
+        }
+        use crate::trial_counts as c;
+        c::RT_TABLE_WALKS.add(1);
+        c::RT_TABLE_FIRST.add(self.counts.first);
+        c::RT_TABLE_SECOND.add(self.counts.second);
+        c::RT_TABLE_MAP.add(self.counts.map);
+        c::RT_TABLE_PAUSED.add(self.counts.paused);
+        c::RT_TABLE_RESUMED.add(self.counts.resumed);
     }
 }
 
@@ -240,6 +283,21 @@ mod tests {
         assert_eq!(walk.hold(7, || panic!("already held")), bounds);
         let mut next = Resources::new(true, false);
         assert_eq!(next.hold(7, || (92, 99)), (92, 99));
+    }
+
+    #[test]
+    fn lookup_counts_separate_slot_hits_from_backing_map_probes() {
+        let mut original = Resources::new(false, false);
+        let mut recent = Resources::new(true, false);
+        let mut guarded = Resources::new(true, true);
+        for key in [0usize, 0, 1, 0].into_iter().chain(2..=10).chain([0, 0]) {
+            for walk in [&mut original, &mut recent, &mut guarded] {
+                assert_eq!(walk.hold(key, || (key as u64, 50)), (key as u64, 50));
+            }
+        }
+        assert_eq!(original.counts, LookupCounts::default());
+        assert_eq!(recent.counts, LookupCounts { first: 2, second: 1, map: 10, paused: 0, resumed: 0 });
+        assert_eq!(guarded.counts, LookupCounts { first: 2, second: 1, map: 10, paused: 2, resumed: 1 });
     }
 
     #[test]

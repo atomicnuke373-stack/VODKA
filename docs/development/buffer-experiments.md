@@ -89,6 +89,8 @@ Every shortcut still needs the same full heap ID in the right pool, under the ex
 
 For a diagnostic run, check `reusable copy slab returns this interval`. Separate direct hits, cached corrections and scans. A hit means less searching. It does not measure elapsed time or memory savings. Test the initial growth, long sessions, frequent object retirement and level changes. Compare CPU time while holding the lock, stalls, total driver allocations, peak local and shared memory, and a separate visual review. The tracked table adds bookkeeping when a heap moves. Keep it only with an end-to-end improvement. The trial changes no shader or warm-up identity.
 
+Use [the diagnostic counts](check-experiments.md#confirm-the-paths-each-command-uses) to distinguish direct lookups, moved slots and full searches when testing heap sizing together with return hints. Measure peak residency separately.
+
 ## Reusing local heaps
 
 A request for 1 MiB can fail in a 4 MiB heap containing 3 MiB of live data, a returned 512 KiB and an untouched 512 KiB tail. The two adjacent regions are large enough together. Reusing them requires clearing the entire buffer before its first use. An ordinary fit anywhere in the same pool still wins.

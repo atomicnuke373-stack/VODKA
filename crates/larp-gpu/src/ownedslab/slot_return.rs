@@ -114,7 +114,10 @@ impl Positions {
         };
         if valid(index) {
             #[cfg(feature = "diagnostics")]
-            EVENTS[0].fetch_add(1, Relaxed);
+            {
+                EVENTS[0].fetch_add(1, Relaxed);
+                crate::trial_counts::SLOT_DIRECT.add(1);
+            }
             return Some(index as usize);
         }
         let slot = &mut self.recent[id as usize & 7];
@@ -122,12 +125,18 @@ impl Positions {
             let moved = (*slot >> 32) as u32;
             if *slot as u32 == id as u32 && moved != index && valid(moved) {
                 #[cfg(feature = "diagnostics")]
-                EVENTS[1].fetch_add(1, Relaxed);
+                {
+                    EVENTS[1].fetch_add(1, Relaxed);
+                    crate::trial_counts::SLOT_MOVED.add(1);
+                }
                 return Some(moved as usize);
             }
         }
         #[cfg(feature = "diagnostics")]
-        EVENTS[2].fetch_add(1, Relaxed);
+        {
+            EVENTS[2].fetch_add(1, Relaxed);
+            crate::trial_counts::SLOT_SCAN.add(1);
+        }
         let found = scan()?;
         if self.mode == Mode::Cached {
             *slot = (u64::from(hint(found)) << 32) | u64::from(id as u32);

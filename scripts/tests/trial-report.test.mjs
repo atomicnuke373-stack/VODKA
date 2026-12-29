@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -379,13 +379,15 @@ test("any snapshot mismatch invalidates the entire input even after its last sam
     for (const counter of invalidCounts) {
         assert.throws(() => read(transfer(1, { [counter]: 1 })), TrialError);
         assert.throws(() => read(transfer(1) + transfer(2, { [counter]: 1 })), TrialError);
+        assert.throws(() => read(routed(1, { [counter]: 1 })), TrialError);
+        assert.throws(() => read(routed(1) + routed(2, { [counter]: 1 })), TrialError);
     }
     for (const message of [
         "missing snapshot comparison result", "CPU snapshot gap mismatch", "snapshot return group mismatch", "snapshot return span mismatch",
         "snapshot comparison order mismatch", "snapshot wait range mismatch", "snapshot merge budget mismatch", "snapshot merge prefix mismatch",
         "snapshot merge output mismatch", "snapshot merge store mismatch",
     ]) {
-        for (const first of [sample, next, memory, transfer]) {
+        for (const first of [sample, next, memory, transfer, routed]) {
             const error = "ERROR comparison: " + message + " private placeholder\r\n";
             assert.throws(() => read(first(1) + error, 1), x => x instanceof TrialError &&
                 x.message === "Snapshot comparison failed.");
@@ -417,15 +419,100 @@ test("v4 validates every unsigned total and preserves older formats separately",
     }
 });
 
+function routed(n, values = {}, phase = "play") {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v5 phase=" + phase + " sample=" + n + " ";
+    return prefix + routeNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\n";
+}
+
+test("v5 separates recorded dispatches from preparation and fallback", () => {
+    const routes = [
+        ["LARP_RT_INSTANCE_SEARCH",
+            ["RT_LOOKUP_TWO", "RT_LOOKUP_THREE", "RT_LOOKUP_WIDE", "RT_LOOKUP_PIVOT", "RT_LOOKUP_PIVOT_PAIR"],
+            ["RT_LOOKUP_REFUSED", "RT_LOOKUP_NO_KEY", "RT_LOOKUP_SHORT"],
+            ["RT_LOOKUP_ORIGINAL", "RT_LOOKUP_EMPTY", "RT_LOOKUP_ENCODED_INPUTS"]],
+        ["LARP_RT_INSTANCE_TABLE", ["RT_TABLE_FIRST", "RT_TABLE_SECOND"], ["RT_TABLE_MAP"],
+            ["RT_TABLE_WALKS", "RT_TABLE_PAUSED", "RT_TABLE_RESUMED"]],
+        ["LARP_COPY_SLAB_BINS", ["BIN_SHORTENED"], [], ["BIN_ORDINARY", "BIN_OMITTED_BYTES"]],
+        ["LARP_COPY_SLAB_RETURN", ["SLOT_DIRECT", "SLOT_MOVED"], ["SLOT_SCAN"], []],
+        ["LARP_SNAPSHOT_SCAN", ["SCAN_LINEAR"], ["SCAN_SORT"], ["SCAN_INPUT", "SCAN_OUTPUT", "SCAN_REFERENCE"]],
+    ];
+    for (const [key, ...sets] of routes) {
+        for (const [index, group] of sets.entries()) {
+            for (const name of group) {
+                const totals = read(routed(1, { [name]: 7 }, "prepare"), 7).cumulative;
+                assert.deepEqual(totals.work, index === 0 ? [key] : []);
+                assert.deepEqual(totals.fallback, index === 1 ? [key] : []);
+                assert.deepEqual(totals.observed, index === 2 ? [key] : []);
+                assert.equal(totals.unseen.includes(key), false);
+            }
+        }
+    }
+});
+
+test("v5 keeps routes separate even when samples split a command", () => {
+    const begin = { RT_LOOKUP_PIVOT: 1, BIN_SHORTENED: 1, SCAN_INPUT: 17 };
+    const end = {
+        ...begin, RT_LOOKUP_ENCODED_INPUTS: 18, RT_LOOKUP_PIVOT_PAIR: 4, RT_LOOKUP_REFUSED: 3,
+        RT_TABLE_WALKS: 2, RT_TABLE_FIRST: 12, RT_TABLE_SECOND: 7, RT_TABLE_MAP: 9,
+        RT_TABLE_PAUSED: 5, RT_TABLE_RESUMED: 1, BIN_OMITTED_BYTES: 65536, SLOT_MOVED: 2,
+        SLOT_DIRECT: 13, SLOT_SCAN: 1, SCAN_OUTPUT: 8, SCAN_LINEAR: 2, SCAN_SORT: 1,
+        HEAP_GROUPS: 14, RT_POOL_READY: 11,
+    };
+    const report = read(routed(1, begin) + routed(2, end), 1);
+    assert.equal(report.format, "vodka-trials-v5");
+    assert.equal(report.scored, false);
+    assert.equal(report.hardwareVerified, false);
+    const delta = report.afterFirstSample;
+    assert.deepEqual(delta.routes, {
+        instances: {
+            two: "0", three: "0", wide: "0", pivot: "0", pivotPair: "4",
+            refused: "3", noKey: "0", short: "0", original: "0", empty: "0", encodedInputs: "18",
+        },
+        tables: { walks: "2", first: "12", second: "7", map: "9", paused: "5", resumed: "1" },
+        buffers: { shortened: "0", ordinary: "0", omittedBytes: "65536", direct: "13", moved: "2", scanned: "1" },
+        scan: { linear: "2", sorted: "1", input: "0", output: "8", reference: "0" },
+    });
+    assert.ok(delta.observed.includes("LARP_COPY_SLAB_BINS"));
+    assert.ok(delta.work.includes("LARP_RT_INSTANCE_SEARCH"));
+    assert.ok(delta.fallback.includes("LARP_RT_INSTANCE_SEARCH"));
+    assert.equal(delta.recording.cpu.ready, "11");
+    assert.equal(delta.transfers.groupsRecorded, "14");
+    assert.equal(Object.hasOwn(read(transfer(1)).cumulative, "routes"), false);
+});
+
+test("v5 rejects mixed versions and broken cumulative counters", () => {
+    for (const legacy of [sample, next, memory, transfer]) {
+        assert.throws(() => read(legacy(1) + routed(2)), TrialError);
+        assert.throws(() => read(routed(1) + legacy(2)), TrialError);
+    }
+    const max = (1n << 64n) - 1n;
+    const fields = Object.fromEntries(routeNames.map(name => [name, invalidCounts.includes(name) ? 0 : max]));
+    const all = read(routed(1, fields)).cumulative;
+    assert.equal(all.work.length, 24);
+    assert.deepEqual(all.unseen, []);
+    for (const group of Object.values(all.routes)) {
+        for (const count of Object.values(group)) assert.equal(count, String(max));
+    }
+    const log = routed(1);
+    for (const name of routeNames) {
+        const field = " " + name + "=0";
+        assert.throws(() => read(log.replace(field, "")), TrialError);
+        assert.throws(() => read(log.replace(field, field + field)), TrialError);
+        assert.throws(() => read(log.replace(field, field + "1")), TrialError);
+        assert.throws(() => read(routed(1, { [name]: max + 1n })), TrialError);
+        assert.throws(() => read(routed(1, { [name]: 1 }) + routed(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual(keys.sort(), [...transferNames].sort());
-    assert.ok(src.includes('"VODKA trials v4 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...routeNames].sort());
+    assert.ok(src.includes('"VODKA trials v5 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v4 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v5 phase=play sample=1 ";
     const value = (key, i) => invalidCounts.includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;

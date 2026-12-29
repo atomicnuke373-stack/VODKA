@@ -73,7 +73,20 @@ fn restore(ranges: &mut Vec<Range>, writes: &[Write]) -> bool {
 }
 
 pub(super) fn prepare(ranges: &mut Vec<Range>, writes: &[Write], check: bool) {
-    fold(ranges, writes);
+    let _sorted = fold(ranges, writes);
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::trial_counts as c;
+        c::SCAN_INPUT.add(writes.len() as u64);
+        c::SCAN_OUTPUT.add(ranges.len() as u64);
+        if check {
+            c::SCAN_REFERENCE.add(1);
+        } else if _sorted {
+            c::SCAN_SORT.add(1);
+        } else if writes.len() >= 2 {
+            c::SCAN_LINEAR.add(1);
+        }
+    }
     if check && restore(ranges, writes) {
         #[cfg(feature = "diagnostics")]
         crate::trial_counts::SCAN_MISMATCH.add(1);
