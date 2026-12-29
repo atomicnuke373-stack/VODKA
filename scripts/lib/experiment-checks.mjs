@@ -191,6 +191,15 @@ const nodeSuites = [
         "isolated hitches and a steady deficit need different repairs",
         "budget comparisons preserve exact means and printed boundaries",
     ]],
+    ["trial-report", [
+        "separate unobserved work from fallback and actual work",
+        "cumulative totals and later activity keep integer precision",
+        "line boundaries and unrelated private text do not affect totals",
+        "reject gaps, truncation, concatenation, losses and wrong sources",
+        "each field is mandatory and cannot wrap or silently reset",
+        "bad data cannot expose an input value through a diagnostic",
+        "published Rust field names and the reader agree",
+    ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
         "Rust exit zero alone cannot pass",
