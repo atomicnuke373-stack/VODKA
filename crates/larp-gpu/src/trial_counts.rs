@@ -122,6 +122,7 @@ counters! {
     RTP_LOCAL, RTP_SHARED, RTP_EMPTY, RTP_DRAIN, RTP_FIT, RTP_MISS, RTP_MISS_BYTES,
     RTP_REFUSED, RTP_ELIGIBLE, RTP_LOAN, RTP_EXTRA_BYTES, RTP_RESERVED, RTP_YIELD,
     DETAIL_CHOICES, DETAIL_COARSER, DETAIL_INVALID, DETAIL_SAMPLES,
+    BH_BOUND, BH_PREFIX, BH_REFILL, BH_LINEAR, BH_VISITS, BH_REFILL_LINEAR, BH_MISMATCH,
 }
 
 #[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
@@ -173,7 +174,7 @@ pub(crate) fn split(parts: u32, grouped: bool) {
 }
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v16 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v17 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -227,7 +228,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v16 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v17 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -242,7 +243,7 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v16 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v17 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
     }
@@ -296,7 +297,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 310);
+        assert_eq!(names.len(), 317);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }

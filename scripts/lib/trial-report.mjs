@@ -207,6 +207,10 @@ export const transientNames = Object.freeze([...chunkNames,
     "RTP_LOCAL", "RTP_SHARED", "RTP_EMPTY", "RTP_DRAIN", "RTP_FIT", "RTP_MISS", "RTP_MISS_BYTES",
     "RTP_REFUSED", "RTP_ELIGIBLE", "RTP_LOAN", "RTP_EXTRA_BYTES", "RTP_RESERVED", "RTP_YIELD",
     "DETAIL_CHOICES", "DETAIL_COARSER", "DETAIL_INVALID", "DETAIL_SAMPLES"]);
+const heapActive = ["BH_BOUND", "BH_PREFIX", "BH_REFILL"];
+const heapChecks = ["BH_LINEAR", "BH_VISITS", "BH_REFILL_LINEAR", "BH_MISMATCH"];
+const heapGroups = [...transientGroups, ["LARP_BUFFER_HEAP_SEARCH", heapActive, [], heapChecks]];
+export const heapNames = Object.freeze([...transientNames, ...heapActive, ...heapChecks]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -241,6 +245,7 @@ const versions = new Map([
     schema(14, workerNames, workerGroups),
     schema(15, chunkNames, chunkGroups),
     schema(16, transientNames, transientGroups),
+    schema(17, heapNames, heapGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -514,6 +519,12 @@ function describe(values, { revision, fields, definitions }) {
             extraBytes: counts.RTP_EXTRA_BYTES, reserved: counts.RTP_RESERVED, yielded: counts.RTP_YIELD,
         };
     }
+    if (revision >= 17) {
+        report.bufferHeaps = {
+            bounded: counts.BH_BOUND, seeks: counts.BH_PREFIX, visits: counts.BH_VISITS, linear: counts.BH_LINEAR,
+            refills: counts.BH_REFILL, refillLinear: counts.BH_REFILL_LINEAR, mismatch: counts.BH_MISMATCH,
+        };
+    }
     return report;
 }
 
@@ -611,6 +622,9 @@ export function reader() {
                 fail("Counter overflow or reset during the run.");
             }
             current[item[1]] = value;
+        }
+        if (valid.has("BH_MISMATCH") && current.BH_MISMATCH !== 0n) {
+            fail("Buffer heap comparison failed.");
         }
         if (valid.has("CBV_MISMATCH") && current.CBV_MISMATCH !== 0n) {
             fail("Constant upload comparison failed.");

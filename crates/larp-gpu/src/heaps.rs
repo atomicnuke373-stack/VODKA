@@ -215,7 +215,12 @@ impl Kind {
     }
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod search;
+
 struct Heap<H = ID3D12Heap> {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    index: search::Index,
     heap: H,
     /// Its size ([`heap_size_of`] its kind).
     size: u64,
@@ -232,6 +237,10 @@ impl<H> Heap<H> {
         if self.free_bytes < len {
             return None;
         }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.index.searching() {
+            return self.index.first(&self.free, len);
+        }
         self.free.iter().find(|&(_, &n)| n >= len).map(|(&at, &n)| (at, n))
     }
 
@@ -242,20 +251,30 @@ impl<H> Heap<H> {
         }
         self.free_bytes -= len;
         self.empty_since = None;
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        self.index.cut(n, len, self.free_bytes);
     }
 
     fn give_back(&mut self, at: u64, mut len: u64) {
         self.free_bytes += len;
         // Remove the right neighbour once, then extend the left one in place.
         if let Some(right) = self.free.remove(&(at + len)) {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            self.index.absorbed(right);
             len += right;
         }
         if let Some((&left, width)) = self.free.range_mut(..at).next_back()
             && left + *width == at
         {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            self.index.absorbed(*width);
             *width += len;
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            self.index.returned(left, *width);
         } else {
             self.free.insert(at, len);
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            self.index.returned(at, len);
         }
     }
 
@@ -409,6 +428,14 @@ fn needs_room(pool: &Pool) -> bool {
     let mut chunks = 0u64;
     for h in pool.heaps.iter().flatten() {
         if h.free_bytes < MOST {
+            continue;
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if let Some(n) = h.index.room(&h.free, 2 - chunks) {
+            chunks += n;
+            if chunks >= 2 {
+                return false;
+            }
             continue;
         }
         for &n in h.free.values() {
@@ -814,7 +841,11 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     if free_bytes > 0 {
         free.insert(len, free_bytes);
     }
-    let made = Heap { heap: heap.clone(), size, free, free_bytes, empty_since: (len == 0).then(crate::host::now_ms) };
+    let made = Heap {
+        heap: heap.clone(), size, free, free_bytes, empty_since: (len == 0).then(crate::host::now_ms),
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        index: search::Index::made(kind, free_bytes),
+    };
     let mut pool = pool(kind);
     // A sweep may have run while a speculative CreateHeap was in the driver.
     if len == 0 && kind == Kind::Upload && !upload_growth_allowed() {
@@ -994,6 +1025,8 @@ mod tests {
     fn free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps() {
         let fragmented = || {
             let mut h = Heap {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                index: search::Index::default(),
                 heap: (), size: 2 << 20, free: BTreeMap::new(), free_bytes: 0, empty_since: None,
             };
             h.give_back(0, 384 << 10);
@@ -1001,6 +1034,8 @@ mod tests {
             Some(h)
         };
         let spare = Heap {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            index: search::Index::default(),
             heap: (), size: FIXED_TILE_HEAP, free: BTreeMap::from([(0, FIXED_TILE_HEAP)]),
             free_bytes: FIXED_TILE_HEAP, empty_since: Some(0),
         };
@@ -1010,6 +1045,8 @@ mod tests {
     #[test]
     fn fullest_fit_skips_fragmented_heaps_and_keeps_first_tie() {
         let heap = |free: &[(u64, u64)]| Some(Heap {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            index: search::Index::default(),
             heap: (), size: 64, free: free.iter().copied().collect(),
             free_bytes: free.iter().map(|entry| entry.1).sum(), empty_since: None,
         });
@@ -1032,6 +1069,8 @@ mod tests {
 
         for kind in ALL_KINDS {
             let mut heap = Heap {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                index: search::Index::default(),
                 heap: kind, size: 64, free: BTreeMap::from([(0, 64)]), free_bytes: 64, empty_since: Some(0),
             };
             for len in [16, 32] {
@@ -1215,6 +1254,8 @@ mod tests {
     fn refused_card_spare_is_reusable_and_retried_next_tick() {
         let size = SMALL_CARD_HEAP;
         let mut heaps = [Some(Heap {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            index: search::Index::default(),
             heap: (), size, free: BTreeMap::from([(0, size)]), free_bytes: size, empty_since: Some(0),
         })];
         offer_idle_spare(&mut heaps, Growth::Ready, 100, 100, Some);
@@ -1228,7 +1269,11 @@ mod tests {
     fn heaps_the_release_thread_refused_are_offered_until_the_usual_spares_are_left() {
         let heap = |since: Option<u64>| {
             let free_bytes = if since.is_some() { 64 } else { 16 };
-            Some(Heap { heap: (), size: 64, free: BTreeMap::from([(0, free_bytes)]), free_bytes, empty_since: since })
+            Some(Heap {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                index: search::Index::default(),
+                heap: (), size: 64, free: BTreeMap::from([(0, free_bytes)]), free_bytes, empty_since: since,
+            })
         };
         let empty = |heaps: &[Option<Heap<()>>]| -> Vec<u64> {
             heaps.iter().flatten().filter_map(|h| h.empty_since).collect()
@@ -1259,7 +1304,11 @@ mod tests {
         for kind in PC_KINDS {
             for (limit, retain) in [0, 1, UPLOAD_LIMIT].into_iter().flat_map(|n| [(n, false), (n, true)]) {
                 let mut heaps: Vec<_> = (0..UPLOAD_LIMIT + 2).map(|_| {
-                    Some(Heap { heap: (), size: 64, free: BTreeMap::new(), free_bytes: 0, empty_since: None })
+                    Some(Heap {
+                        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                        index: search::Index::default(),
+                        heap: (), size: 64, free: BTreeMap::new(), free_bytes: 0, empty_since: None,
+                    })
                 }).collect();
                 for i in 0..heaps.len() {
                     if let Some(extra) = return_piece(&mut heaps, kind, i, 0, 64, (limit, retain), || i as u64) {
@@ -1309,6 +1358,8 @@ mod tests {
         for kind in IDLE_PC_KINDS {
             let mut heaps = vec![
                 Some(Heap {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    index: search::Index::default(),
                     heap: kind,
                     size: 64,
                     free: BTreeMap::from([(0, 64)]),
@@ -1316,6 +1367,8 @@ mod tests {
                     empty_since: Some(500),
                 }),
                 Some(Heap {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    index: search::Index::default(),
                     heap: kind,
                     size: 64,
                     free: BTreeMap::from([(0, 64)]),

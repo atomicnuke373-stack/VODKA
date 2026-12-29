@@ -337,6 +337,8 @@ const nodeSuites = [
         "v16 separates shared samples, real drains and pool misses from work",
         "v16 refuses incomplete, inconsistent or mixed counter records",
         "v16 retains disqualifying texture observations across all samples",
+        "v17 distinguishes heap placement and refill work from reference walks",
+        "v17 refuses incomplete, inconsistent or mixed counter records",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -348,6 +350,7 @@ const nodeSuites = [
         "complete comparisons preserve cache identity and separate work from requested options",
         "coverage requires current gameplay records and cannot treat a missing count as active",
         "the complete RT pair keeps texture exclusions and separates work from requests",
+        "the heap comparison treats search, skips and refill as distinct",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -694,6 +697,25 @@ const snapshotChecks = [
 ];
 const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
 const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for six paths";
+const bufferControl = names("heaps::tests", [
+    "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
+    "fullest_fit_skips_fragmented_heaps_and_keeps_first_tie",
+    "kinds_lock_independently_and_pieces_coalesce_on_return",
+    "buffer_heap_override_preserves_placement_and_other_pools",
+    "small_upload_allocations_still_trigger_proactive_refill_when_room_is_low",
+]);
+const bufferTrial = [
+    ...bufferControl,
+    ...names("heaps::search::tests", [
+        "exact_options_only_and_upload_refill_is_isolated",
+        "a_two_sided_join_before_the_cursor_can_become_the_first_exact_fit",
+        "exact_bounds_recheck_an_earlier_fit_and_a_miss_keeps_the_skipped_maximum",
+        "count_complete_refill_pieces_only_and_recover_both_neighbours",
+        "every_small_free_map_preserves_first_fit_through_cuts_and_returns",
+        "changing_fragmentation_preserves_the_fullest_slot_and_offset_for_every_mode",
+    ]),
+];
+
 const transientControl = names("rt::prebuilt_tests", [
     "compact_segregation_and_transient_pool_default_on_with_explicit_opt_out",
     "transient_spares_charge_capacity_per_kind_and_reuse_the_smallest_fit",
@@ -1325,6 +1347,9 @@ export function plan() {
         suite("RT transient control", gpu, "continuation", transientControl),
         suite("RT transient pool", gpu, "compiler-trials", transientTrial),
         suite("RT transient diagnostics", gpu, "compiler-trials,diagnostics", transientTrial),
+        suite("Buffer heap control", gpu, "continuation", bufferControl),
+        suite("Buffer heap search", gpu, "compiler-trials", bufferTrial),
+        suite("Buffer heap diagnostics", gpu, "compiler-trials,diagnostics", bufferTrial),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

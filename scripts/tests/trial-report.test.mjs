@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1276,16 +1276,63 @@ test("v16 retains disqualifying texture observations across all samples", () => 
     assert.equal(read(transients(1).replace("phase=play", "phase=prepare")).textureDetail, undefined);
 });
 
+function bufferHeaps(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v17 phase=play sample=" + n + " ";
+    return prefix + heapNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v17 distinguishes heap placement and refill work from reference walks", () => {
+    const key = "LARP_BUFFER_HEAP_SEARCH";
+    const first = { BH_LINEAR: 9007199254740995n, BH_VISITS: 5, DETAIL_SAMPLES: 1, DETAIL_CHOICES: 90 };
+    const result = read(bufferHeaps(1, first) + bufferHeaps(2, {
+        ...first, BH_BOUND: 3, BH_PREFIX: 4, BH_VISITS: 10, BH_LINEAR: first.BH_LINEAR + 35n,
+        BH_REFILL: 1, BH_REFILL_LINEAR: 17, DETAIL_CHOICES: 91, DETAIL_SAMPLES: 2, RTP_FIT: 1,
+    }));
+    assert.equal(result.format, "vodka-trials-v17");
+    assert.equal(result.scored, false);
+    assert.equal(result.hardwareVerified, false);
+    assert.equal(result.textureDetail.status, "no-reduction-observed");
+    const d = result.afterFirstSample;
+    assert.deepEqual(d.work, [key]);
+    assert.equal(d.transients.fits, "1");
+    assert.deepEqual(d.bufferHeaps, {
+        bounded: "3", seeks: "4", visits: "5", linear: "35", refills: "1", refillLinear: "17", mismatch: "0",
+    });
+    assert.deepEqual(read(bufferHeaps(1, first)).cumulative.observed, [key]);
+    assert.equal(result.cumulative.bufferHeaps.linear, String(first.BH_LINEAR + 35n));
+    for (const mark of ["BH_BOUND", "BH_PREFIX", "BH_REFILL"]) {
+        assert.deepEqual(read(bufferHeaps(1, { [mark]: 1 })).cumulative.work, [key]);
+    }
+    assert.equal(read(transients(1)).cumulative.bufferHeaps, undefined);
+});
+
+test("v17 refuses incomplete, inconsistent or mixed counter records", () => {
+    for (const key of [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH"]) {
+        assert.throws(() => read(bufferHeaps(1) + bufferHeaps(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [bufferHeaps(1) + transients(2), transients(1) + bufferHeaps(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of heapNames.slice(transientNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(bufferHeaps(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(bufferHeaps(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(bufferHeaps(1, { [key]: 1 }) + bufferHeaps(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...transientNames].sort());
-    assert.ok(src.includes('"VODKA trials v16 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...heapNames].sort());
+    assert.ok(src.includes('"VODKA trials v17 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v16 phase=play sample=1 ";
-    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH"].includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v17 phase=play sample=1 ";
+    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));
