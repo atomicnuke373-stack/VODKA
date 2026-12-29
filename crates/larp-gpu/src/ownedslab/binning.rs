@@ -1,10 +1,42 @@
 //! Size bins for reusable local slabs. Size only newly created heaps.
 //! Never count the omitted bytes as space, even on a returned run.
 
-use super::{ALIGN, LARGEST, ReuseHeap, Search, reuse_capacity};
+use super::{ALIGN, LARGEST, HeapList, Search, reuse_capacity};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode { Off, Short, Long }
+pub(super) enum Mode { Off, Short, Long, Tight }
+
+// Keep one observation per producer under the existing lock. Retiring
+// the last heap must not erase a previous change of width or a refusal.
+#[derive(Clone, Copy, Default)]
+pub(super) enum History {
+    #[default]
+    Fresh,
+    Uniform { width: u64, requests: u32 },
+    Closed,
+}
+
+impl History {
+    pub(super) fn observe(&mut self, bytes: u64, nominal: u64) {
+        if nominal != reuse_capacity(true) {
+            *self = Self::Closed;
+            return;
+        }
+        match self {
+            Self::Fresh => *self = Self::Uniform { width: bytes, requests: 1 },
+            Self::Uniform { width, requests } if *width == bytes => {
+                *requests = requests.saturating_add(1);
+            }
+            _ => *self = Self::Closed,
+        }
+    }
+
+    fn sustained(self, bytes: u64, heaps: usize) -> bool {
+        let Self::Uniform { width, requests } = self else { return false };
+        let slots = reuse_capacity(true) / bytes;
+        width == bytes && u64::from(requests) / (4 * slots) >= heaps as u64
+    }
+}
 
 fn select(value: &str, search: Search, native: bool, unmodified: bool, joint: bool) -> Mode {
     if !native || !unmodified || joint || matches!(search, Search::Join | Search::Rescue) {
@@ -13,13 +45,14 @@ fn select(value: &str, search: Search, native: bool, unmodified: bool, joint: bo
     match value {
         "short" => Mode::Short,
         "long" => Mode::Long,
+        "tight" => Mode::Tight,
         _ => Mode::Off,
     }
 }
 
 pub(super) fn requested(search: Search) -> Mode {
     let Ok(value) = std::env::var("LARP_COPY_SLAB_BINS") else { return Mode::Off };
-    if !matches!(value.as_str(), "short" | "long") {
+    if !matches!(value.as_str(), "short" | "long" | "tight") {
         return Mode::Off;
     }
     select(
@@ -70,11 +103,11 @@ impl Sample {
 }
 
 impl Mode {
-    pub(super) fn capacity<H>(self, heaps: &[ReuseHeap<H>], bytes: u64, nominal: u64) -> u64 {
+    pub(super) fn capacity<H>(self, heaps: &HeapList<H>, bytes: u64, nominal: u64) -> u64 {
         let threshold = match self {
             Self::Off => return nominal,
             Self::Short => 128,
-            Self::Long => 256,
+            Self::Long | Self::Tight => 256,
         };
         if bytes == 0 || bytes > LARGEST || !bytes.is_multiple_of(ALIGN)
             || (nominal != reuse_capacity(true) && nominal != reuse_capacity(false))
@@ -82,8 +115,19 @@ impl Mode {
         {
             return nominal;
         }
+        if self == Self::Tight {
+            // Wait for 128 MiB of nominal capacity in this producer
+            // and at least 512 KiB of unused tail per new 4 MiB heap.
+            // Alternate by pool length to keep some full-size tails.
+            if nominal != reuse_capacity(true) || heaps.len() < 32
+                || !heaps.len().is_multiple_of(2) || nominal % bytes < nominal / 8
+                || !heaps.history.sustained(bytes, heaps.len())
+            {
+                return nominal;
+            }
+        }
         let mut placements = 0u16;
-        for heap in heaps {
+        for heap in heaps.iter() {
             if u64::from(heap.sample.width) * ALIGN != bytes
                 || heap.sample.rank(heap.size) != nominal
                 || heap.free_bytes >= bytes
@@ -150,7 +194,7 @@ mod tests {
 
     #[test]
     fn bin_controls_keep_the_original_switch_and_exclude_tail_joins() {
-        for (value, mode) in [("short", Mode::Short), ("long", Mode::Long)] {
+        for (value, mode) in [("short", Mode::Short), ("long", Mode::Long), ("tight", Mode::Tight)] {
             for search in [Search::Original, Search::Rank, Search::Bound] {
                 assert_eq!(select(value, search, true, true, false), mode);
                 assert_eq!(select(value, search, false, true, false), Mode::Off);
@@ -309,5 +353,247 @@ mod tests {
         sample.record(WIDTH);
         assert_eq!(sample.width, 0);
         assert_eq!(sample.rank(0), CAP - PACKED);
+    }
+
+    // Fill the pool, then reuse one returned slot. Each allocation
+    // exercises the real picker, clear decision and slot destructor.
+    fn sustained(
+        s: &'static ReuseSlabs<u64>, pool: PoolKind, bytes: u64, cap: u64, heaps: usize,
+    ) -> Vec<Slot<u64>> {
+        let n = heaps * (cap / bytes) as usize;
+        let mut pins = (0..n).map(|_| take(s, pool, bytes, cap)).collect::<Vec<_>>();
+        for _ in 0..3 * n {
+            drop(pins.pop().unwrap());
+            let slot = take(s, pool, bytes, cap);
+            assert!(slot.needs_zero);
+            pins.push(slot);
+        }
+        pins
+    }
+
+    #[test]
+    fn tight_requires_both_growth_and_repeated_placements() {
+        let s = fixture(Mode::Tight, Search::Rank);
+        let mut pins = sustained(s, OWN, WIDTH, CAP, 30);
+        for _ in 0..100 {
+            drop(pins.pop().unwrap());
+            pins.push(take(s, OWN, WIDTH, CAP));
+        }
+        let more = fill(s, 10);
+        assert!(more.iter().all(|p| p.heap == CAP));
+        let short = fill(s, 5);
+        assert!(short.iter().all(|p| p.heap == PACKED));
+        assert_eq!(take(s, OWN, WIDTH, CAP).heap, CAP);
+
+        let fresh = fixture(Mode::Tight, Search::Original);
+        let _first = fill(fresh, 260);
+        assert_eq!(take(fresh, OWN, WIDTH, CAP).heap, CAP);
+    }
+
+    #[test]
+    fn tight_checks_the_actual_remainder_and_budget_class() {
+        for (units, cap, expected) in [(14, CAP, 56 * ALIGN), (15, CAP, CAP), (11, 2 * CAP, 2 * CAP)] {
+            let s = fixture(Mode::Tight, Search::Bound);
+            let bytes = units * ALIGN;
+            let _pins = sustained(s, OWN, bytes, cap, 32);
+            assert_eq!(take(s, OWN, bytes, cap).heap, expected);
+        }
+    }
+
+    #[test]
+    fn tight_recalls_retired_widths_and_class_changes_per_producer() {
+        for (bytes, cap) in [(ALIGN, CAP), (WIDTH, 2 * CAP)] {
+            let s = fixture(Mode::Tight, Search::Bound);
+            drop(take(s, OWN, bytes, cap));
+            drop(s.sweep(|_| true));
+            assert_eq!(s.counts.kept.load(Relaxed), 0);
+            let _pins = sustained(s, OWN, WIDTH, CAP, 32);
+            assert_eq!(take(s, OWN, WIDTH, CAP).heap, CAP);
+            let _uploads = sustained(s, UP, WIDTH, CAP, 32);
+            assert_eq!(take(s, UP, WIDTH, CAP).heap, PACKED);
+        }
+    }
+
+    #[test]
+    fn tight_stops_after_growth_refusal_or_driver_failure() {
+        for driver in [false, true] {
+            let s = fixture(Mode::Tight, Search::Rank);
+            let _pins = sustained(s, OWN, WIDTH, CAP, 32);
+            let before = s.counts.kept.load(Relaxed);
+            let refused = s.allocate(OWN, WIDTH, CAP, true, |price| {
+                assert_eq!(price, CAP);
+                driver
+            }, |cap| {
+                assert!(driver);
+                assert!(s.pools.try_lock().is_ok());
+                assert_eq!(cap, PACKED);
+                None
+            });
+            assert!(refused.is_none());
+            assert_eq!(s.counts.withheld.load(Relaxed), 0);
+            assert_eq!(s.counts.reserved.load(Relaxed), before);
+            assert_eq!(take(s, OWN, WIDTH, CAP).heap, CAP);
+        }
+    }
+
+    #[test]
+    fn tight_mixed_request_during_creation_preserves_the_inflight_reservation() {
+        let s = fixture(Mode::Tight, Search::Bound);
+        let pins = sustained(s, OWN, WIDTH, CAP, 32);
+        let started = s.allocate(OWN, WIDTH, CAP, true, |_| true, |cap| {
+            assert_eq!(cap, PACKED);
+            let small = take(s, OWN, ALIGN, CAP);
+            assert_eq!(small.offset, PACKED);
+            Some(cap)
+        }).unwrap();
+        assert_eq!(started.heap, PACKED);
+        let more = fill(s, 4);
+        assert!(more.iter().all(|p| p.heap_id == started.heap_id));
+        assert_eq!(take(s, OWN, WIDTH, CAP).heap, CAP);
+        drop((pins, more, started));
+        drop(s.sweep(|_| true));
+        assert_eq!(s.counts.reserved.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn tight_handles_tracked_returns_and_sweeping() {
+        use super::super::slot_return::Mode::Tracked;
+        let base = ReuseSlabs::new(Box::leak(Box::new(Counts::default())), || false, Search::Bound, || true);
+        let s = Box::leak(Box::new(ReuseSlabs {
+            sizing: Mode::Tight,
+            pools: std::sync::Mutex::new([HeapList::new(Tracked), HeapList::new(Tracked)]),
+            ..base
+        }));
+        let mut pins = sustained(s, OWN, WIDTH, CAP, 32);
+        pins.extend(fill(s, 5));
+        let last = pins.last().unwrap().heap_id;
+        assert_eq!(pins.last().unwrap().heap, PACKED);
+        drop(pins.drain(..10));
+        drop(s.sweep(|_| true));
+        drop(pins.pop());
+        let returned = take(s, OWN, WIDTH, CAP);
+        assert_eq!((returned.heap_id, returned.offset, returned.needs_zero), (last, PACKED - WIDTH, true));
+        drop((returned, pins));
+        drop(s.sweep(|_| true));
+        assert_eq!(s.counts.live.load(Relaxed), 0);
+        assert_eq!(s.counts.kept.load(Relaxed), 0);
+        assert_eq!(s.counts.reserved.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn tight_stops_after_pressure_reclaims_the_spare() {
+        let base = ReuseSlabs::new(Box::leak(Box::new(Counts::default())), || true, Search::Bound, || true);
+        let s = Box::leak(Box::new(ReuseSlabs { sizing: Mode::Tight, ..base }));
+        drop(take(s, OWN, WIDTH, CAP));
+        assert_eq!(s.counts.reserved.load(Relaxed), 0);
+        let _pins = sustained(s, OWN, WIDTH, CAP, 32);
+        assert_eq!(take(s, OWN, WIDTH, CAP).heap, CAP);
+    }
+
+    #[test]
+    fn tight_history_saturates_and_closes_permanently() {
+        let mut h = History::Uniform { width: WIDTH, requests: 638 };
+        h.observe(WIDTH, CAP);
+        assert!(!h.sustained(WIDTH, 32));
+        h.observe(WIDTH, CAP);
+        assert!(h.sustained(WIDTH, 32));
+        h = History::Uniform { width: WIDTH, requests: u32::MAX };
+        h.observe(WIDTH, CAP);
+        assert!(h.sustained(WIDTH, 32));
+        h.observe(ALIGN, CAP);
+        h.observe(WIDTH, CAP);
+        assert!(matches!(h, History::Closed));
+    }
+
+    #[test]
+    fn tight_keeps_the_other_producer_from_spending_omitted_bytes() {
+        // 50 nominal heaps, one shortened by 12 units. A budget of 3260
+        // units would admit 3188 + 64, yet the ordinary 3200 + 64 misses.
+        let s = fixture(Mode::Tight, Search::Original);
+        let width = 13 * ALIGN;
+        let mut pins = sustained(s, OWN, width, CAP, 32);
+        pins.extend((0..4).map(|_| take(s, OWN, width, CAP)));
+        pins.extend((0..68).map(|_| take(s, UP, width, CAP)));
+        let physical = s.counts.reserved.load(Relaxed);
+        assert_eq!(physical, 3188 * ALIGN);
+        assert_eq!(s.counts.withheld.load(Relaxed), 12 * ALIGN);
+        assert!(physical + CAP <= 3260 * ALIGN);
+        let denied = s.allocate(UP, width, CAP, true, |price| {
+            assert_eq!(price, 76 * ALIGN);
+            physical + price <= 3260 * ALIGN
+        }, |_| unreachable!());
+        assert!(denied.is_none());
+        drop(pins);
+        drop(s.sweep(|_| true));
+        assert_eq!(s.counts.reserved.load(Relaxed), 0);
+        assert_eq!(s.counts.withheld.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn tight_rolls_back_only_the_losing_reservation() {
+        let s = fixture(Mode::Tight, Search::Rank);
+        let pins = sustained(s, OWN, WIDTH, CAP, 32);
+        let before = s.counts.kept.load(Relaxed);
+        let gap = CAP - PACKED;
+        let mut winner = None;
+        let hit = s.allocate(OWN, WIDTH, CAP, true, |price| price == CAP, |cap| {
+            assert_eq!(cap, PACKED);
+            assert_eq!(s.counts.withheld.load(Relaxed), gap);
+            winner = s.allocate(OWN, WIDTH, CAP, true, |price| {
+                assert_eq!(price, CAP + gap);
+                true
+            }, Some);
+            assert_eq!(s.counts.withheld.load(Relaxed), 2 * gap);
+            Some(cap)
+        }).unwrap();
+        assert_eq!(hit.heap_id, winner.as_ref().unwrap().heap_id);
+        assert_eq!(s.counts.reserved.load(Relaxed), before + PACKED);
+        assert_eq!(s.counts.withheld.load(Relaxed), gap);
+        drop((winner, hit, pins));
+        drop(s.sweep(|_| true));
+        assert_eq!(s.counts.reserved.load(Relaxed), 0);
+        assert_eq!(s.counts.withheld.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn replay_retired_widths_before_a_late_size_switch() {
+        fn replay(mode: Mode) -> (u64, u32) {
+            let s = fixture(mode, Search::Rank);
+            let mut seed = 994_248u32;
+            let mut draw = |bound: u64| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (u64::from(seed) * bound) >> 32
+            };
+            let mut live = Vec::new();
+            let mut peak = 0;
+            let mut created = 0;
+            for i in 1..=1523 {
+                if i % 650 == 0 {
+                    while live.len() > 8 {
+                        let index = draw(live.len() as u64) as usize;
+                        drop(live.swap_remove(index));
+                    }
+                    drop(s.sweep(|_| true));
+                }
+                let pool = if draw(4) == 0 { UP } else { OWN };
+                // Keep the same draw order as the general size generator.
+                let _ = draw(17);
+                let units = if draw(1000) < 3 { 1 + draw(16) } else { 11 };
+                while !live.is_empty() && (live.len() >= 160 || draw(100) < 36) {
+                    let index = draw(live.len() as u64) as usize;
+                    drop(live.swap_remove(index));
+                }
+                let slot = s.allocate(pool, units * ALIGN, 2 * CAP, i % 59 != 0, |_| true, |cap| {
+                    created += 1;
+                    Some(cap)
+                }).unwrap();
+                live.push(slot);
+                peak = peak.max(s.counts.reserved.load(Relaxed));
+            }
+            (peak / ALIGN, created)
+        }
+        assert_eq!(replay(Mode::Off), (2176, 34));
+        assert_eq!(replay(Mode::Long), (2276, 35));
+        assert_eq!(replay(Mode::Tight), (2176, 34));
     }
 }

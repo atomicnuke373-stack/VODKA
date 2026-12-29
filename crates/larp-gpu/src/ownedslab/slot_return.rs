@@ -142,6 +142,7 @@ impl Positions {
 pub(super) struct HeapList<H> {
     heaps: Vec<ReuseHeap<H>>,
     positions: Positions,
+    pub(super) history: super::binning::History,
 }
 
 impl<H> std::ops::Deref for HeapList<H> {
@@ -159,7 +160,7 @@ impl<H> Default for HeapList<H> {
 
 impl<H> HeapList<H> {
     pub(super) fn new(mode: Mode) -> Self {
-        Self { heaps: Vec::new(), positions: Positions::new(mode) }
+        Self { heaps: Vec::new(), positions: Positions::new(mode), history: Default::default() }
     }
 
     pub(super) fn mode(&self) -> Mode { self.positions.mode }

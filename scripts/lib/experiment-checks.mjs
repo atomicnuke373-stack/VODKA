@@ -632,6 +632,17 @@ const binChecks = [
         "no_clear_source_and_free_slots_preserve_original_capacity",
         "refusal_driver_failure_and_racing_creation_balance_actual_bytes",
         "mixed_evidence_is_sticky_and_placement_count_saturates",
+        "tight_requires_both_growth_and_repeated_placements",
+        "tight_checks_the_actual_remainder_and_budget_class",
+        "tight_recalls_retired_widths_and_class_changes_per_producer",
+        "tight_stops_after_growth_refusal_or_driver_failure",
+        "tight_mixed_request_during_creation_preserves_the_inflight_reservation",
+        "tight_handles_tracked_returns_and_sweeping",
+        "tight_stops_after_pressure_reclaims_the_spare",
+        "tight_history_saturates_and_closes_permanently",
+        "tight_keeps_the_other_producer_from_spending_omitted_bytes",
+        "tight_rolls_back_only_the_losing_reservation",
+        "replay_retired_widths_before_a_late_size_switch",
     ]),
 ];
 

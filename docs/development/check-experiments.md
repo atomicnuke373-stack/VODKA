@@ -31,7 +31,7 @@ The first command only prints the plan and works on other platforms. The second 
 | Promoted constants | 14 continuation controls and 21 tests in each trial build |
 | Command-list closes | 10 continuation controls and 18 tests in each trial build |
 | Returning slots | 9 continuation controls and 15 tests in each trial build |
-| Slab sizes | 11 continuation controls and 19 tests in each trial build |
+| Slab sizes | 11 continuation controls and 30 tests in each trial build |
 | Heap upload groups | 7 continuation controls, 15 trial tests and 16 diagnostic tests |
 | Merging CPU and GPU changes | 4 continuation controls and 9 tests in each trial build |
 | Comparison workers | 9 continuation controls and 17 tests in each trial build |
@@ -45,7 +45,7 @@ The first command only prints the plan and works on other platforms. The second 
 | WARP | Seventeen separate runs with their exact completion messages, including both builds of the clamp, split, instance, resource ownership, heap upload and fed snapshot tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 989 Rust test executions including repeated controls, 45 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1011 Rust test executions including repeated controls, 45 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -154,7 +154,7 @@ Compare [translator queue lookup and ranking](frame-experiments.md#finding-pendi
 
 Check the [fed snapshot shader](frame-experiments.md#fed-snapshot-shader) on its ordinary path first. Keep the rest of the group fixed when adding each of the vector, pair, quad, balanced and trimmed schedules. Verify the actual dispatch and the unchanged fallback for odd byte counts.
 
-Keep slot reuse enabled for [reuse of equal-sized buffers](buffer-experiments.md#reuse-of-equal-sized-buffers). Add the short and long sizing trials separately to the same complete group. Compare the previous bump-only bins with reuse disabled in a separate pair. Confirm that shortened heaps were published before attributing any memory change to sizing.
+Keep slot reuse enabled for [reuse of equal-sized buffers](buffer-experiments.md#reuse-of-equal-sized-buffers). Add the short, long and tight sizing trials separately to the same complete group. Check the 4 MiB budget class and sustained identical widths before scoring tight. Compare the previous bump-only bins with reuse disabled in a separate pair. Confirm that shortened heaps were published before attributing any memory change to sizing.
 
 For the [command-list close queue](frame-experiments.md#command-list-close-queue) compare ordinary recording, deferred inline, original asynchronous and the repaired schedules with all other factors held fixed. Confirm a nonzero number of actual asynchronous closes before attributing a result to worker scheduling. Keep both existing switches unset in the initial group.
 

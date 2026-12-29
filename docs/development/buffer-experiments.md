@@ -17,8 +17,9 @@ Use a native Windows `compiler-trials` build without continuation, with `LARP_NO
 | Unset or `1` | Ordinary 4 or 8 MiB capacity |
 | `short` | Require at least 128 slot allocations across the current heaps of this producer |
 | `long` | Require at least 256 such allocations |
+| `tight` | Use the long checks plus sustained demand, a large unused tail and the 4 MiB budget class |
 
-An allocation is counted when the pool assigns a slot. It can still count if a later resource creation or attachment fails. At least two heaps must exist. All must have the same nominal capacity and have less than one requested slot free, including returned bytes. A width change disqualifies that heap even after the different slot returns. Check alignment and use the actual shortened capacity for reservations, admission, driver creation, placement, clearing, sweeping and release. Only the search ranking includes the omitted part so a smaller physical heap cannot jump an equal-occupancy tie. Existing resources keep their original offsets, sizes, lifetime tags and zeroing rules.
+An allocation is counted when the pool assigns a slot. It can still count if a later resource creation or attachment fails. At least two heaps must exist. All must have the same nominal capacity and have less than one requested slot free, including returned bytes. A width change disqualifies that heap even after the different slot returns. Check alignment and use the actual shortened capacity for physical reservations, driver creation, placement, clearing, sweeping and release. Short and long also use physical capacity for admission. All three variants include the omitted part in search ranking so a smaller physical heap cannot jump an equal-occupancy tie. Existing resources keep their original offsets, sizes, lifetime tags and zeroing rules.
 
 For example, a 4 MiB heap holds five slots of 704 KiB with 576 KiB left over. The trial can create a 3,520 KiB heap holding the same five slots. It cannot predict a future switch to smaller requests. Stress that transition at speed, including a return to an old recording and an allocation while another thread creates a heap.
 
@@ -37,6 +38,39 @@ A later simulation used 480 workloads per arm, 1,130,880 requests each, with bot
 Long still had six workloads with extra heap creation and two with extra fallback allocations. A shorter replay of the workload set also found a peak regression. The model does not establish a consistent memory win or a frame rate result. Keep both options experimental.
 
 Look for `reusable copy slab sizing requested` with an active path, then check `reusable copy slab sizing interval` in the separate diagnostic run. The interval counts published heaps, shortened heaps and total omitted capacity at publication. Omitted capacity is cumulative within the interval and does not measure peak savings. Without actual shortening, report the arm as unexercised. Check driver heap counts, total allocations, committed fallbacks, clear bytes, measured local and shared peaks, p99 and p99.9 during rapid streaming. Compare matched stills and motion on 8 GB and larger adapters before considering defaults. No shader or cache format changes.
+
+### Smaller heaps under a tight budget
+
+The `tight` trial targets repeated growth on the existing 4 MiB budget path. The constraint uses the allocator's budget classification. A card's advertised capacity alone does not select it. Only consider a shorter heap when the following conditions also hold.
+
+- This producer has had one aligned request width since the first eligible allocation, including heaps already swept. The current pool still meets the long trial's checks.
+- At least 32 heaps are present, the count is even and this producer has requested at least four times the current pool's nominal slot count over its lifetime. This measures demand, including repeated use of the same slot.
+- The new heap would omit at least 512 KiB. Alternating by pool length leaves more ordinary tails available to smaller requests. Removal or concurrent growth can change that pattern.
+
+A width or class change, growth refusal, heap creation failure or the over-budget spare reclamation path closes this trial for that producer until restart. A reservation already in progress keeps its approved size. Continue to use all existing heaps and clear returned slots as before. The other producer keeps its own history. The history adds no driver query or allocation.
+
+Only this variant keeps omitted bytes out of both producers’ growth allowance until their owning reservations drop. The admission tests use nominal growth plus any outstanding omissions. Driver calls and physical memory counters use actual bytes. Failed or redundant creations release their own allowance. This leaves the original placement cap and the optional card-budget check in charge.
+
+A short replay exposed a 6.25 MiB modeled peak increase in `long`. A brief return to small slots came after the earlier mixed heaps had retired. Waiting longer and trying to use saved bytes for smaller replacement heaps each helped some cases and hurt others. The model then compared both modes with ordinary sizing across six stress sets, 8,009,097 requests per mode. Pressure sets repeat the same traces with empty-heap reclamation starting at different times. Counts below are workloads, including those with no actual shortening. Extra counts compare each workload with ordinary sizing.
+
+| Workload set | Cases | Mode | Exercised | Lower peak | Higher peak | Extra heaps | Extra fallbacks |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed transitions | 432 | long | 328 | 271 | 8 | 54 | 9 |
+| Mixed transitions | 432 | tight | 16 | 7 | 0 | 1 | 0 |
+| Frequent width changes | 360 | long | 297 | 262 | 5 | 85 | 9 |
+| Frequent width changes | 360 | tight | 94 | 61 | 0 | 13 | 0 |
+| Changed lifetimes | 576 | long | 483 | 442 | 5 | 162 | 17 |
+| Changed lifetimes | 576 | tight | 172 | 104 | 0 | 21 | 3 |
+| Early pressure | 432 | long | 358 | 327 | 8 | 276 | 5 |
+| Early pressure | 432 | tight | 1 | 1 | 0 | 0 | 0 |
+| Late pressure | 432 | long | 358 | 326 | 5 | 275 | 4 |
+| Late pressure | 432 | tight | 53 | 39 | 0 | 4 | 0 |
+| Shared budget | 720 | long | 597 | 554 | 7 | 454 | 16 |
+| Shared budget | 720 | tight | 77 | 61 | 0 | 6 | 2 |
+
+The shared-budget set initially exposed a peak increase of 832 KiB. One producer spent another's savings. Reserving the omitted bytes in the growth calculation changed that replay to a 768 KiB reduction, with the ordinary counts of 97 heap creations and seven fallbacks. The test for 50 heaps checks the decisive admission step. The earlier 480-case comparisons never shortened a heap under this stricter policy.
+
+Across the six sets, the conservative variant gave up many possible savings. It increased the accumulated memory proxy in nine workloads, created extra heaps in 45 and had extra fallbacks in five. These single-threaded synthetic traces guided the design, so they cannot establish a gain on a new workload.
 
 ## Returning a reusable buffer
 

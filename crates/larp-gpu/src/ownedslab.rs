@@ -53,12 +53,17 @@ struct Counts {
     // Includes unpublished heaps during CreateHeap. Never use this as a
     // DXGI sample baseline: the driver may not have allocated them yet.
     reserved: AtomicU64,
+    // Omitted tails held out of further reusable heap growth only.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    withheld: AtomicU64,
 }
 
 static COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
     reserved: AtomicU64::new(0),
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    withheld: AtomicU64::new(0),
 };
 
 /// A heap's share of `Counts::kept`, given back when the last copy in it
@@ -67,6 +72,8 @@ struct Book {
     counts: &'static Counts,
     capacity: u64,
     published: bool,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    withheld: u64,
 }
 
 impl Drop for Book {
@@ -75,6 +82,10 @@ impl Drop for Book {
             self.counts.kept.fetch_sub(self.capacity, Relaxed);
         }
         self.counts.reserved.fetch_sub(self.capacity, Relaxed);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.withheld != 0 {
+            self.counts.withheld.fetch_sub(self.withheld, Relaxed);
+        }
     }
 }
 
@@ -204,7 +215,11 @@ fn allocate<H: Clone>(
         && (kind == Kind::Shared || allow(capacity));
     let reservation = admitted.then(|| {
         counts.reserved.fetch_add(capacity, Relaxed);
-        Book { counts, capacity, published: false }
+        Book {
+            counts, capacity, published: false,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            withheld: 0,
+        }
     });
     drop(locked);
     drop(gone);
@@ -236,6 +251,8 @@ static SHARED_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
     reserved: AtomicU64::new(0),
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    withheld: AtomicU64::new(0),
 };
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&COUNTS));
 static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs::new(&SHARED_COUNTS));
@@ -536,7 +553,16 @@ impl<H: Clone> ReuseSlabs<H> {
                 return (pools, Some(slot));
             }
         };
-        let (pools, hit) = place(lock(), self.search, false);
+        let pools = lock();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let pools = {
+            let mut pools = pools;
+            if self.sizing == binning::Mode::Tight {
+                pools[pool as usize].history.observe(bytes, capacity);
+            }
+            pools
+        };
+        let (pools, hit) = place(pools, self.search, false);
         if hit.is_some() {
             return hit;
         }
@@ -544,9 +570,25 @@ impl<H: Clone> ReuseSlabs<H> {
         let nominal = capacity;
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         let capacity = self.sizing.capacity(&pools[pool as usize], bytes, nominal);
-        if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity)
-            || !allow(capacity)
+        let price = capacity;
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let (price, withheld) = if self.sizing == binning::Mode::Tight {
+            // Charge both producers for nominal growth. Otherwise the
+            // second can spend the first producer's saving just before
+            // another allocation falls back to a committed buffer.
+            (nominal.saturating_add(counts.withheld.load(Relaxed)), nominal - capacity)
+        } else {
+            (price, 0)
+        };
+        if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, price)
+            || !allow(price)
         {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if self.sizing == binning::Mode::Tight {
+                let mut pools = pools;
+                pools[pool as usize].history = binning::History::Closed;
+                return None;
+            }
             // A guarded join substitutes only for committed fallback.
             return if self.search == Search::Rescue {
                 place(pools, Search::Join, false).1
@@ -555,9 +597,21 @@ impl<H: Clone> ReuseSlabs<H> {
             };
         }
         counts.reserved.fetch_add(capacity, Relaxed);
-        let mut book = Book { counts, capacity, published: false };
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if withheld != 0 {
+            counts.withheld.fetch_add(withheld, Relaxed);
+        }
+        let mut book = Book {
+            counts, capacity, published: false,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            withheld,
+        };
         drop(pools);
         let Some(heap) = make(capacity) else {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if self.sizing == binning::Mode::Tight {
+                lock()[pool as usize].history = binning::History::Closed;
+            }
             if !matches!(self.search, Search::Rescue | Search::Join) {
                 return None;
             }
@@ -629,6 +683,11 @@ impl<H> Drop for Slot<H> {
         // cardmem outside the pool lock to preserve lock ordering.
         let mut pools = self.slabs.pools.lock().unwrap_or_else(|e| e.into_inner());
         let heaps = &mut pools[self.pool as usize];
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.slabs.sizing == binning::Mode::Tight {
+            // Repeated eviction and regrowth can outweigh the shorter tail.
+            heaps.history = binning::History::Closed;
+        }
         let index = heaps.iter().position(|h| h.live_bytes == 0);
         let spare = index.map(|i| heaps.swap_remove(i));
         drop(pools);
