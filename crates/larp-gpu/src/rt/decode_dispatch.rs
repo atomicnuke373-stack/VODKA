@@ -100,6 +100,12 @@ impl Programs {
             indices: if policy.indices { Program::make(device, indices, policy) } else { None },
             positions: if policy.positions { Program::make(device, positions, policy) } else { None },
         };
+        #[cfg(feature = "diagnostics")]
+        {
+            let failed = usize::from(policy.indices && result.indices.is_none())
+                + usize::from(policy.positions && result.positions.is_none());
+            crate::trial_counts::RT_NO_SIGNATURE.add(failed as u64);
+        }
         tracing::info!(
             ?policy, indices = result.indices.is_some(), positions = result.positions.is_some(),
             "RT decode indirect signatures available"
@@ -195,7 +201,11 @@ impl<'a, const N: usize> Batch<'a, N> {
         program: &'a Program<N>, counts: impl Iterator<Item = usize>, room: impl FnOnce() -> u64,
     ) -> Option<Self> {
         let capacity = capacity(counts, program.policy.min)?;
-        let limit = staging_limit(program.policy, room)?;
+        let Some(limit) = staging_limit(program.policy, room) else {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::RT_SMALL_GAP.add(1);
+            return None;
+        };
         let mut calls = Vec::new();
         calls.try_reserve_exact(capacity).ok()?;
         Some(Self { program, calls, limit })
@@ -217,8 +227,24 @@ impl<'a, const N: usize> Batch<'a, N> {
         // SAFETY: decoder_arguments grants an exclusive list-owned range
         // for the requested words. Ready holds the matching program.
         let grouped = unsafe {
-            self.record(&list.list, inputs, |words, grow| list.decoder_arguments(words, grow))
+            self.record(&list.list, inputs, |words, grow| {
+                let range = list.decoder_arguments(words, grow);
+                #[cfg(feature = "diagnostics")]
+                if range.is_none() {
+                    crate::trial_counts::RT_ALLOC_REFUSED.add(1);
+                }
+                range
+            })
         };
+        #[cfg(feature = "diagnostics")]
+        if grouped == 0 {
+            crate::trial_counts::RT_REPLAY_ROWS.add(self.calls.len() as u64);
+        } else {
+            let rows = if N == 5 { &crate::trial_counts::RT_INDEX_ROWS } else { &crate::trial_counts::RT_POSITION_ROWS };
+            rows.add(grouped as u64);
+            crate::trial_counts::RT_GROUPS.add(1);
+            crate::trial_counts::RT_DIRECT_PREFIX.add((self.calls.len() - grouped) as u64);
+        }
         if grouped != 0 {
             self.program.used.call_once(|| {
                 tracing::info!(

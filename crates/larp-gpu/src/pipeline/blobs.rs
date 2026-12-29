@@ -593,8 +593,14 @@ fn from_file(bytes: Vec<u8>, borrow: bool) -> Found {
     // Preserve at least the native word alignment provided by Arc<[u8]>.
     // A Vec<u8> has no such type-level guarantee.
     let storage = if borrow && payload.as_ptr().align_offset(align_of::<usize>()) == 0 {
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::BLOB_BORROW_BYTES.add(payload.len() as u64);
         Storage::File(bytes)
     } else {
+        #[cfg(feature = "diagnostics")]
+        if borrow {
+            crate::trial_counts::BLOB_UNALIGNED.add(1);
+        }
         Storage::Shared(Arc::from(payload))
     };
     Found::Blob(storage, BlobSource::Disk)

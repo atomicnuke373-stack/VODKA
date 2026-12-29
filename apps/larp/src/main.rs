@@ -316,6 +316,8 @@ fn main() -> Result<()> {
         .then(larp_hle::modules::xmem::reserve_low4g_cushion);
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
     larp_core::logging::init();
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::trial_counts::configure();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {
         fn drop(&mut self) {

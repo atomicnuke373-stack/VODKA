@@ -267,6 +267,10 @@ fn make_pass() -> windows::core::Result<Pass> {
             Err(error) => tracing::warn!(?shape, %error, "GPU mip detile trial unavailable, trying rows"),
         }
     }
+    #[cfg(feature = "diagnostics")]
+    if shape != shape::Shape::Rows {
+        crate::trial_counts::TILE_PASS_FALLBACK.add(1);
+    }
     make_pass_for(&host.device)
 }
 
@@ -574,6 +578,17 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared, shape:
         );
         let (x, y) = shape.groups(prepared.params[0], prepared.params[1], prepared.params[3]);
         list.Dispatch(x, y, 1);
+        #[cfg(feature = "diagnostics")]
+        if shape != shape::Shape::Rows {
+            let height = prepared.params[1];
+            if height.is_multiple_of(4) {
+                let original = u64::from(prepared.params[0].div_ceil(64)) * u64::from(height);
+                crate::trial_counts::TILED_UPLOADS.add(1);
+                crate::trial_counts::TILE_GROUPS_AVOIDED.add(original.saturating_sub(u64::from(x) * u64::from(y)));
+            } else {
+                crate::trial_counts::TILED_ROW_FALLBACK.add(1);
+            }
+        }
     }
 }
 

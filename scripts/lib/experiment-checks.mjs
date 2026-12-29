@@ -241,6 +241,11 @@ export function plan() {
         suite("Continuation paths", gpu, "continuation", [...core, ...joint]),
         suite("Continuation streaming", "larp-hle", "continuation", hle),
         suite("Combined experiments", gpu, "compiler-trials", [...core, ...joint, ...trials]),
+        suite("Trial counters", gpu, "compiler-trials,diagnostics", names("trial_counts::tests", [
+            "requires_explicit_diagnostics_and_independent_trials",
+            "totals_hold_concurrent_updates_and_are_never_drained",
+            "every_field_has_a_unique_stable_integer_slot",
+        ])),
         ...warp.map(([title, name, marker]) => suite(title, gpu, "compiler-trials", [name], marker)),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {

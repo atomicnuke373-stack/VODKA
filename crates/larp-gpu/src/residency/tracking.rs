@@ -196,6 +196,8 @@ impl Trial {
             };
             if let Err(error) = asked {
                 drop(issued);
+                #[cfg(feature = "diagnostics")]
+                crate::trial_counts::PAGING_REFUSED.add(1);
                 return Some(super::refused(error));
             }
 
@@ -209,9 +211,18 @@ impl Trial {
             super::published(&p);
             drop(p);
             drop(issued);
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::trial_counts::PAGING_ISSUED.add(1);
+                crate::trial_counts::PAGING_EARLY_RELEASE.add(retired.len() as u64);
+            }
             drop(retired);
             writer.used.call_once(|| tracing::info!(slot, "texture paging timeline used"));
             return Some(true);
+        }
+        #[cfg(feature = "diagnostics")]
+        if self.policy.lanes != 0 {
+            crate::trial_counts::PAGING_FALLBACK.add(1);
         }
         None
     }
@@ -229,6 +240,8 @@ impl Trial {
         }
         let done = p.pending.swap_remove(i);
         super::publish_count(p);
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::PAGING_PROBE_HIT.add(1);
         Some(done)
     }
 

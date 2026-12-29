@@ -191,11 +191,15 @@ impl<const N: usize> Table<N> {
 }
 
 pub(super) fn recovered() {
+    #[cfg(feature = "diagnostics")]
+    crate::trial_counts::RT_SPILL_HITS.add(1);
     static FIRST: Once = Once::new();
     FIRST.call_once(|| tracing::info!("RT decode reuse recovered a displaced result"));
 }
 
 pub(crate) fn reused() {
+    #[cfg(feature = "diagnostics")]
+    crate::trial_counts::RT_EXTRA_HITS.add(1);
     static FIRST: Once = Once::new();
     FIRST.call_once(|| tracing::info!("RT decode reuse found a result beyond the hot entries"));
 }

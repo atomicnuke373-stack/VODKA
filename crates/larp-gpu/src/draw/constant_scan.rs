@@ -50,6 +50,8 @@ impl Mode {
         if prev[0] != values[0] && prev[last] != values[last] {
             return Some((0, last));
         }
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::ROOT_GROUP_SCAN.add(1);
         grouped_span(prev, values)
     }
 }
@@ -63,6 +65,8 @@ pub(super) fn words_at<'a>(
 ) -> &'a mut ConstWords {
     let pos = usize::from(*hint);
     if list.get(pos).is_some_and(|item| item.0 == param) {
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::ROOT_INDEX_HIT.add(1);
         return &mut list[pos].1;
     }
     let pos = match list.iter().position(|(key, _)| *key == param) {

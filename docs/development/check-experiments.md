@@ -21,12 +21,36 @@ The first command only prints the plan and works on other platforms. The second 
 | Default | 47 GPU library tests and 8 streaming tests |
 | Continuation | 60 GPU library tests and 8 streaming tests |
 | Combined development build | 94 GPU library tests |
+| Trial counters | 3 diagnostic tests for opt-in behavior, concurrent updates and log layout |
 | WARP | Five separate exact tests with their completion messages |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 222 Rust test executions including repeated controls, 23 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 225 Rust test executions including repeated controls, 23 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
+
+## Check which trials did work
+
+Use a separate, unscored `compiler-trials,diagnostics` build with the same switches as the trial and `LARP_LOG_TRIAL_COUNTS=1`. Keep this variable unset for performance runs. These counters are absent from a build without diagnostics. The release policy cannot enable them. They run only in the CLI process, without any background service.
+
+Look for `VODKA trials v1` in the private log. A successful device preparation checkpoint and each periodic gameplay report emit cumulative, process-wide integer totals. Start a fresh process for each arm and keep each process log separate. Compare the latest totals in a log, never the sum of its lines. Each field is read independently. A worker can straddle two adjacent samples. A truncated log, missing sample or unfinished preparation needs another run. A zero means no observation by that checkpoint. It cannot prove a missing feature or a failure.
+
+| Path | What the counts mean |
+| --- | --- |
+| Slab search | `SLAB_SEARCH` counts alternative heap searches. `SLAB_BOUND_SKIP` counts individual hole walks avoided using the upper bound. |
+| Slab clears | `CLEAR_GROUPS` and `CLEAR_REGIONS` count native recorded groups and destinations. `CLEAR_UNSUPPORTED` and `CLEAR_DECLINED` count eligible native attempts that used the ordinary path. |
+| Tight alignment | `HASH_TIGHT` counts accepted resources. `HASH_PADDING_BYTES` estimates cumulative alignment padding avoided. Check for an unsupported probe or a refused creation. |
+| Pipeline reads | `BLOB_BORROW_BYTES` counts validated payload bytes used without a second copy. Unaligned buffers are copied. Driver cache acceptance is separate. |
+| Geometry reuse | `RT_EXTRA_HITS` counts reused outputs beyond the four hot slots, including spill recovery. `RT_COMPACT` counts accepted smaller requests. `RT_REQUEST_REDUCTION` counts requested bytes avoided, even if a larger existing buffer is reused. Forecast hits are excluded. |
+| Geometry recording | `RT_INDEX_ROWS` and `RT_POSITION_ROWS` count actual grouped dispatches. Each costs 48 upload bytes. `RT_GROUPS` counts indirect calls. `RT_DIRECT_PREFIX` counts the preceding direct calls. `RT_REPLAY_ROWS` counts staged calls replayed directly. Early room rejections, late reservation failures and missing signatures count phases, attempts and programs respectively. |
+| Geometry inputs | `RT_TRACKED` counts incremental bindings. The word and SRV totals count unchanged inputs that skipped a write. |
+| Root constants | `ROOT_INDEX_HIT` counts successful hints. `ROOT_GROUP_SCAN` counts grouped scans after the dense shortcut. |
+| Pipeline holds | `PSO_REMEMBERED`, `PSO_PAIRED` and `PSO_ROOT` count bookkeeping shortcuts. The actual pipeline switches still take place. |
+| Streaming | `INFLATE_INSERT`, `INFLATE_SPARE` and `INFLATE_EMPTY` count single-lookup inserts, accepted spare buffers and empty retirement locks avoided. |
+| Paging | `PAGING_ISSUED`, `PAGING_PROBE_HIT` and `PAGING_EARLY_RELEASE` count timeline enqueues, reused independent fences and references retired early. Check ordinary fallback and driver refusals separately. |
+| Texture uploads | `TILED_UPLOADS` counts recorded tiled uploads. `TILE_GROUPS_AVOIDED` compares dispatch groups with the row layout. Distinguish a row fallback within the trial from a pass that could not be created. |
+
+Use these observations to choose focused follow-ups. Counts alone cannot establish saved time, peak memory, driver completion or output quality. The logging key already belongs to the runtime-only prefix. It changes no shader or cache format.
 
 ## Combined hardware comparison
 

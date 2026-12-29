@@ -140,6 +140,12 @@ pub(super) unsafe fn bind<const N: usize>(
     let Some(inputs) = trial else { return false };
     // SAFETY: the caller holds the list and has just selected this pass.
     let patch = unsafe { inputs.emit(list, source, words) };
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::trial_counts::RT_TRACKED.add(1);
+        crate::trial_counts::RT_WORDS_AVOIDED.add(N.saturating_sub(patch.words.len()) as u64);
+        crate::trial_counts::RT_SRV_AVOIDED.add(u64::from(!patch.source));
+    }
     if !patch.source || patch.words.len() < N {
         static FIRST: [Once; 3] = [const { Once::new() }; 3];
         FIRST[inputs.pass as usize].call_once(|| {

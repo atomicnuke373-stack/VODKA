@@ -66,6 +66,8 @@ impl Shard {
             // No eviction. The original duplicate retains its own Arc and age.
             let std::collections::hash_map::Entry::Vacant(slot) = self.data.entry(key) else { return };
             slot.insert((value, false));
+            #[cfg(feature = "diagnostics")]
+            larp_gpu::trial_counts::INFLATE_INSERT.add(1);
         } else {
             // A duplicate must never make space by evicting a live entry.
             if self.data.contains_key(&key) {
@@ -235,6 +237,10 @@ fn take_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
         if fast { held.take_using::<true>(size) } else { held.take(size) }
     })?;
     // Never spend an output the cache would refuse for its slack.
+    #[cfg(feature = "diagnostics")]
+    if fast && data.capacity() <= limit {
+        larp_gpu::trial_counts::INFLATE_SPARE.add(1);
+    }
     (data.capacity() <= limit).then_some(data)
 }
 
@@ -678,6 +684,8 @@ impl Miss {
             insert_and_collect(shard(&key), key, &decoded, limit, retired);
             // Empty retirement has nothing for the worker pool to retain.
             if retired.is_empty() && reuse::mode().spares() {
+                #[cfg(feature = "diagnostics")]
+                larp_gpu::trial_counts::INFLATE_EMPTY.add(1);
                 return;
             }
             // A buffer still being copied or written to disk is freed by its

@@ -124,6 +124,8 @@ pub mod joint {
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+#[cfg(feature = "diagnostics")]
+pub mod trial_counts;
 pub mod object;
 mod gamedisplay;
 mod outputrate;

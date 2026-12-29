@@ -133,12 +133,23 @@ pub(super) fn buffer(host: &Host, width: u64) -> Option<ID3D12Resource> {
         mode, width,
         || {
             let available = supported(&host.device);
+            #[cfg(feature = "diagnostics")]
+            if !available && mode == Mode::Try {
+                crate::trial_counts::HASH_UNSUPPORTED.add(1);
+            }
             tracing::info!(?mode, available, "D3D12 tight alignment for change-tracking buffers");
             available
         },
         || {
             let result = host.uav_buffer_with_flags(Pool::Copies, width, TIGHT)
                 .filter(|resource| valid(resource, width));
+            #[cfg(feature = "diagnostics")]
+            if result.is_some() {
+                crate::trial_counts::HASH_TIGHT.add(1);
+                crate::trial_counts::HASH_PADDING_BYTES.add(saving(width).unwrap_or(0));
+            } else {
+                crate::trial_counts::HASH_REFUSED.add(1);
+            }
             if result.is_none() {
                 tracing::warn!("tight alignment refused for a change-tracking buffer, disabling trial");
             }

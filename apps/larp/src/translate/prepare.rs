@@ -929,6 +929,8 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
     if canaries.is_ok() && let Some((host, _)) = &device {
         larp_gpu::report_preparation_cache(&host.device);
+        #[cfg(feature = "diagnostics")]
+        larp_gpu::trial_counts::preparation();
     }
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     if total == 0 {

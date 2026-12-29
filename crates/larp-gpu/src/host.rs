@@ -23631,6 +23631,7 @@ impl Meter {
             }
             #[cfg(feature = "diagnostics")]
             {
+                crate::trial_counts::play();
                 crate::copystat::log(report_frames);
                 let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for report in reports {

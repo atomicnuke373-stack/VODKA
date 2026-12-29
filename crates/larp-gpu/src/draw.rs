@@ -10667,6 +10667,8 @@ impl State {
             #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
             let known_root = false;
             if known_root {
+                #[cfg(feature = "diagnostics")]
+                crate::trial_counts::PSO_ROOT.add(1);
                 debug_assert!(self.kept_ptrs.contains(&root));
             } else {
                 self.keep_unk(list, root, p.root_unk.as_ref());
@@ -10737,6 +10739,8 @@ impl State {
             #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
             let remembered = false;
             if remembered {
+                #[cfg(feature = "diagnostics")]
+                crate::trial_counts::PSO_REMEMBERED.add(1);
                 debug_assert!(self.noted_pipelines.contains(&self.host_pipeline));
                 debug_assert!(self.kept_ptrs.contains(&self.host_pipeline));
             } else {
@@ -10755,6 +10759,8 @@ impl State {
                     #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
                     let paired = false;
                     if paired {
+                        #[cfg(feature = "diagnostics")]
+                        crate::trial_counts::PSO_PAIRED.add(1);
                         debug_assert!(self.kept_ptrs.contains(&self.host_pipeline));
                     } else {
                         self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());

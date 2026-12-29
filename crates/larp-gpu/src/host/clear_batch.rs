@@ -143,10 +143,26 @@ pub(super) unsafe fn record(
         select(raw.as_deref(), cfg!(feature = "continuation"), raw.is_some() && super::on_wine())
     });
     if mode == Mode::Off || !available(device) {
+        #[cfg(feature = "diagnostics")]
+        if mode == Mode::Native {
+            crate::trial_counts::CLEAR_UNSUPPORTED.add(1);
+        }
         return false;
     }
-    let Some(group) = prepare(fresh, source.as_raw(), zeros, |item| item.as_raw()) else { return false };
-    let Some(extended) = interface(list) else { return false };
+    let Some(group) = prepare(fresh, source.as_raw(), zeros, |item| item.as_raw()) else {
+        #[cfg(feature = "diagnostics")]
+        if mode == Mode::Native {
+            crate::trial_counts::CLEAR_DECLINED.add(1);
+        }
+        return false;
+    };
+    let Some(extended) = interface(list) else {
+        #[cfg(feature = "diagnostics")]
+        if mode == Mode::Native {
+            crate::trial_counts::CLEAR_UNSUPPORTED.add(1);
+        }
+        return false;
+    };
     if mode == Mode::Observe {
         static GROUPS: AtomicU64 = AtomicU64::new(0);
         static COPIES: AtomicU64 = AtomicU64::new(0);
@@ -170,6 +186,11 @@ pub(super) unsafe fn record(
             raw, group.count as u32, group.targets.as_ptr(), offsets.as_ptr(),
             sources.as_ptr(), offsets.as_ptr(), group.sizes.as_ptr(),
         );
+    }
+    #[cfg(feature = "diagnostics")]
+    {
+        crate::trial_counts::CLEAR_GROUPS.add(1);
+        crate::trial_counts::CLEAR_REGIONS.add(group.count as u64);
     }
     #[cfg(test)]
     RECORDED.fetch_add(1, Relaxed);

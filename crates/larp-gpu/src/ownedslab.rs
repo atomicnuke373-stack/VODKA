@@ -264,6 +264,8 @@ impl<H> ReuseHeap<H> {
 
     fn bounded_hole(&mut self, bytes: u64) -> Option<u64> {
         if self.hole_bound < bytes {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::SLAB_BOUND_SKIP.add(1);
             return None;
         }
         let mut largest = 0;
@@ -353,6 +355,8 @@ impl Search {
                 .min_by_key(|(h, _)| h.free_bytes);
         }
 
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::SLAB_SEARCH.add(1);
         // The original chooses the first fitting heap in vector order among
         // ties, even after swap_remove. Only strict improvements can win.
         let mut best = None;

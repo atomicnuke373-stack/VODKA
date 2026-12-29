@@ -6269,6 +6269,11 @@ pub(crate) mod decode_pack {
         // or output addresses from the dry run can reach the real commands.
         indices.extra = Some(ix);
         positions.extra = Some(pos);
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::trial_counts::RT_COMPACT.add(1);
+            crate::trial_counts::RT_REQUEST_REDUCTION.add(stock.saturating_sub(plan.bytes));
+        }
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::info!(
             raw_bytes = stock, requested_bytes = plan.bytes, held_bytes = held,
