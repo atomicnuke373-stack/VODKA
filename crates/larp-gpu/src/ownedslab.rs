@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
 use windows::Win32::Graphics::Direct3D12::{
@@ -243,6 +243,8 @@ struct ReuseHeap<H> {
     size: u64,
     zeroed_hwm: u64,
     free: BTreeMap<u64, u64>,
+    // Upper bound only. Removing a run can leave this too high, never too low.
+    hole_bound: u64,
     live_bytes: u64,
     free_bytes: u64,
     empty_since: Option<u64>,
@@ -260,12 +262,35 @@ impl<H> ReuseHeap<H> {
         self.free.iter().find_map(|(&at, &len)| (len >= bytes).then_some(at))
     }
 
+    fn bounded_hole(&mut self, bytes: u64) -> Option<u64> {
+        if self.hole_bound < bytes {
+            return None;
+        }
+        let mut largest = 0;
+        for (&at, &len) in &self.free {
+            if len >= bytes {
+                return Some(at);
+            }
+            largest = largest.max(len);
+        }
+        // Only a complete miss visited every run. A hit must never shrink
+        // this bound based on a prefix of the map.
+        self.hole_bound = largest;
+        None
+    }
+
     fn take(&mut self, offset: u64, bytes: u64) -> bool {
         let needs_zero = offset < self.zeroed_hwm;
         if needs_zero {
             let len = self.free.remove(&offset).unwrap();
             if len > bytes {
                 self.free.insert(offset + bytes, len - bytes);
+            } else if len < bytes {
+                // Only a joined fit can extend a returned run into untouched space.
+                // Keep needs_zero true for the entire visible buffer.
+                assert_eq!(offset + len, self.zeroed_hwm);
+                assert!(bytes <= self.size - offset);
+                self.zeroed_hwm = offset + bytes;
             }
         } else {
             self.zeroed_hwm += bytes;
@@ -289,6 +314,7 @@ impl<H> ReuseHeap<H> {
             len += next;
         }
         self.free.insert(offset, len);
+        self.hole_bound = self.hole_bound.max(len);
         self.live_bytes -= bytes;
         self.free_bytes += bytes;
         if self.live_bytes == 0 {
@@ -297,13 +323,94 @@ impl<H> ReuseHeap<H> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Search {
+    Original,
+    Rank,
+    Bound,
+    Join,
+    Rescue,
+}
+
+impl Search {
+    fn select(value: Option<&str>, continuation: bool) -> Self {
+        match (value, continuation) {
+            (Some("rank"), false) => Self::Rank,
+            (Some("bound"), false) => Self::Bound,
+            (Some("join"), false) => Self::Join,
+            (Some("rescue"), false) => Self::Rescue,
+            _ => Self::Original,
+        }
+    }
+
+    fn pick<H>(
+        self, heaps: &mut [ReuseHeap<H>], bytes: u64, can_zero: bool,
+    ) -> Option<(&mut ReuseHeap<H>, u64)> {
+        if self == Self::Original {
+            return heaps.iter_mut()
+                .filter(|h| h.free_bytes >= bytes)
+                .filter_map(|h| h.candidate(bytes, can_zero).map(|at| (h, at)))
+                .min_by_key(|(h, _)| h.free_bytes);
+        }
+
+        // The original chooses the first fitting heap in vector order among
+        // ties, even after swap_remove. Only strict improvements can win.
+        let mut best = None;
+        let mut limit = u64::MAX;
+        let mut joined = None;
+        let mut join_limit = u64::MAX;
+        for h in heaps {
+            if h.free_bytes < bytes || h.free_bytes >= limit {
+                continue;
+            }
+            let tail = h.size - h.zeroed_hwm;
+            // If the sum of all holes is too small, skip the tree walk.
+            let fit = if tail >= bytes {
+                Some(h.zeroed_hwm)
+            } else if !can_zero || h.free_bytes - tail < bytes {
+                None
+            } else if self == Self::Rank {
+                h.candidate(bytes, true)
+            } else {
+                h.bounded_hole(bytes)
+            };
+            if let Some(at) = fit {
+                limit = h.free_bytes;
+                best = Some((h, at));
+                if limit == bytes {
+                    break;
+                }
+                continue;
+            }
+            // Never displace an ordinary fit, including a clean tail in a
+            // later heap. A join needs an actual returned range touching
+            // the high-water mark and a clear before first use.
+            if self == Self::Join && can_zero && best.is_none()
+                && tail != 0 && h.free_bytes < join_limit
+                && let Some((&at, &len)) = h.free.last_key_value()
+                && at + len == h.zeroed_hwm && bytes <= h.size - at
+            {
+                join_limit = h.free_bytes;
+                joined = Some((h, at));
+            }
+        }
+        best.or(joined)
+    }
+}
+
 struct ReuseSlabs<H> {
+    search: Search,
+    prepare_clear: fn() -> bool,
     pools: Mutex<[Vec<ReuseHeap<H>>; 2]>,
     counts: &'static Counts,
     over_budget: fn() -> bool,
 }
 
-static REUSE_SLABS: ReuseSlabs<ID3D12Heap> = ReuseSlabs::new(&COUNTS, tight_over_budget);
+static REUSE_SLABS: LazyLock<ReuseSlabs<ID3D12Heap>> = LazyLock::new(|| {
+    let value = std::env::var("LARP_COPY_SLAB_SEARCH").ok();
+    let search = Search::select(value.as_deref(), cfg!(feature = "continuation"));
+    ReuseSlabs::new(&COUNTS, tight_over_budget, search, || zero_source().is_some())
+});
 
 fn over_budget() -> bool {
     crate::cardmem::figures().is_some_and(|f| f.over_budget())
@@ -324,8 +431,8 @@ fn growth_allowed(explicit: bool, cap: u64, may_grow: impl FnOnce(u64) -> bool) 
 }
 
 impl<H> ReuseSlabs<H> {
-    const fn new(counts: &'static Counts, over_budget: fn() -> bool) -> Self {
-        Self { pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
+    fn new(counts: &'static Counts, over_budget: fn() -> bool, search: Search, prepare_clear: fn() -> bool) -> Self {
+        Self { search, prepare_clear, pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
     }
 
     fn sweep(&self, idle: impl Fn(u64) -> bool) -> Vec<ReuseHeap<H>> {
@@ -348,45 +455,78 @@ impl<H: Clone> ReuseSlabs<H> {
         }
         let bytes = size.next_multiple_of(ALIGN);
         let counts = self.counts;
-        let place = |heaps: &mut Vec<ReuseHeap<H>>| {
-            // Minimum free space among fitting heaps, without sorting or
-            // making a temporary vector on every allocation.
-            let (h, offset) = heaps.iter_mut()
-                .filter(|h| h.free_bytes >= bytes)
-                .filter_map(|h| h.candidate(bytes, can_zero).map(|at| (h, at)))
-                .min_by_key(|(h, _)| h.free_bytes)?;
-            let needs_zero = h.take(offset, bytes);
-            counts.live.fetch_add(bytes, Relaxed);
-            Some(Slot { slabs: self, pool, heap: h.heap.clone(), heap_id: h.id, offset, bytes, needs_zero })
+        let lock = || self.pools.lock().unwrap_or_else(|e| e.into_inner());
+        let mut clear_available = can_zero;
+        let mut checked = false;
+        let mut place = |mut pools: std::sync::MutexGuard<'static, [Vec<ReuseHeap<H>>; 2]>,
+                         search: Search, fresh_only: bool| {
+            loop {
+                let heaps = &mut pools[pool as usize];
+                let candidates = if fresh_only {
+                    std::slice::from_mut(heaps.last_mut().expect("just published"))
+                } else {
+                    heaps.as_mut_slice()
+                };
+                let Some((h, offset)) = search.pick(candidates, bytes, clear_available) else {
+                    return (pools, None);
+                };
+                if !checked && offset < h.zeroed_hwm && offset + bytes > h.zeroed_hwm {
+                    // Do not consume virgin space until a clear is possible.
+                    // Driver allocation runs off-lock. Discard the old choice
+                    // and recheck every heap, including on source failure.
+                    drop(pools);
+                    clear_available = (self.prepare_clear)();
+                    checked = true;
+                    pools = lock();
+                    continue;
+                }
+                let needs_zero = h.take(offset, bytes);
+                counts.live.fetch_add(bytes, Relaxed);
+                let slot = Slot { slabs: self, pool, heap: h.heap.clone(), heap_id: h.id, offset, bytes, needs_zero };
+                return (pools, Some(slot));
+            }
         };
-        let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(hit) = place(&mut pools[pool as usize]) {
-            return Some(hit);
+        let (pools, hit) = place(lock(), self.search, false);
+        if hit.is_some() {
+            return hit;
         }
         if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity)
             || !allow(capacity)
         {
-            return None;
+            // A guarded join substitutes only for committed fallback.
+            return if self.search == Search::Rescue {
+                place(pools, Search::Join, false).1
+            } else {
+                None
+            };
         }
         counts.reserved.fetch_add(capacity, Relaxed);
         let mut book = Book { counts, capacity, published: false };
         drop(pools);
-        let heap = make(capacity)?;
-        let mut pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
-        let heaps = &mut pools[pool as usize];
-        if let Some(hit) = place(heaps) {
+        let Some(heap) = make(capacity) else {
+            if !matches!(self.search, Search::Rescue | Search::Join) {
+                return None;
+            }
+            // The driver ran without our lock. Another owner may have
+            // returned a normal fit too. The unpublished Book rolls back.
+            return place(lock(), Search::Join, false).1;
+        };
+        let (mut pools, hit) = place(lock(), self.search, false);
+        if hit.is_some() {
             drop(pools);
             drop(heap);
-            return Some(hit);
+            return hit;
         }
         counts.kept.fetch_add(capacity, Relaxed);
         book.published = true;
-        heaps.push(ReuseHeap {
+        pools[pool as usize].push(ReuseHeap {
             id: crate::host::fresh_id(), heap, size: capacity, zeroed_hwm: 0,
-            free: BTreeMap::new(), live_bytes: 0, free_bytes: capacity,
+            free: BTreeMap::new(), hole_bound: 0, live_bytes: 0, free_bytes: capacity,
             empty_since: None, _book: book,
         });
-        place(heaps)
+        // The second search just failed under this same lock. Only the new
+        // heap can now fit. Keep the full third scan in the control.
+        place(pools, self.search, self.search != Search::Original).1
     }
 }
 
@@ -589,6 +729,9 @@ fn bins_enabled() -> bool {
 pub(crate) fn log_mode() {
     enabled();
     reuse_enabled();
+    if REUSE_SLABS.search != Search::Original {
+        tracing::info!(search = ?REUSE_SLABS.search, "perf: copy slab search (LARP_COPY_SLAB_SEARCH)");
+    }
     bins_enabled();
     budget_gate_enabled();
 }
@@ -740,11 +883,242 @@ mod tests {
     }
 
     fn reusable<H>(over: fn() -> bool) -> &'static ReuseSlabs<H> {
-        Box::leak(Box::new(ReuseSlabs::new(counts(), over)))
+        Box::leak(Box::new(ReuseSlabs::new(counts(), over, Search::Original, || true)))
     }
 
     fn slot(slabs: &'static ReuseSlabs<u64>, pool: PoolKind, bytes: u64) -> Slot<u64> {
         slabs.allocate(pool, bytes, 4 * ALIGN, true, |_| true, |_| Some(crate::host::fresh_id())).unwrap()
+    }
+
+    fn experiment(search: Search) -> &'static ReuseSlabs<u64> {
+        Box::leak(Box::new(ReuseSlabs::new(counts(), || false, search, || true)))
+    }
+
+    #[test]
+    fn search_requires_an_explicit_development_choice() {
+        for value in [None, Some(""), Some("0"), Some("1"), Some("join "), Some("other")] {
+            assert_eq!(Search::select(value, false), Search::Original);
+        }
+        for (value, search) in [
+            ("rank", Search::Rank), ("bound", Search::Bound),
+            ("join", Search::Join), ("rescue", Search::Rescue),
+        ] {
+            assert_eq!(Search::select(Some(value), true), Search::Original);
+            assert_eq!(Search::select(Some(value), false), search);
+        }
+    }
+
+    #[test]
+    fn same_heap_boundary_fit_requires_a_clear_and_returns_the_full_range() {
+        for pool in [PoolKind::Owned, PoolKind::Uploaded] {
+            for cap in [reuse_capacity(true), reuse_capacity(false)] {
+                for mode in [Search::Original, Search::Rank, Search::Bound, Search::Join, Search::Rescue] {
+                    let slabs = experiment(mode);
+                    let pins: Vec<_> = (1..cap / LARGEST)
+                        .map(|_| slabs.allocate(pool, LARGEST, cap, true, |_| true, Some).unwrap())
+                        .collect();
+                    let suffix = slabs.allocate(pool, LARGEST / 2, cap, true, |_| false, Some).unwrap();
+                    let id = suffix.heap_id;
+                    assert_eq!(suffix.offset, cap - LARGEST);
+                    drop(suffix);
+
+                    let width = LARGEST - 1;
+                    let without_growth = |clear| slabs.allocate(pool, width, cap, clear, |_| false, |_| unreachable!());
+                    assert!(without_growth(false).is_none());
+                    let hit = without_growth(true);
+                    if !matches!(mode, Search::Join | Search::Rescue) {
+                        assert!(hit.is_none());
+                        continue;
+                    }
+                    let hit = hit.unwrap();
+                    assert_eq!((hit.heap_id, hit.offset, hit.bytes), (id, cap - LARGEST, LARGEST));
+                    assert!(hit.needs_zero);
+                    let pending = Mutex::new(Vec::new());
+                    let waiting = AtomicBool::new(false);
+                    queue_zero(&pending, &waiting, hit.needs_zero, &hit.offset, width);
+                    assert_eq!(*pending.lock().unwrap(), [(cap - LARGEST, width)]);
+                    let c = slabs.counts;
+                    assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed), c.reserved.load(Relaxed)), (cap, cap, cap));
+                    // Simulate returning a reservation before publishing the resource.
+                    drop(hit);
+                    assert!(without_growth(false).is_none());
+                    let retry = without_growth(true).unwrap();
+                    assert_eq!((retry.heap_id, retry.offset, retry.needs_zero), (id, cap - LARGEST, true));
+                    drop((retry, pins));
+                    {
+                        let pools = slabs.pools.lock().unwrap();
+                        let h = &pools[pool as usize][0];
+                        assert_eq!((h.live_bytes, h.free_bytes, h.zeroed_hwm), (0, cap, cap));
+                        assert_eq!(h.free, BTreeMap::from([(0, cap)]));
+                    }
+                    drop(slabs.sweep(|_| true));
+                    assert_eq!((c.live.load(Relaxed), c.kept.load(Relaxed), c.reserved.load(Relaxed)), (0, 0, 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn join_never_crosses_a_live_range_or_displaces_an_ordinary_fit() {
+        let slabs = experiment(Search::Join);
+        let pool = PoolKind::Owned;
+        let a = slot(slabs, pool, ALIGN);
+        let pin = slot(slabs, pool, 2 * ALIGN);
+        drop(a);
+        assert!(slabs.allocate(pool, 2 * ALIGN, 4 * ALIGN, true, |_| false, Some).is_none());
+        let second = slot(slabs, pool, 2 * ALIGN);
+        assert_ne!(pin.heap_id, second.heap_id);
+        drop(pin);
+        // First heap now has a clean tail of one and a returned run of three.
+        // Its ordinary fit loses to the second heap's tighter clean tail.
+        let fill = slot(slabs, pool, 2 * ALIGN);
+        assert_eq!((fill.heap_id, fill.needs_zero), (second.heap_id, false));
+
+        let slabs = experiment(Search::Join);
+        let anchor = slot(slabs, pool, 2 * ALIGN);
+        let old = slot(slabs, pool, ALIGN);
+        let other = slot(slabs, pool, 2 * ALIGN);
+        drop(old);
+        // The first heap could join, but the second has a normal fit.
+        let clean = slot(slabs, pool, 2 * ALIGN);
+        assert_ne!(clean.heap_id, anchor.heap_id);
+        assert_eq!((clean.heap_id, clean.offset, clean.needs_zero), (other.heap_id, 2 * ALIGN, false));
+        let joined = slot(slabs, pool, 2 * ALIGN);
+        assert_eq!((joined.heap_id, joined.offset, joined.needs_zero), (anchor.heap_id, 2 * ALIGN, true));
+    }
+
+    #[test]
+    fn rank_ties_follow_vector_order_and_ignore_fragmented_exact_totals() {
+        for search in [Search::Original, Search::Rank, Search::Bound, Search::Join, Search::Rescue] {
+            let slabs = experiment(search);
+            let pool = PoolKind::Uploaded;
+            let a = slot(slabs, pool, ALIGN);
+            let _b = slot(slabs, pool, ALIGN);
+            let c = slot(slabs, pool, ALIGN);
+            let _d = slot(slabs, pool, ALIGN);
+            let e = slot(slabs, pool, 2 * ALIGN);
+            let f = slot(slabs, pool, 2 * ALIGN);
+            let g = slot(slabs, pool, 2 * ALIGN);
+            drop((a, c, f));
+            // Reverse the two fitting heaps to distinguish vector order from age.
+            slabs.pools.lock().unwrap()[pool as usize].swap(1, 2);
+            let hit = slot(slabs, pool, 2 * ALIGN);
+            assert_eq!((hit.heap_id, hit.needs_zero), (g.heap_id, false));
+            let next = slot(slabs, pool, 2 * ALIGN);
+            assert_eq!((next.heap_id, next.needs_zero), (e.heap_id, true));
+        }
+    }
+
+    #[test]
+    fn join_rechecks_after_another_thread_returns_a_suffix_during_growth() {
+        let slabs = experiment(Search::Join);
+        let pool = PoolKind::Owned;
+        let pin = slot(slabs, pool, 2 * ALIGN);
+        let old = slot(slabs, pool, ALIGN);
+        let hit = slabs.allocate(pool, 2 * ALIGN, 4 * ALIGN, true, |_| true, |_| {
+            assert_eq!(slabs.counts.reserved.load(Relaxed), 8 * ALIGN);
+            drop(old);
+            Some(0)
+        }).unwrap();
+        assert_eq!((hit.heap_id, hit.needs_zero), (pin.heap_id, true));
+        assert_eq!(slabs.counts.reserved.load(Relaxed), 4 * ALIGN);
+        assert_eq!(slabs.counts.kept.load(Relaxed), 4 * ALIGN);
+    }
+
+    #[test]
+    fn a_miss_can_skip_later_walks_until_a_coalesced_return_raises_the_bound() {
+        let slabs = experiment(Search::Bound);
+        let pool = PoolKind::Owned;
+        let a = slot(slabs, pool, ALIGN);
+        let b = slot(slabs, pool, ALIGN);
+        let c = slot(slabs, pool, ALIGN);
+        let pin = slot(slabs, pool, ALIGN);
+        drop((a, c));
+        let bound = || slabs.pools.lock().unwrap()[pool as usize][0].hole_bound;
+        assert_eq!(bound(), ALIGN);
+        let try_take = |n| slabs.allocate(pool, n * ALIGN, 4 * ALIGN, true, |_| false, Some);
+        assert!(try_take(2).is_none());
+        drop(b);
+        assert_eq!(bound(), 3 * ALIGN);
+        let middle = try_take(2).unwrap();
+        assert_eq!((middle.heap_id, middle.offset, middle.needs_zero), (pin.heap_id, 0, true));
+        drop(pin);
+        // A split can leave the old upper bound conservatively high.
+        assert_eq!(bound(), 3 * ALIGN);
+        let right = try_take(1).unwrap();
+        drop(middle);
+        assert!(try_take(3).is_none());
+        assert_eq!(bound(), 2 * ALIGN);
+        drop(right);
+        assert_eq!(bound(), 4 * ALIGN);
+        assert_eq!(try_take(4).unwrap().offset, 0);
+    }
+
+    #[test]
+    fn rescue_preserves_growth_and_retries_a_failed_driver_allocation_once() {
+        for driver_ok in [true, false] {
+            let slabs = experiment(Search::Rescue);
+            let pool = PoolKind::Owned;
+            let pin = slot(slabs, pool, 2 * ALIGN);
+            drop(slot(slabs, pool, ALIGN));
+            let mut called = false;
+            let result = slabs.allocate(pool, 2 * ALIGN, 4 * ALIGN, true, |_| true, |_| {
+                called = true;
+                assert!(slabs.pools.try_lock().is_ok());
+                driver_ok.then_some(42)
+            }).unwrap();
+            assert!(called);
+            assert_eq!(result.heap_id == pin.heap_id, !driver_ok);
+            assert_eq!(result.needs_zero, !driver_ok);
+            let kept = if driver_ok { 8 * ALIGN } else { 4 * ALIGN };
+            assert_eq!(slabs.counts.reserved.load(Relaxed), kept);
+            assert_eq!(slabs.counts.kept.load(Relaxed), kept);
+            assert_eq!(slabs.counts.live.load(Relaxed), 4 * ALIGN);
+        }
+    }
+
+    #[test]
+    fn failed_first_clear_leaves_the_tail_usable_without_a_zero_source() {
+        static TRIED: AtomicU32 = AtomicU32::new(0);
+        for mode in [Search::Join, Search::Rescue] {
+            let slabs: &'static ReuseSlabs<u64> = Box::leak(Box::new(ReuseSlabs::new(counts(), || false, mode, || {
+                TRIED.fetch_add(1, Relaxed);
+                false
+            })));
+            let pool = PoolKind::Owned;
+            let pin = slot(slabs, pool, 2 * ALIGN);
+            drop(slot(slabs, pool, ALIGN));
+            assert!(slabs.allocate(pool, 2 * ALIGN, 4 * ALIGN, true, |_| false, Some).is_none());
+            let tail = slabs.allocate(pool, ALIGN, 4 * ALIGN, false, |_| false, Some).unwrap();
+            assert_eq!((tail.heap_id, tail.offset, tail.needs_zero), (pin.heap_id, 3 * ALIGN, false));
+            assert_eq!(slabs.counts.live.load(Relaxed), 3 * ALIGN);
+        }
+        assert_eq!(TRIED.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn clear_creation_releases_the_lock_and_rechecks_the_old_choice() {
+        static SLABS: OnceLock<&'static ReuseSlabs<u64>> = OnceLock::new();
+        static RIVAL: Mutex<Option<Slot<u64>>> = Mutex::new(None);
+        let slabs: &'static ReuseSlabs<u64> = Box::leak(Box::new(ReuseSlabs::new(counts(), || false, Search::Join, || {
+            let slabs = *SLABS.get().unwrap();
+            assert!(slabs.pools.try_lock().is_ok());
+            // Keep the competing placement alive until the first retry has
+            // finished. A stale choice would overlap this live reservation.
+            *RIVAL.lock().unwrap() = Some(slot(slabs, PoolKind::Owned, ALIGN));
+            true
+        })));
+        assert!(SLABS.set(slabs).is_ok());
+        let pin = slot(slabs, PoolKind::Owned, 2 * ALIGN);
+        drop(slot(slabs, PoolKind::Owned, ALIGN));
+        let take = || slabs.allocate(PoolKind::Owned, 2 * ALIGN, 4 * ALIGN, true, |_| false, Some);
+        assert!(take().is_none());
+        let other = RIVAL.lock().unwrap().take().unwrap();
+        assert_eq!((other.heap_id, other.offset), (pin.heap_id, 3 * ALIGN));
+        drop(other);
+        let hit = take().unwrap();
+        assert_eq!((hit.heap_id, hit.offset, hit.needs_zero), (pin.heap_id, 2 * ALIGN, true));
+        assert_eq!(slabs.counts.kept.load(Relaxed), 4 * ALIGN);
     }
 
     #[test]
@@ -902,32 +1276,50 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 hardware device, run alone"]
     fn reuse_slot_zero_fill_clears_prior_bytes_on_d3d12() {
+        verify_zero_fill(false);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 hardware device and LARP_COPY_SLAB_SEARCH=join, run alone"]
+    fn joined_slot_clears_both_sides_on_d3d12() {
+        assert_eq!(REUSE_SLABS.search, Search::Join);
+        verify_zero_fill(true);
+    }
+
+    fn verify_zero_fill(join: bool) {
         use crate::hostmem::Pool;
         let host = crate::host::host().expect("D3D12 device");
         let (upload, data) = host.upload_buffer(Pool::Copies, LARGEST).unwrap();
         let readback = host.read_back_buffer(Pool::Copies, LARGEST).unwrap();
         // SAFETY: the mapped upload is CPU-owned until the first copy.
         unsafe { data.write_bytes(0xa5, LARGEST as usize) };
-        let check = |expected: u8| {
+        let check = |expected: u8, len: u64| {
             let mut data = std::ptr::null_mut();
             // SAFETY: the test copy helper waits for the entire transfer.
             unsafe {
                 readback.Map(0, None, Some(&mut data)).unwrap();
-                let matches = std::slice::from_raw_parts(data.cast::<u8>(), LARGEST as usize)
+                let matches = std::slice::from_raw_parts(data.cast::<u8>(), len as usize)
                     .iter().all(|&v| v == expected);
                 readback.Unmap(0, None);
                 assert!(matches, "expected every byte to be {expected:#x}");
             }
         };
         let take = || reuse_buffer(LARGEST, PoolKind::Uploaded).unwrap();
-        let (first, placed) = take();
-        let _pins: Vec<_> = (1..reuse_capacity(crate::cardmem::tight_budget()) / LARGEST).map(|_| take()).collect();
+        let pins = || (1..reuse_capacity(crate::cardmem::tight_budget()) / LARGEST)
+            .map(|_| take()).collect::<Vec<_>>();
+        let len = if join { LARGEST / 2 } else { LARGEST };
+        let ((first, placed), _pins) = if join {
+            let kept = pins();
+            (reuse_buffer(len, PoolKind::Uploaded).unwrap(), kept)
+        } else {
+            (take(), pins())
+        };
         assert!(!zeros_waiting());
         // SAFETY: the heap remains live via the other placements.
         let address = unsafe { first.GetGPUVirtualAddress() };
-        host.slab_test_copy(&upload, &first, LARGEST);
-        host.slab_test_copy(&first, &readback, LARGEST);
-        check(0xa5);
+        host.slab_test_copy(&upload, &first, len);
+        host.slab_test_copy(&first, &readback, len);
+        check(0xa5, len);
         drop((first, placed));
         let (second, _placed) = take();
         // SAFETY: a live placed buffer.
@@ -935,7 +1327,7 @@ mod tests {
         assert!(zeros_waiting());
         host.slab_test_copy(&second, &readback, LARGEST);
         assert!(!zeros_waiting());
-        check(0);
+        check(0, LARGEST);
     }
 
     #[test]
