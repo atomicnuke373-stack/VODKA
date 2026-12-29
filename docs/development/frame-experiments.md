@@ -500,3 +500,20 @@ This path requires `compiler-trials` without `continuation`, native Windows, `LA
 The [focused checks](check-experiments.md) include a private WARP test that compiles all four paths directly. It checks the full instance descriptors, missing-name counts, position offsets and untouched padding for 26 tables, from empty to 65,535 entries. It includes zero names, hidden duplicates, mixed high and low halves of addresses, four input alignments and a partial final group. This exercises conversion only. Check actual ray tracing and motion on NVIDIA and AMD separately.
 
 For separate diagnostics use the existing `VODKA_TEST_INSTANCE_TIMES=1`, `LARP_CARD_TIMES=1`, `LARP_EVIDENCE_TELEMETRY=1` with a valid inventory and hardware RT. Compare complete timestamp intervals on the same queue with similar table sizes, instance counts and repeated-array waits. Reject missing or truncated intervals. Do not combine queue times into a predicted frame gain. Alternate capture-free runs with timing diagnostics off and inspect images and motion separately.
+
+## Building live instance tables on the CPU
+
+Rebuilding a ray tracing snapshot visits the map of bottom-level structures while holding its read lock. Many entries can share one buffer. The original path hashes each buffer identity, builds two CPU arrays, then discards those arrays after an upload unless diagnostics needs them. `LARP_RT_INSTANCE_TABLE` controls an experiment under the same startup restrictions as [instance search](#searching-the-ray-tracing-instance-table).
+
+| Value | Scope |
+| --- | --- |
+| Unset | Original map and fresh vectors |
+| `recent` | Track the last two distinct buffer identities in this walk. On the third distinct identity, seed the complete map before looking up further buffers |
+| `arrays` | Reuse bounded, empty CPU vectors after successful upload |
+| `combined` | Enable both, subject to the same ownership checks |
+
+Always retain one reference per distinct resource in first-use order. Compare the entire pointer, including the upper bits. Every walk begins with fresh identities. The complete map stays authoritative after overflow. All per-structure leases, spans, offsets, submission checks and pool guards remain intact. Equal GPU addresses cannot substitute for equal resource identities.
+
+One cache writer owns two pairs of vectors. Small tables can use up to 4,096 entries and larger ones up to 32,768. Larger requests bypass both pairs. The idle storage bound is 720 KiB per cache, with no additional video memory. Round new requests up to 256 entries and decline reuse beyond 512 excess entries. This limits extra CPU capacity over the original request to 10 KiB if the upload fails. Keep the actual arrays on failure for per-list fallback and in diagnostics for CPU validation. Stale cache retirement carries the spare capacity with it. No prepared shader, persistent pipeline or disk cache changes.
+
+The [Windows checks](check-experiments.md) cover repeated identities, collisions in the low bits, first-use order, stale retirement and separate fallback arrays. The isolated WARP resource check walks three real test buffers with a simulated upload callback and canceled producers. The shader readback is a separate check. Compare the CPU work with the original and alternate GPU search paths. Check memory retained between scenes, upload failures, table rebuild frequency and frame tails. Include cold workloads with many distinct resources. Extra comparisons can cost time if most buffers are unique.

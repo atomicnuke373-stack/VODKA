@@ -12,16 +12,11 @@ enum Mode {
     Wide,
 }
 
-fn choose(
-    value: Option<&str>,
-    rt: Option<&str>,
-    no_mods: Option<&str>,
-    mixed: bool,
-    native: bool,
-) -> Option<Mode> {
-    if mixed || !native || rt != Some("hardware") || no_mods != Some("1") {
-        return None;
-    }
+fn allowed(rt: Option<&str>, no_mods: Option<&str>, mixed: bool, native: bool) -> bool {
+    !mixed && native && rt == Some("hardware") && no_mods == Some("1")
+}
+
+fn choose(value: Option<&str>) -> Option<Mode> {
     match value? {
         "two" => Some(Mode::Two),
         "three" => Some(Mode::Three),
@@ -31,17 +26,20 @@ fn choose(
 }
 
 fn requested() -> Option<Mode> {
-    let value = std::env::var("LARP_RT_INSTANCE_SEARCH").ok()?;
+    choose(trial_value("LARP_RT_INSTANCE_SEARCH").as_deref())
+}
+
+pub(super) fn trial_value(key: &str) -> Option<String> {
+    let value = std::env::var(key).ok()?;
     let mixed = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS"]
         .iter()
         .any(|key| std::env::var_os(key).is_some());
-    choose(
-        Some(&value),
+    allowed(
         std::env::var("LARP_RT").ok().as_deref(),
         std::env::var("LARP_NO_MODS").ok().as_deref(),
         mixed || crate::joint::active(),
         cfg!(target_os = "windows") && !crate::host::on_wine(),
-    )
+    ).then_some(value)
 }
 
 // One round fetches the midpoint and both possible next probes without
@@ -111,13 +109,13 @@ mod tests {
                 for clean in [false, true] {
                     for mixed in [false, true] {
                         for native in [false, true] {
-                            let trial = choose(
-                                Some(token),
+                            let clean_run = allowed(
                                 hardware.then_some("hardware"),
                                 clean.then_some("1"),
                                 mixed,
                                 native,
                             );
+                            let trial = choose(clean_run.then_some(token));
                             let allowed = hardware && clean && !mixed && native;
                             assert_eq!(trial, allowed.then_some(mode));
                         }
@@ -126,7 +124,7 @@ mod tests {
             }
         }
         for value in [None, Some("1"), Some("Wide"), Some("wide ")] {
-            assert!(choose(value, Some("hardware"), Some("1"), false, true).is_none());
+            assert!(choose(value).is_none());
         }
     }
 

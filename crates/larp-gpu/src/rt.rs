@@ -103,6 +103,8 @@ mod input_writes;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod instance_search;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod live_work;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 pub(crate) mod record_storage;
 mod prebuild;
 
@@ -2446,6 +2448,8 @@ const LIVE_SCOPED: usize = 4;
 /// use, and those scoped to one list ([`Live::list`]). Entries of an older
 /// count leave the cache on replacement or in [`trim_live_tables`].
 struct LiveCache<T> {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    spares: live_work::Spares,
     at: u64,
     shared: Option<Arc<T>>,
     scoped: [Option<(u64, Arc<T>)>; LIVE_SCOPED],
@@ -2455,7 +2459,11 @@ struct LiveCache<T> {
 
 impl<T> LiveCache<T> {
     const fn new() -> Self {
-        Self { at: 0, shared: None, scoped: [const { None }; LIVE_SCOPED], next: 0 }
+        Self {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            spares: live_work::Spares::new(),
+            at: 0, shared: None, scoped: [const { None }; LIVE_SCOPED], next: 0,
+        }
     }
 
     /// The entry made at `at` that `list` may use.
@@ -2588,10 +2596,25 @@ fn live_with(
     cache: &std::sync::RwLock<LiveCache<Live>>,
     upload: impl FnOnce(&[u64], &[u32]) -> Option<LiveGpu>,
 ) -> Arc<Live> {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    { live_build(list, cache, upload, live_work::mode) }
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    { live_build(list, cache, upload) }
+}
+
+fn live_build(
+    list: u64,
+    cache: &std::sync::RwLock<LiveCache<Live>>,
+    upload: impl FnOnce(&[u64], &[u32]) -> Option<LiveGpu>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    policy: impl FnOnce() -> live_work::Mode,
+) -> Arc<Live> {
     let current = BOTTOMS.load(Ordering::Acquire);
     if let Some(live) = cache.read().unwrap_or_else(|e| e.into_inner()).get(current, list) {
         return live;
     }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let work = policy();
     let mut kept = cache.write().unwrap_or_else(|e| e.into_inner());
     let (at, scoped, table, offsets, buffers, ranges, leases, spans, awaited, outside) = {
         let m = map_read();
@@ -2601,9 +2624,14 @@ fn live_with(
         }
         let mut scoped = false;
         let cap = m.as_ref().map_or(0, BTreeMap::len);
-        let mut table: Vec<u64> = Vec::with_capacity(cap * 2);
-        let mut offsets: Vec<u32> = Vec::with_capacity(cap);
-        // (each buffer's card addresses: where it begins and ends)
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let (mut table, mut offsets) = kept.spares.take(work.arrays, cap);
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let (mut table, mut offsets) = (Vec::<u64>::with_capacity(cap * 2), Vec::<u32>::with_capacity(cap));
+        // Each buffer's card addresses, scoped to this walk.
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut seen_bufs = live_work::Resources::new(work.recent);
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         let mut seen_bufs: crate::host::FastMap<usize, (u64, u64)> = crate::host::FastMap::default();
         let mut outside = Outside::default();
         let mut buffers: Vec<ID3D12Resource> = Vec::with_capacity(32);
@@ -2637,12 +2665,17 @@ fn live_with(
                 table.push(a);
                 table.push(s.gpu);
                 offsets.push(s.range.as_ref().map_or(NONE, |r| r.at as u32));
-                let held = *seen_bufs.entry(s.resource.as_raw() as usize).or_insert_with(|| {
+                let key = s.resource.as_raw() as usize;
+                let retain = || {
                     buffers.push(s.resource.clone());
                     // SAFETY: plain queries of a live buffer.
                     let (at, bytes) = unsafe { (s.resource.GetGPUVirtualAddress(), s.resource.GetDesc().Width) };
                     (at, at + bytes)
-                });
+                };
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let held = seen_bufs.hold(key, retain);
+                #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                let held = *seen_bufs.entry(key).or_insert_with(retain);
                 outside.look(s.gpu, held);
                 if let Some(r) = &s.range {
                     ranges.push(r.clone());
@@ -2659,6 +2692,11 @@ fn live_with(
     };
     let entries = (table.len() / 2) as u32;
     let gpu = upload(&table, &offsets);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let (table, offsets) = kept.spares.finish(
+        work.arrays, (table, offsets), gpu.is_some(), cfg!(feature = "diagnostics"),
+    );
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     #[cfg(not(feature = "diagnostics"))]
     let (table, offsets) = if gpu.is_some() { (Vec::new(), Vec::new()) } else { (table, offsets) };
     let live = Arc::new(Live {
@@ -11424,6 +11462,75 @@ mod prebuilt_tests {
                 assert_eq!(i + 1, key as usize);
             }
         }
+    }
+
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    #[test]
+    #[ignore = "standalone WARP resources with isolated structure map"]
+    fn warp_keeps_snapshot_arrays_and_holds_isolated_on_refusal() {
+        let _serial = SLAB_TEST.lock().unwrap();
+        let device = crate::device_test::warp().expect("WARP adapter");
+        let blocks: Vec<_> = (0..3).map(|_| warp_buffer_of(&device, 4096).unwrap()).collect();
+        let order = [0usize, 1, 0, 1, 2, 2, 0, 1];
+        let mut pending = Recordings::default();
+        let mut expected = Vec::new();
+        {
+            let mut guard = map();
+            let m = guard.get_or_insert_with(BTreeMap::new);
+            assert!(m.is_empty(), "run this test in its own process");
+            for (i, block) in order.into_iter().enumerate() {
+                let title = NAME + 256 * i as u64;
+                // SAFETY: these are live private buffers, each 4096 bytes.
+                let gpu = unsafe { blocks[block].GetGPUVirtualAddress() } + 256 * i as u64;
+                expected.extend([title, gpu]);
+                pending.put(m, title, 21, structure(&blocks[block], gpu, false));
+            }
+        }
+
+        let cache = RwLock::new(LiveCache::new());
+        let mode = || live_work::Mode { recent: true, arrays: !cfg!(feature = "diagnostics") };
+        let control = live_build(22, &cache, |_, _| None, live_work::Mode::default);
+        assert_eq!(control.table, expected);
+        let mut words = Vec::new();
+        let mut original = std::ptr::null();
+        let first = live_build(23, &cache, |table, offsets| {
+            assert_eq!(table, expected.as_slice());
+            assert_eq!(offsets, &[NONE; 8]);
+            original = table.as_ptr();
+            words.extend_from_slice(table);
+            // A private stand-in for a completed CPU upload. Only settle()
+            // writes to words, before any reader or drop of this storage.
+            let slab = Arc::new(LiveSlab {
+                resource: None,
+                data: words.as_mut_ptr().cast(),
+                gpu: 0x1000,
+                cap: words.len() as u64 * 8,
+                bytes: None,
+            });
+            Some(LiveGpu { slab, table_gpu: 0x1000, offsets_gpu: 0x1000 })
+        }, mode);
+        let second = live_build(24, &cache, |table, _| {
+            assert_eq!(table.as_ptr() == original, !cfg!(feature = "diagnostics"));
+            None
+        }, mode);
+        let third = live_build(25, &cache, |_, _| None, mode);
+        assert_ne!(second.table.as_ptr(), third.table.as_ptr());
+        assert_eq!(first.table.is_empty(), !cfg!(feature = "diagnostics"));
+        for snapshot in [&control, &first, &second, &third] {
+            assert_eq!(snapshot.entries, 8);
+            assert_eq!(snapshot.awaited.len(), 8);
+            assert_eq!(snapshot.holds.buffers.as_slice(), blocks.as_slice());
+        }
+        drop(pending);
+        first.settle();
+        assert_eq!(words, vec![0u64; 16]);
+        assert_eq!(control.table, expected);
+        assert_eq!(second.table, expected);
+        assert_eq!(third.table, expected);
+        assert_eq!(second.offsets, [NONE; 8]);
+        assert!(map_read().as_ref().is_none_or(BTreeMap::is_empty));
+        drop((first, second, third, control, cache));
+        eprintln!("WARP snapshot storage verified for three resources and separate fallback tables");
     }
 
     #[test]

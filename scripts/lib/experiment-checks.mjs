@@ -335,6 +335,30 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const workBase = [
+    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    "rt::prebuilt_tests::unconfirmed_names_miss_without_disturbing_sorted_lookups",
+    "rt::build_batch_tests::instance_upload_reuses_only_the_same_snapshot_and_retries_failure",
+    ...names("rt::cpu_overhaul_tests", [
+        "live_cache_keeps_scoped_tables_per_list",
+        "stale_tables_retire_together_without_releasing_recorded_owners",
+        "rebuild_between_sweeps_keeps_the_new_table",
+    ]),
+];
+const workChecks = [
+    ...workBase,
+    "rt::instance_search::tests::only_explicit_native_unmodified_hardware_runs_select_a_variant",
+    ...names("rt::live_work::tests", [
+        "array_reuse_requires_a_run_that_can_discard_the_cpu_copy",
+        "inline_buffers_and_overflow_preserve_retention_order_and_full_identity",
+        "small_and_large_snapshots_reuse_only_empty_bounded_arrays",
+        "refused_uploads_and_diagnostics_keep_independent_cpu_data",
+        "a_sweep_moves_both_spares_away_with_the_stale_generation",
+    ]),
+];
+const workResources = "rt::prebuilt_tests::warp_keeps_snapshot_arrays_and_holds_isolated_on_refusal";
+const workMarker = "WARP snapshot storage verified for three resources and separate fallback tables";
+
 const instanceBase = [
     "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
     "rt::generation_tests::only_instance_tables_can_await_a_foreign_first_build",
@@ -656,6 +680,11 @@ export function plan() {
         suite("Instance lookup diagnostics", gpu, "compiler-trials,diagnostics", instanceChecks),
         suite("Instance readback", gpu, "compiler-trials", [instanceReadback], instanceMarker),
         suite("Instance diagnostic readback", gpu, "compiler-trials,diagnostics", [instanceReadback], instanceMarker),
+        suite("Live table control", gpu, "continuation", workBase),
+        suite("Live table CPU work", gpu, "compiler-trials", workChecks),
+        suite("Live table diagnostics", gpu, "compiler-trials,diagnostics", workChecks),
+        suite("Live table resources", gpu, "compiler-trials", [workResources], workMarker),
+        suite("Live table diagnostic resources", gpu, "compiler-trials,diagnostics", [workResources], workMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
