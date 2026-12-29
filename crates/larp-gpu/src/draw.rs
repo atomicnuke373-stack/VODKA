@@ -14320,6 +14320,10 @@ impl State {
         }
         if allow_revalidate && cached.fill == Some(expected) && self.cbv_fill_range(range) && still_cpu() {
             self.cbv_gpu_cache.get_mut(&range).unwrap().epoch = self.cbv_epoch;
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            if expected == CbvFill::Title {
+                crate::trial_counts::CBV_LEGACY.add(1);
+            }
             return Some(cached.gpu);
         }
         self.cbv_gpu_cache.remove(&range);

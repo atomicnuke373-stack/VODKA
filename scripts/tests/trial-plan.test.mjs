@@ -2,25 +2,26 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { scatterNames, reader } from "../lib/trial-report.mjs";
+import { workerNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = scatterNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v13 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = workerNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v14 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
 
 test("scatter has a matched parent and cannot appear in the ordinary copy group", () => {
     const all = comparisons();
-    assert.deepEqual(all.map(p => p.factors), [0, 30, 0, 31, 0, 31, 0, 32]);
+    assert.deepEqual(all.map(p => p.factors), [0, 30, 0, 31, 0, 31, 0, 32, 0, 35]);
     for (const { name, matched } of all) {
         const arm = trialPlan(name);
         const baseline = trialPlan(matched);
-        const scatter = name.includes("scatter-");
-        const direct = name.startsWith("direct-");
+        const complete = name.startsWith("complete-");
+        const scatter = complete || name.includes("scatter-");
+        const direct = complete || name.startsWith("direct-");
         assert.equal(matched, name.replace(/combined$/, "control"));
         assert.equal(arm.scored, false);
         assert.equal(arm.hardwareVerified, false);
@@ -31,7 +32,8 @@ test("scatter has a matched parent and cannot appear in the ordinary copy group"
             assert.equal(data.set.LARP_FED_DIRECT, direct ? "1" : undefined);
             assert.equal(data.unset.includes("LARP_FED_DIRECT"), !direct);
             assert.ok(data.unset.includes("VODKA_TEST_SLAB_INDEX"));
-            assert.ok(data.unset.includes("VODKA_TEST_NATIVE_BANDS"));
+            for (const key of ["VODKA_TEST_NATIVE_BANDS", "VODKA_TEST_UPLOAD_SEARCH", "LARP_PSO_PREBIND",
+                "LARP_PSO_BIND_TRACE_US", "LARP_THIN_TRACE_MS"]) assert.ok(data.unset.includes(key));
             assert.equal(data.unset.includes("LARP_HEAP_SCATTER"), !scatter);
             for (const flag of ["LARP_COPY_SLAB_BINS", "VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS"]) {
                 assert.ok(data.unset.includes(flag));
@@ -39,7 +41,9 @@ test("scatter has a matched parent and cannot appear in the ordinary copy group"
             assert.ok(data.unset.every(k => !Object.hasOwn(data.set, k)));
             assert.equal(data.features.includes("continuation"), false);
         }
-        assert.equal(arm.timing.set.LARP_HEAP_SCATTER_GROUP, name.endsWith("scatter-combined") ? "mixed" : undefined);
+        assert.equal(arm.timing.set.LARP_HEAP_SCATTER_GROUP, scatter && name.endsWith("combined") ? "mixed" : undefined);
+        assert.equal(arm.timing.set.LARP_THIN_LARGEST_FIRST, name === "complete-combined" ? "reuse" : undefined);
+        assert.equal(arm.timing.set.LARP_CBV_SCRATCH_REUSE, name === "complete-combined" ? "index" : undefined);
         const placed = direct && name.endsWith("combined");
         assert.equal(arm.timing.set.LARP_DIRECT_SLAB_FIT, placed ? "compact" : undefined);
         assert.equal(arm.timing.set.LARP_BARRIER_SEARCH, name.endsWith("combined") ? "combined" : undefined);
@@ -73,13 +77,13 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 472);
+    assert.equal(tried, 613);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
     const file = readFileSync(new URL("../../docs/development/check-experiments.md", import.meta.url), "utf8");
     const rows = file.split("\n").filter(line => line.startsWith("| `LARP_"));
-    const plan = trialPlan("direct-scatter-combined");
+    const plan = trialPlan("complete-combined");
     const excluded = ["observe", "check", "regions_check", "records", "records_large", "combined_records"];
     const names = [];
     for (const row of rows) {
@@ -87,7 +91,7 @@ test("the plan matches the documented initial settings and alternatives", () => 
         names.push(key);
         assert.equal(plan.timing.set[key], first);
         const changed = rest.filter(v => !excluded.includes(v));
-        assert.deepEqual(plan.choices[key], key === "LARP_SNAPSHOT_SCAN" ? ["fenced"] : ["omit", ...changed]);
+        assert.deepEqual(plan.choices[key], ["LARP_SNAPSHOT_SCAN", "LARP_PSO_BIND_HANDOFF"].includes(key) ? changed : ["omit", ...changed]);
     }
     assert.deepEqual(names, plan.factors);
 });
@@ -95,6 +99,9 @@ test("the plan matches the documented initial settings and alternatives", () => 
 test("invalid comparisons cannot set quality, unsupported, inactive or diagnostic options", () => {
     for (const name of [
         "combined/LARP_SNAPSHOT_SCAN/omit", "scatter-combined/LARP_SNAPSHOT_SCAN/omit",
+        "complete-combined/LARP_PSO_BIND_HANDOFF/omit", "complete-combined/LARP_PSO_FIRST_BIND_LOCK/0",
+        "complete-combined/LARP_PSO_PREBIND/1", "complete-combined/LARP_THIN_LARGEST_FIRST/0",
+        "direct-scatter-combined/LARP_CBV_SCRATCH_REUSE/index", "combined/LARP_PSO_BIND_HANDOFF/wide",
         "scatter-combined/LARP_DIRECT_SLAB_FIT/compact", "direct-combined/LARP_FED_DIRECT/omit",
         "direct-control/LARP_DIRECT_SLAB_FIT/hint", "direct-combined/LARP_HEAP_SCATTER_GROUP/vector",
         "direct-scatter-combined/LARP_SNAPSHOT_SCAN/omit", "direct-combined/LARP_SNAPSHOT_SCAN/omit",
@@ -165,9 +172,48 @@ test("coverage separates requested shader variants, shared paths, checks and unr
     assert.deepEqual(trialCoverage("control", input).cumulative.unavailableInDiagnostics, []);
 });
 
+test("complete comparisons preserve cache identity and separate work from requested options", () => {
+    for (const name of ["complete-control", "complete-combined", "complete-combined/LARP_PSO_BIND_HANDOFF/0"]) {
+        const plan = trialPlan(name);
+        for (const arm of [plan.timing, plan.diagnostics]) {
+            assert.equal(arm.set.LARP_HEAP_SCATTER, "1");
+            assert.equal(arm.set.LARP_FED_DIRECT, "1");
+            assert.equal(arm.set.LARP_PSO_FIRST_BIND_LOCK, "1");
+            assert.equal(arm.set.LARP_THIN_STEAL_SMALLEST, "1");
+            assert.equal(arm.set.LARP_PSO_BIND_HANDOFF, name === "complete-combined" ? "spread" : "0");
+            assert.equal(arm.unset.includes("LARP_PSO_BIND_HANDOFF"), false);
+        }
+    }
+    const trace = trialCoverage("complete-combined", report({
+        TURN_ORIGINAL: 7, QUEUE_LOOKUP: 6, CBV_CHECKED: 1, CBV_WINDOW: 3,
+    }, {
+        TURN_ORIGINAL: 7, TURN_SPREAD: 2, TURN_RELEASE: 1, QUEUE_LOOKUP: 6, QUEUE_STOP: 1, QUEUE_BACK: 2,
+        CBV_CHECKED: 1, CBV_WINDOW: 3, CBV_INDEX: 1, CBV_REUSED: 1,
+    }));
+    assert.deepEqual(trace.cumulative.programs[7].other, ["0"]);
+    const d = trace.afterFirstSample;
+    assert.equal(d.programs[7].unit, "lock turns");
+    assert.equal(d.programs[7].seen, true);
+    assert.deepEqual(d.programs[7].other, []);
+    assert.equal(d.earlyUnlock, true);
+    assert.deepEqual(d.queueWork, { order: false, rank: false, lookup: false, stopped: true, edge: true });
+    assert.equal(d.constantWork.group, true);
+    assert.equal(d.constantWork.reused, true);
+    const weak = trialCoverage("complete-combined", report({ CBV_WINDOW: 1, QUEUE_RANK: 1, TURN_SPREAD: 1 })).cumulative;
+    assert.equal(weak.constantWork.group, false);
+    assert.equal(weak.constantWork.reused, false);
+    assert.equal(weak.queueWork.stopped, false);
+    assert.equal(weak.queueWork.edge, false);
+    assert.equal(weak.earlyUnlock, false);
+    const original = trialCoverage("complete-control", report({ TURN_ORIGINAL: 1 })).cumulative;
+    assert.deepEqual(original.otherWork, []);
+    assert.equal(original.programs[7].seen, true);
+    assert.deepEqual(trialCoverage("combined", report({ QUEUE_SORT: 1 })).cumulative.otherWork, ["LARP_THIN_LARGEST_FIRST"]);
+});
+
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v12" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v13" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;

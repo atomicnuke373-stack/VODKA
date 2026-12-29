@@ -116,10 +116,12 @@ impl Window {
             let original = inspect(blocks, range, track);
             if result != original {
                 self.count = usize::MAX;
+                crate::trial_counts::CBV_MISMATCH.add(1);
                 tracing::error!("promoted constant upload window mismatch");
                 return original;
             }
             static FIRST: std::sync::Once = std::sync::Once::new();
+            crate::trial_counts::CBV_WINDOW.add(1);
             FIRST.call_once(|| tracing::info!("promoted constant upload window checked"));
         }
         result

@@ -3745,6 +3745,11 @@ fn claim_pending(
     }
     // The smallest is usually still queued. Avoid a search of READY
     // for every larger entry while holding the worker admission lock.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if smallest && local::mode().reuse {
+        let index = local::lightest(ready, pending)?;
+        return ready.remove(index);
+    }
     if smallest && let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
         && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, lightest))
     {

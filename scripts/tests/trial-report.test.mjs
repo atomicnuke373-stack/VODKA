@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1114,16 +1114,67 @@ test("v13 rejects earlier discrepancies and mixed missing or decreasing repair d
     }
 });
 
+function workers(n, values = {}, phase = "play") {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v14 phase=" + phase + " sample=" + n + " ";
+    return prefix + workerNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v14 preserves worker activity and independent first-use observations", () => {
+    const r = read(workers(1, { QUEUE_WEIGHTS: 9, TURN_ORIGINAL: 3 }));
+    assert.equal(r.format, "vodka-trials-v14");
+    assert.equal(r.scored, false);
+    assert.equal(r.hardwareVerified, false);
+    assert.deepEqual(r.cumulative.work, []);
+    assert.deepEqual(r.cumulative.observed, ["LARP_THIN_LARGEST_FIRST", "LARP_PSO_BIND_HANDOFF"]);
+    assert.equal(r.cumulative.unseen.includes("LARP_CBV_SCRATCH_REUSE"), true);
+    const high = (1n << 64n) - 1n;
+    const a = { QUEUE_WEIGHTS: high - 3n, TURN_SPREAD: 9, CBV_LOCAL: 1, SS_MIXED: 2 };
+    const p = read(workers(1, a) + workers(2, {
+        ...a, QUEUE_WEIGHTS: high, QUEUE_BACK: 1, QUEUE_STOP: 2, QUEUE_LOOKUP: 6, CBV_REUSED: 5,
+        CBV_INDEX: 2, TURN_RELEASE: 1, TURN_WIDE: 5, SS_MIXED: 8,
+    }));
+    const d = p.afterFirstSample;
+    assert.equal(p.cumulative.queue.weights, String(high));
+    assert.deepEqual(d.queue, { sort: "0", rank: "0", lookup: "6", stop: "2", front: "0", back: "1", weights: "3" });
+    assert.deepEqual(d.constants, {
+        local: "0", checked: "0", repeat: "0", window: "0", index: "2", recent: "0", reused: "5", legacy: "0", mismatch: "0",
+    });
+    assert.deepEqual(d.lockTurns, { handoff: "0", wide: "5", spread: "0", original: "0", release: "1" });
+    assert.equal(d.snapshotScatter.mixed, "6");
+    assert.deepEqual(d.work.slice(-3), ["LARP_THIN_LARGEST_FIRST", "LARP_CBV_SCRATCH_REUSE", "LARP_PSO_BIND_HANDOFF"]);
+    assert.equal(read(scatter(1)).cumulative.queue, undefined);
+    assert.equal(read(scatter(1)).format, "vodka-trials-v13");
+});
+
+test("v14 rejects mismatch evidence, malformed counters and mixed formats", () => {
+    for (const key of [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH"]) {
+        assert.throws(() => read(workers(1, { [key]: 1 })), TrialError);
+        assert.throws(() => read(workers(1) + workers(2, { [key]: 1 })), TrialError);
+    }
+    const error = "promoted constant upload window mismatch\n";
+    for (const raw of [error + workers(1), workers(1) + error, scatter(1) + workers(2), workers(1) + scatter(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of workerNames.slice(scatterNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(workers(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(workers(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(workers(1, { [key]: 1 }) + workers(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...scatterNames].sort());
-    assert.ok(src.includes('"VODKA trials v13 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...workerNames].sort());
+    assert.ok(src.includes('"VODKA trials v14 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v13 phase=play sample=1 ";
-    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH"].includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v14 phase=play sample=1 ";
+    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));

@@ -330,6 +330,8 @@ const nodeSuites = [
         "v13 distinguishes real snapshot repairs from ordinary or already aligned batches",
         "v13 keeps exact byte deltas and the prior barrier and placement readings",
         "v13 rejects earlier discrepancies and mixed missing or decreasing repair data",
+        "v14 preserves worker activity and independent first-use observations",
+        "v14 rejects mismatch evidence, malformed counters and mixed formats",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -338,6 +340,7 @@ const nodeSuites = [
         "the plan matches the documented initial settings and alternatives",
         "invalid comparisons cannot set quality, unsupported, inactive or diagnostic options",
         "coverage separates requested shader variants, shared paths, checks and unrelated work",
+        "complete comparisons preserve cache identity and separate work from requested options",
         "coverage requires current gameplay records and cannot treat a missing count as active",
     ]],
     ["experiment-checks", [
@@ -642,6 +645,8 @@ const queueChecks = [
         "all_collisions_keep_first_identity_and_missing_entries",
         "ranked_promotion_reuses_the_locked_moves_and_wake_count",
         "fallback_matches_a_linear_search_of_wrapped_and_changing_queues",
+        "the_first_zero_ends_sampling_and_all_ties_keep_the_first_recording",
+        "missed_edges_preserve_rank_counts_and_live_tie_order",
         "simultaneous_worker_and_indexed_fallback_take_each_job_once",
     ]),
 ];

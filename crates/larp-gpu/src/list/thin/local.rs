@@ -16,6 +16,7 @@ pub(super) const RANKS: usize = 64;
 pub(super) struct Mode {
     pub(super) lookup: bool,
     pub(super) rank: bool,
+    pub(super) reuse: bool,
 }
 
 static MODE: OnceLock<Mode> = OnceLock::new();
@@ -25,8 +26,9 @@ fn select(value: &str, native: bool, no_mods: bool, joint: bool) -> Mode {
         return Mode::default();
     }
     Mode {
-        lookup: matches!(value, "lookup" | "combined"),
-        rank: matches!(value, "rank" | "combined"),
+        lookup: matches!(value, "lookup" | "combined" | "reuse"),
+        rank: matches!(value, "rank" | "combined" | "reuse"),
+        reuse: value == "reuse",
     }
 }
 
@@ -34,7 +36,7 @@ fn select(value: &str, native: bool, no_mods: bool, joint: bool) -> Mode {
 pub(super) fn arm() {
     let _ = MODE.get_or_init(|| {
         let Ok(value) = std::env::var("LARP_THIN_LARGEST_FIRST") else { return Mode::default() };
-        if !matches!(value.as_str(), "rank" | "lookup" | "combined") {
+        if !matches!(value.as_str(), "rank" | "lookup" | "combined" | "reuse") {
             return Mode::default();
         }
         select(
@@ -117,7 +119,10 @@ impl<'a, T: Index<usize, Output = Arc<Recording>> + ?Sized> Positions<'a, T> {
 
 pub(super) fn ranks(pending: &[Arc<Recording>]) -> Positions<'_, [Arc<Recording>]> {
     #[cfg(feature = "diagnostics")]
-    counts::PROMOTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        counts::PROMOTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::trial_counts::QUEUE_RANK.add(1);
+    }
     Positions::new(pending, pending.len())
 }
 
@@ -145,11 +150,73 @@ pub(super) fn order(pending: &mut [Arc<Recording>], by_size: bool) {
         }
     }
     #[cfg(feature = "diagnostics")]
-    counts::SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    {
+        counts::SORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::trial_counts::QUEUE_SORT.add(1);
+    }
 }
 
 pub(super) fn eligible(ready: usize, pending: usize) -> bool {
     (8..=SLOTS).contains(&ready) && pending >= 6
+}
+
+// A zero is a lower bound on all later unsigned samples. Preserve
+// first-on-tie order and sample a changing weight at most once per
+// visited element. No earlier sample is used to choose the fallback.
+fn least<T>(rows: &[T], mut weight: impl FnMut(&T) -> u64) -> Option<(usize, usize)> {
+    let mut index = 0;
+    let mut low = u64::MAX;
+    for (i, row) in rows.iter().enumerate() {
+        let size = weight(row);
+        if size == 0 {
+            return Some((i, rows.len() - 1 - i));
+        }
+        if size < low {
+            index = i;
+            low = size;
+        }
+    }
+    (!rows.is_empty()).then_some((index, 0))
+}
+
+// The queue is still held and unchanged. Only trim an endpoint which
+// just failed an exact identity search. Passing the same suffix length
+// and scan budget to the index preserves its construction threshold.
+fn retry<T>(pending: &[T], missed: usize) -> (&[T], usize, usize) {
+    debug_assert!(missed < pending.len());
+    if missed == 0 {
+        (&pending[1..], 2, 0)
+    } else if missed == pending.len() - 1 {
+        (&pending[..missed], 1, 1)
+    } else {
+        (pending, 1, 0)
+    }
+}
+
+pub(super) fn lightest(
+    ready: &VecDeque<Arc<Recording>>, pending: &[Arc<Recording>],
+) -> Option<usize> {
+    let (index, _later) = least(pending, |job| job.remaining_work())?;
+    #[cfg(feature = "diagnostics")]
+    if _later != 0 {
+        crate::trial_counts::QUEUE_STOP.add(1);
+        crate::trial_counts::QUEUE_WEIGHTS.add(_later as u64);
+    }
+    if let Some(at) = ready.iter().position(|r| Arc::ptr_eq(r, &pending[index])) {
+        return Some(at);
+    }
+    let (rest, scans, tail) = retry(pending, index);
+    #[cfg(feature = "diagnostics")]
+    if scans == 2 {
+        crate::trial_counts::QUEUE_FRONT.add(1);
+    } else if tail == 1 {
+        crate::trial_counts::QUEUE_BACK.add(1);
+    }
+    if eligible(ready.len(), pending.len()) {
+        indexed(ready, rest, true, scans * ready.len(), tail)
+    } else {
+        pending_position(rest, true, |rec, _| ready.iter().position(|r| Arc::ptr_eq(r, rec)))
+    }
 }
 
 /// On a failed smallest-first lookup, the caller already examined the
@@ -161,13 +228,22 @@ pub(super) fn claim(
     smallest: bool,
 ) -> Option<usize> {
     debug_assert!(eligible(ready.len(), pending.len()));
-    let mut checked = if smallest { ready.len() } else { 0 };
+    indexed(ready, pending, smallest, if smallest { ready.len() } else { 0 }, 0)
+}
+
+fn indexed(
+    ready: &VecDeque<Arc<Recording>>, pending: &[Arc<Recording>],
+    smallest: bool, mut checked: usize, tail: usize,
+) -> Option<usize> {
     let mut map = None;
     pending_position(pending, smallest, |rec, left| {
-        if map.is_none() && checked >= 2 * ready.len() && left >= 4 {
+        if map.is_none() && checked >= 2 * ready.len() && left + tail >= 4 {
             map = Some(Positions::new(ready, ready.len()));
             #[cfg(feature = "diagnostics")]
-            counts::SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            {
+                counts::SEARCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::trial_counts::QUEUE_LOOKUP.add(1);
+            }
         }
         if let Some(positions) = &map {
             return positions.first(rec);
@@ -198,8 +274,8 @@ mod tests {
 
     #[test]
     fn queue_trial_is_explicit_and_excludes_joint_and_modified_runs() {
-        for (name, rank, lookup) in [("rank", true, false), ("lookup", false, true), ("combined", true, true)] {
-            assert_eq!(select(name, true, true, false), Mode { rank, lookup });
+        for (name, rank, lookup) in [("rank", true, false), ("lookup", false, true), ("combined", true, true), ("reuse", true, true)] {
+            assert_eq!(select(name, true, true, false), Mode { rank, lookup, reuse: name == "reuse" });
             assert_eq!(select(name, false, true, false), Mode::default());
             assert_eq!(select(name, true, false, false), Mode::default());
             assert_eq!(select(name, true, true, true), Mode::default());
@@ -298,6 +374,56 @@ mod tests {
                 }
                 q.rotate_right(1);
             }
+        }
+    }
+
+    #[test]
+    fn the_first_zero_ends_sampling_and_all_ties_keep_the_first_recording() {
+        for n in [0, 1, 2, 6, 7, 16, 32, 63, 128, 129] {
+            for zero in 0..=n {
+                let mut rows = vec![u64::MAX; n];
+                if zero < n { rows[zero..].fill(0); }
+                for i in [n, 0, 2, n / 2] {
+                    if i < zero { rows[i] = 9; }
+                    let mut seen = 0;
+                    let found = least(&rows, |&w| { seen += 1; w });
+                    let expected = rows.iter().enumerate().min_by_key(|&(_, w)| *w).map(|x| x.0);
+                    assert_eq!(found.map(|(at, _)| at), expected);
+                    assert_eq!(seen, (zero + 1).min(n));
+                    assert_eq!(found.map_or(0, |(_, left)| left), n - seen);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn missed_edges_preserve_rank_counts_and_live_tie_order() {
+        let jobs: Vec<_> = (0..192).map(job).collect();
+        for n in [1, 7, 8, 17, 63, 128, 129] {
+            let mut ready = VecDeque::from(jobs[4..4 + n].to_vec());
+            if n > 1 { ready[1] = jobs[4].clone(); }
+            for len in [1, 2, 5, 6, 7, 32, 64, 129] {
+                let mut pending: Vec<_> = (0..len).map(|i| jobs[(i * 13 % 157) + 4].clone()).collect();
+                for bad in 0..len {
+                    let saved = std::mem::replace(&mut pending[bad], jobs[1].clone());
+                    let (rest, scans, tail) = retry(&pending, bad);
+                    assert_eq!(scans, if bad == 0 { 2 } else { 1 });
+                    assert_eq!(tail, usize::from(bad != 0 && bad + 1 == len));
+                    assert_eq!(rest.len() + tail + (scans - 1), len);
+                    jobs[1].translated_words.store(u64::MAX, Release);
+                    for i in [0, 1, 3, 8] {
+                        jobs[4].translated_words.store(i, Release);
+                        let expected = pending.iter().filter_map(|r| {
+                            Some((r.remaining_work(), ready.iter().position(|q| Arc::ptr_eq(q, r))?))
+                        }).min_by_key(|&(size, _)| size).map(|x| x.1);
+                        assert_eq!(lightest(&ready, &pending), expected);
+                        ready.rotate_left(1 % n);
+                    }
+                    pending[bad] = saved;
+                }
+            }
+            assert_eq!(lightest(&ready, &[]), None);
+            assert_eq!(lightest(&ready, &vec![jobs[1].clone(); 20]), None);
         }
     }
 

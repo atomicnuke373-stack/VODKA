@@ -73,12 +73,17 @@ Compare these values of `LARP_THIN_LARGEST_FIRST` in a native Windows build with
 | `lookup` | Delay building a queue index until repeated membership checks |
 | `rank` | Use local sort keys up to 64 jobs and local ranks and staging slots from 16 through 64 |
 | `combined` | Both changes |
+| `reuse` | Both changes, stop at the first zero and trim known misses at either end |
 
 The index borrows the current queue or the sorted pending jobs. It uses the first exact pointer match even on hash collisions. A queue lookup needs 8 to 128 queued jobs and at least six pending. It waits for two full scans' worth of checks and at least four later candidates. Smaller and larger inputs use the original search. Never hold a recording lock to index the queue. Never retain an index after removing a job.
 
 Use the same keys, with the original position breaking ties. This preserves copy and compute precedence, worker admission, wake counts, submission order, the fast first claim, and the original memory and completion waits. Each lookup still samples live remaining work. Different scheduling delays can change those samples.
 
 In a synthetic series of 36,000 calls the original search made 25,159,287 pointer comparisons. Delayed lookup made 7,887,410 plus 557,284 indexed entries and 471,222 hash lookups. Counting each of those operations once left 226 calls with more work. They have different costs. This model cannot predict CPU time. In a separate 24,576-batch comparison, sorting and promotion preserved job order and worker wake counts. Test both scattered and clustered queues, many in-flight jobs, streaming pressure, little parallel work and densely repeated keys.
+
+The `reuse` variant also stops the first search at the first zero. Remaining work is unsigned. No later job can beat that sample, including another zero. If the selected job is absent from the locked queue and is the first or last pending entry, the retry omits that one entry. It keeps the same original queue length, threshold for building the index and number of later candidates for every remaining query. All remaining weights are sampled again. A middle miss keeps the complete retry. No result survives a queue mutation.
+
+In a synthetic comparison of 65,536 selection attempts, including empty, repeated, reordered and colliding entries and changing weights between passes, the model chose the same queue positions as `combined`. Initial and retry weight reads fell from 2,902,620 to 2,298,468. Pointer comparisons fell from 21,821,085 to 20,836,677. This counts two operations, excluding the added branches, under an artificial distribution of weights including many zeros. It cannot predict lock duration, CPU time or FPS. Check `QUEUE_WEIGHTS` and `QUEUE_FRONT` or `QUEUE_BACK` separately. Include a route where all weights stay positive.
 
 In a separate diagnostic run check `deferred lists: bounded queue work` for nonzero sort, promotion and search counts. A zero count means that part of the trial has no evidence yet. Compare lock hold time, submission waits, thread usage, average and slow frames with tracing disabled for scoring. Check visual parity and motion with the other experiments held fixed. There is no shader or cache format change.
 

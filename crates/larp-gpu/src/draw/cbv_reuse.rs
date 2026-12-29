@@ -124,6 +124,13 @@ pub(super) fn lookup(
     #[cfg(feature = "diagnostics")]
     {
         static FIRST: std::sync::Once = std::sync::Once::new();
+        use crate::trial_counts as counts;
+        match policy {
+            Mode::Local => counts::CBV_LOCAL.add(1),
+            Mode::Checked => counts::CBV_CHECKED.add(1),
+            Mode::Repeat => counts::CBV_REPEAT.add(1),
+            _ => {}
+        }
         FIRST.call_once(|| tracing::info!(?mode, "promoted constant upload search used"));
     }
     if let Some(cached) = old {
@@ -132,6 +139,7 @@ pub(super) fn lookup(
             #[cfg(feature = "diagnostics")]
             {
                 static FIRST: std::sync::Once = std::sync::Once::new();
+                crate::trial_counts::CBV_REUSED.add(1);
                 FIRST.call_once(|| tracing::info!(?mode, "promoted constant fill revalidated"));
             }
             return Decision::Hit(cached.gpu);

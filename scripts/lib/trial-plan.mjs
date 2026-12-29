@@ -34,6 +34,10 @@ const settings = new Map([
     ["LARP_INFLATE_REUSE", ["both", "entries", "spares", "scratch", "combined"]],
     ["LARP_RESIDENCY_TRACKING", ["combined", "drain", "split", "timeline", "probe"]],
     ["LARP_DETILE_GROUP", ["format", "tile"]],
+    ["LARP_THIN_LARGEST_FIRST", ["reuse", "combined", "lookup", "rank"]],
+    ["LARP_CBV_SCRATCH_REUSE", ["index", "index_local", "index_repeat", "window", "window_local", "window_repeat",
+        "checked", "local", "repeat", "1"]],
+    ["LARP_PSO_BIND_HANDOFF", ["spread", "wide", "1", "0"]],
 ]);
 
 export class PlanError extends Error {}
@@ -44,17 +48,22 @@ const control = "LARP_HEAP_SCATTER";
 const logs = "LARP_LOG_TRIAL_COUNTS";
 const placement = "LARP_DIRECT_SLAB_FIT";
 const direct = "LARP_FED_DIRECT";
+const handoff = "LARP_PSO_BIND_HANDOFF";
+const workers = new Set(["LARP_THIN_LARGEST_FIRST", "LARP_CBV_SCRATCH_REUSE", handoff]);
 const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS",
-    "VODKA_TEST_SLAB_INDEX", "VODKA_TEST_NATIVE_BANDS"];
+    "VODKA_TEST_SLAB_INDEX", "VODKA_TEST_NATIVE_BANDS", "VODKA_TEST_UPLOAD_SEARCH",
+    "LARP_PSO_PREBIND", "LARP_PSO_BIND_TRACE_US", "LARP_THIN_TRACE_MS"];
 
 // A protected scan is required by merge_ranges::mode. Compare slots
-// against fenced so both process the same merged results.
+// against fenced so both process the same merged results. Keep the
+// handoff override present. Its presence is part of the warm identity.
 function alternatives(key) {
     const values = settings.get(key).slice(1);
-    return key === "LARP_SNAPSHOT_SCAN" ? values : ["omit", ...values];
+    return key === "LARP_SNAPSHOT_SCAN" || key === handoff ? values : ["omit", ...values];
 }
 const sets = ["control", "combined", "scatter-control", "scatter-combined",
-    "direct-control", "direct-combined", "direct-scatter-control", "direct-scatter-combined"];
+    "direct-control", "direct-combined", "direct-scatter-control", "direct-scatter-combined",
+    "complete-control", "complete-combined"];
 
 // Values come only from the table. No user-supplied environment string,
 // shell command, installation, local path or ambient override is copied.
@@ -63,27 +72,34 @@ export function trialPlan(name) {
     const [base, key, value, ...rest] = name.split("/");
     if (!sets.includes(base) || rest.length) throw new PlanError("Unknown comparison.");
     const grouped = base.endsWith("combined");
-    const useScatter = base.includes("scatter-");
-    const useDirect = base.startsWith("direct-");
+    const complete = base.startsWith("complete-");
+    const useScatter = complete || base.includes("scatter-");
+    const useDirect = complete || base.startsWith("direct-");
     const flags = new Map();
     if (grouped) {
         for (const [flag, values] of settings) {
             if ((flag === scatter && !useScatter) || (flag === placement && !useDirect)) continue;
+            if (!complete && workers.has(flag)) continue;
             flags.set(flag, values[0]);
         }
     }
     if (key !== undefined) {
         if (!flags.has(key)) throw new PlanError("The factor is outside this comparison.");
-        if (!alternatives(key).includes(value)) throw new PlanError("Choose a listed alternative. Keep scans protected for merging.");
+        if (!alternatives(key).includes(value)) throw new PlanError("Choose a listed alternative. Preserve the protected scan and handoff override.");
         if (value === "omit") flags.delete(key);
         else flags.set(key, value);
     }
     const timing = { LARP_NO_MODS: "1", LARP_RT: "hardware" };
     if (useScatter) timing[control] = "1";
     if (useDirect) timing[direct] = "1";
+    if (complete) {
+        timing.LARP_PSO_FIRST_BIND_LOCK = "1";
+        timing.LARP_THIN_STEAL_SMALLEST = "1";
+        timing[handoff] = "0";
+    }
     Object.assign(timing, Object.fromEntries(flags));
     const absent = [...settings.keys(), control, direct, bins, ...legacy].filter(k => !(k in timing));
-    // Leave the existing worker, cache and codec settings identical.
+    // Leave worker counts, cache and codec settings identical.
     const matched = key === undefined && grouped ? base.replace(/combined$/, "control") : base;
     const choices = grouped && key === undefined ? Object.fromEntries(
         [...flags.keys()].map(k => [k, alternatives(k)])
@@ -121,6 +137,7 @@ const programs = new Map([
     ["LARP_BARRIER_SEARCH", { texture: "BS_TEXTURE", snapshot: "BS_SNAPSHOT", combined: "BS_COMBINED" }],
     ["LARP_SNAPSHOT_SCATTER", { vector: "SS_VECTOR", pair: "SS_PAIR", quad: "SS_QUAD", balanced: "SS_BALANCED",
         trimmed: "SS_TRIMMED", mixed: "SS_MIXED" }],
+    [handoff, { "0": "TURN_ORIGINAL", "1": "TURN_HANDOFF", wide: "TURN_WIDE", spread: "TURN_SPREAD" }],
 ]);
 
 function observations(plan, report) {
@@ -143,14 +160,25 @@ function observations(plan, report) {
     const selected = plan.diagnostics.set;
     result.programs = [];
     for (const [key, variants] of programs) {
-        const expected = selected[key] ?? null;
+        const expected = selected[key] ?? (key === handoff ? "0" : null);
         const recorded = Object.keys(variants).filter(k => active(variants[k]));
         result.programs.push({
             key, expected, recorded,
+            ...(key === handoff ? { unit: "lock turns" } : {}),
             other: recorded.filter(k => k !== expected),
             seen: expected !== null && recorded.includes(expected),
         });
     }
+    result.queueWork = {
+        order: active("QUEUE_SORT"), rank: active("QUEUE_RANK"), lookup: active("QUEUE_LOOKUP"),
+        stopped: active("QUEUE_STOP"), edge: active("QUEUE_FRONT") || active("QUEUE_BACK"),
+    };
+    result.constantWork = {
+        local: active("CBV_LOCAL"), checked: active("CBV_CHECKED"), repeat: active("CBV_REPEAT"),
+        window: active("CBV_WINDOW"), group: active("CBV_INDEX"), recent: active("CBV_RECENT"),
+        reused: active("CBV_REUSED"), legacy: active("CBV_LEGACY"),
+    };
+    result.earlyUnlock = active("TURN_RELEASE");
     result.sharedLinear = active("TRI_LINEAR");
     result.buildWork = {
         inline: active("ORDER_INLINE"), runs: active("ORDER_RUNS"), borrowed: active("TARGET_DEFERRED"),
@@ -165,8 +193,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v13" || report.phase !== "play") {
-        throw new PlanError("Use a v13 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v14" || report.phase !== "play") {
+        throw new PlanError("Use a v14 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

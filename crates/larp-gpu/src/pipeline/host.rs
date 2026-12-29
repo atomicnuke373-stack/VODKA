@@ -1242,7 +1242,20 @@ impl FirstBind {
         };
         #[cfg(feature = "compiler-trials")]
         drop(stripe);
-        self.after_lock(held, handoff, bind)
+        let result = self.after_lock(held, handoff, bind);
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        {
+            use crate::trial_counts as counts;
+            // Count returned lock turns. A prebind callback can decline the driver call.
+            match (handoff, stripes) {
+                (false, FIRST_BIND_STRIPES) => counts::TURN_ORIGINAL.add(1),
+                (true, FIRST_BIND_STRIPES) => counts::TURN_HANDOFF.add(1),
+                (true, 4096) => counts::TURN_WIDE.add(1),
+                (true, 65536) => counts::TURN_SPREAD.add(1),
+                _ => {}
+            }
+        }
+        result
     }
 
     #[inline]
@@ -1257,6 +1270,8 @@ impl FirstBind {
         // equivalent to a new caller arriving after publication.
         if handoff && self.0.load(std::sync::atomic::Ordering::Acquire) {
             drop(held);
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            crate::trial_counts::TURN_RELEASE.add(1);
             return bind();
         }
         let result = bind();

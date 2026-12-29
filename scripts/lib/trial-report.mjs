@@ -183,6 +183,17 @@ const scatterGroup = ["LARP_SNAPSHOT_SCATTER",
     ["SS_ORIGINAL", "SS_CLEAN", "SS_RUNS", "SS_SLOTS", "SS_COPIES", "SS_BYTES"]];
 const scatterGroups = [...barrierGroups, scatterGroup];
 export const scatterNames = Object.freeze([...barrierNames, ...scatterGroup.slice(1).flat()]);
+const workerPaths = [
+    ["LARP_THIN_LARGEST_FIRST", [
+        "QUEUE_SORT", "QUEUE_RANK", "QUEUE_LOOKUP", "QUEUE_STOP", "QUEUE_FRONT", "QUEUE_BACK",
+    ], [], ["QUEUE_WEIGHTS"]],
+    ["LARP_CBV_SCRATCH_REUSE", [
+        "CBV_LOCAL", "CBV_CHECKED", "CBV_REPEAT", "CBV_WINDOW", "CBV_INDEX", "CBV_RECENT", "CBV_REUSED", "CBV_LEGACY",
+    ], [], ["CBV_MISMATCH"]],
+    ["LARP_PSO_BIND_HANDOFF", ["TURN_HANDOFF", "TURN_WIDE", "TURN_SPREAD"], [], ["TURN_ORIGINAL", "TURN_RELEASE"]],
+];
+const workerGroups = [...scatterGroups, ...workerPaths];
+export const workerNames = Object.freeze([...scatterNames, ...workerPaths.flatMap(row => row.slice(1).flat())]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -195,14 +206,26 @@ const invalidOutput = [
     "snapshot merge budget mismatch", "snapshot merge prefix mismatch",
     "snapshot merge output mismatch", "snapshot merge store mismatch",
 ];
+// One entry controls validation, ordering and reporting. A new format
+// cannot silently fall back to a different table when computing deltas.
+function schema(revision, fields, definitions) {
+    return ["v" + revision, { revision, fields, definitions, valid: new Set(fields) }];
+}
 const versions = new Map([
-    ["v1", new Set(names)], ["v2", new Set(allNames)],
-    ["v3", new Set(recordingNames)], ["v4", new Set(transferNames)],
-    ["v5", new Set(routeNames)], ["v6", new Set(submissionNames)],
-    ["v7", new Set(detailNames)],
-    ["v8", new Set(buildNames)], ["v9", new Set(blockNames)],
-    ["v10", new Set(positionNames)], ["v11", new Set(directNames)],
-    ["v12", new Set(barrierNames)], ["v13", new Set(scatterNames)],
+    schema(1, names, groups),
+    schema(2, allNames, expanded),
+    schema(3, recordingNames, currentGroups),
+    schema(4, transferNames, transferGroups),
+    schema(5, routeNames, routedGroups),
+    schema(6, submissionNames, submissionGroups),
+    schema(7, detailNames, completeGroups),
+    schema(8, buildNames, buildGroups),
+    schema(9, blockNames, blockGroups),
+    schema(10, positionNames, positionGroups),
+    schema(11, directNames, directGroups),
+    schema(12, barrierNames, barrierGroups),
+    schema(13, scatterNames, scatterGroups),
+    schema(14, workerNames, workerGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -274,20 +297,11 @@ function recording(values) {
     };
 }
 
-function describe(values, fields, extended) {
+function describe(values, { revision, fields, definitions }) {
     const work = [];
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === scatterNames ? scatterGroups : fields === barrierNames ? barrierGroups :
-        fields === directNames ? directGroups :
-        fields === positionNames ? positionGroups :
-        fields === blockNames ? blockGroups :
-        fields === buildNames ? buildGroups :
-        fields === detailNames ? completeGroups :
-        fields === submissionNames ? submissionGroups : fields === routeNames ? routedGroups :
-        fields === transferNames ? transferGroups :
-        fields === recordingNames ? currentGroups : extended ? expanded : groups;
     for (const [key, active, other, checks = []] of definitions) {
         const hit = active.some(name => values[name] > 0n);
         const missed = other.some(name => values[name] > 0n);
@@ -301,19 +315,10 @@ function describe(values, fields, extended) {
     const rows = values.RT_INDEX_ROWS + values.RT_POSITION_ROWS;
     const counts = Object.fromEntries(fields.map(name => [name, values[name].toString()]));
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
-    if (!extended) return totals;
+    if (revision === 1) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    const hasBarrier = fields === barrierNames || fields === scatterNames;
-    const hasDirect = fields === directNames || hasBarrier;
-    const hasPositions = fields === positionNames || hasDirect;
-    const hasBlocks = fields === blockNames || hasPositions;
-    const hasBuilds = fields === buildNames || hasBlocks;
-    const hasDetails = fields === detailNames || hasBuilds;
-    const hasSubmissions = fields === submissionNames || hasDetails;
-    const hasRoutes = fields === routeNames || hasSubmissions;
-    const hasTransfers = fields === transferNames || hasRoutes;
-    if (fields === recordingNames || hasTransfers) report.recording = recording(values);
-    if (hasTransfers) {
+    if (revision >= 3) report.recording = recording(values);
+    if (revision >= 4) {
         // Preserve independently sampled totals. Never subtract allocations
         // across a sample boundary and present them as saved bytes.
         report.transfers = {
@@ -329,7 +334,7 @@ function describe(values, fields, extended) {
             streamedBytes: counts.MERGE_STREAM_BYTES,
         };
     }
-    if (hasRoutes) {
+    if (revision >= 5) {
         // One recorded command can include null descriptors. Keep the input
         // count separate from route counts, without estimating shader reads.
         report.routes = {
@@ -354,7 +359,7 @@ function describe(values, fields, extended) {
             },
         };
     }
-    if (hasSubmissions) {
+    if (revision >= 6) {
         report.submissions = {
             triangles: {
                 pairs: counts.TRI_PAIR, shared: counts.TRI_SHARED,
@@ -371,7 +376,7 @@ function describe(values, fields, extended) {
             },
         };
     }
-    if (hasDetails) {
+    if (revision >= 7) {
         report.details = {
             packed: {
                 blocks: counts.PACK_BLOCKS, words: counts.PACK_WORDS, refused: counts.PACK_REFUSED,
@@ -397,7 +402,7 @@ function describe(values, fields, extended) {
             },
         };
     }
-    if (hasBuilds) {
+    if (revision >= 8) {
         report.buildOrder = {
             waits: {
                 inline: counts.ORDER_INLINE,
@@ -428,39 +433,54 @@ function describe(values, fields, extended) {
             },
         };
     }
-    if (hasBlocks) {
+    if (revision >= 9) {
         report.triangleBlocks = {
             quads: counts.TRI_QUADS, tiles: counts.TRI_TILES, linear: counts.TRI_LINEAR,
             blocks: counts.TRI_BLOCKS, edges: counts.TRI_EDGES,
         };
     }
-    if (hasPositions) {
+    if (revision >= 10) {
         report.positionReads = {
             adjacent: counts.POS_ADJACENT, striped: counts.POS_STRIPED, refused: counts.POS_REFUSED,
             original: counts.POS_ORIGINAL, inputs: counts.POS_INPUTS, reused: counts.POS_REUSED,
             pairs: counts.POS_PAIRS, wide: counts.POS_WIDE,
         };
     }
-    if (hasDirect) {
+    if (revision >= 11) {
         report.directSlabs = {
             index: counts.DS_INDEX, join: counts.DS_JOIN, hint: counts.DS_HINT, compact: counts.DS_COMPACT,
             small: counts.DS_SMALL, disabled: counts.DS_DISABLED, failed: counts.DS_FAILED,
             original: counts.DS_ORIGINAL, joined: counts.DS_JOINED, cached: counts.DS_CACHED, new: counts.DS_NEW,
         };
     }
-    if (hasBarrier) {
+    if (revision >= 12) {
         report.barrierSearch = {
             texture: counts.BS_TEXTURE, snapshot: counts.BS_SNAPSHOT, combined: counts.BS_COMBINED,
             fallback: counts.BS_FALLBACK, checked: counts.BS_CHECK, mismatch: counts.BS_MISMATCH,
             prefix: counts.BS_PREFIX, table: counts.BS_TABLE, single: counts.BS_SINGLE, source: counts.BS_SOURCE,
         };
     }
-    if (fields === scatterNames) {
+    if (revision >= 13) {
         report.snapshotScatter = {
             vector: counts.SS_VECTOR, pair: counts.SS_PAIR, quad: counts.SS_QUAD, balanced: counts.SS_BALANCED,
             trimmed: counts.SS_TRIMMED, mixed: counts.SS_MIXED, fallback: counts.SS_FALLBACK,
             original: counts.SS_ORIGINAL, clean: counts.SS_CLEAN, runs: counts.SS_RUNS,
             slots: counts.SS_SLOTS, copies: counts.SS_COPIES, bytes: counts.SS_BYTES,
+        };
+    }
+    if (revision >= 14) {
+        report.queue = {
+            sort: counts.QUEUE_SORT, rank: counts.QUEUE_RANK, lookup: counts.QUEUE_LOOKUP,
+            stop: counts.QUEUE_STOP, front: counts.QUEUE_FRONT, back: counts.QUEUE_BACK, weights: counts.QUEUE_WEIGHTS,
+        };
+        report.constants = {
+            local: counts.CBV_LOCAL, checked: counts.CBV_CHECKED, repeat: counts.CBV_REPEAT,
+            window: counts.CBV_WINDOW, index: counts.CBV_INDEX, recent: counts.CBV_RECENT,
+            reused: counts.CBV_REUSED, legacy: counts.CBV_LEGACY, mismatch: counts.CBV_MISMATCH,
+        };
+        report.lockTurns = {
+            handoff: counts.TURN_HANDOFF, wide: counts.TURN_WIDE, spread: counts.TURN_SPREAD,
+            original: counts.TURN_ORIGINAL, release: counts.TURN_RELEASE,
         };
     }
     return report;
@@ -541,7 +561,7 @@ export function reader() {
             fail("Unexpected trial record source.");
         }
         const parts = raw.slice(at).split(" ");
-        const valid = versions.get(parts[2]);
+        const valid = versions.get(parts[2])?.valid;
         if (!valid || (version && version !== parts[2]) ||
             parts.length !== valid.size + 5 || parts[1] !== "trials" ||
             !/^phase=(play|prepare)$/.test(parts[3]) || parts[4] !== "sample=" + (samples + 1)) {
@@ -560,6 +580,9 @@ export function reader() {
                 fail("Counter overflow or reset during the run.");
             }
             current[item[1]] = value;
+        }
+        if (valid.has("CBV_MISMATCH") && current.CBV_MISMATCH !== 0n) {
+            fail("Constant upload comparison failed.");
         }
         if (valid.has("BS_MISMATCH") && current.BS_MISMATCH !== 0n) {
             fail("Barrier search comparison failed.");
@@ -596,22 +619,13 @@ export function reader() {
         finish() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
-            const extended = version !== "v1";
-            const fields = version === "v13" ? scatterNames : version === "v12" ? barrierNames :
-                version === "v11" ? directNames :
-                version === "v10" ? positionNames :
-                version === "v9" ? blockNames :
-                version === "v8" ? buildNames :
-                version === "v7" ? detailNames :
-                version === "v6" ? submissionNames : version === "v5" ? routeNames :
-                version === "v4" ? transferNames :
-                version === "v3" ? recordingNames : extended ? allNames : names;
+            const format = versions.get(version);
             const delta = samples < 2 ? null :
-                describe(Object.fromEntries(fields.map(name => [name, last[name] - first[name]])), fields, extended);
+                describe(Object.fromEntries(format.fields.map(name => [name, last[name] - first[name]])), format);
             return {
                 format: "vodka-trials-" + version, phase, samples,
                 scored: false, hardwareVerified: false,
-                cumulative: describe(last, fields, extended), afterFirstSample: delta,
+                cumulative: describe(last, format), afterFirstSample: delta,
             };
         },
     };

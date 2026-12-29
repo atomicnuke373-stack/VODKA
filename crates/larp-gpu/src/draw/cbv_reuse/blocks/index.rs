@@ -102,6 +102,7 @@ impl Index {
             #[cfg(feature = "diagnostics")]
             {
                 static FIRST_HIT: std::sync::Once = std::sync::Once::new();
+                crate::trial_counts::CBV_RECENT.add(1);
                 FIRST_HIT.call_once(|| tracing::info!("promoted constant upload recent hit"));
             }
             return hit;
@@ -153,6 +154,7 @@ fn lookup(keys: &[Key], originals: &[UploadBlock], at: u64) -> Span {
     #[cfg(feature = "diagnostics")]
     {
         static FIRST_USE: std::sync::Once = std::sync::Once::new();
+        crate::trial_counts::CBV_INDEX.add(1);
         FIRST_USE.call_once(|| tracing::info!("promoted constant upload index searched"));
     }
     let mut gap = Span::gap(0, u64::MAX);
