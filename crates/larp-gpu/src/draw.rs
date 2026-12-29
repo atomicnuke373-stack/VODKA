@@ -56,6 +56,8 @@ mod mesh_exports;
 pub(crate) mod indirect_pixel;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod constant_scan;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod pipeline_holds;
 mod inline_bind;
 mod water;
 
@@ -1059,6 +1061,8 @@ pub(crate) struct State {
     kept_ptrs: crate::host::FastSet<usize>,
     /// PSO raw pointers whose name has already been recorded on `kept_list`.
     noted_pipelines: crate::host::FastSet<usize>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pipeline_holds: pipeline_holds::Recent,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
     /// Recording, title refresh epoch and buffer sequence.
@@ -8678,6 +8682,8 @@ impl State {
             kept_list,
             kept_ptrs,
             noted_pipelines,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            pipeline_holds,
             kept_unk,
             cbv_cache_key,
             cbv_epoch,
@@ -8804,6 +8810,8 @@ impl State {
         *kept_list = 0;
         kept_ptrs.clear();
         noted_pipelines.clear();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        pipeline_holds.clear();
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
         *cbv_epoch = 0;
@@ -8964,6 +8972,8 @@ impl State {
             kept_list: _,
             kept_ptrs: _,
             noted_pipelines: _,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            pipeline_holds: _,
             kept_unk: _,
             cbv_cache_key: _,
             cbv_epoch: _,
@@ -9062,6 +9072,18 @@ impl State {
     pub(crate) fn flush_kept(&mut self, list: &HostList) {
         if self.kept_list == list.id() && !self.kept_unk.is_empty() {
             list.keep_batch(&mut self.kept_unk);
+        }
+    }
+
+    #[inline]
+    fn select_kept_list(&mut self, list_id: u64) {
+        if self.kept_list != list_id {
+            self.kept_list = list_id;
+            self.kept_ptrs.clear();
+            self.noted_pipelines.clear();
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            self.pipeline_holds.clear();
+            self.kept_unk.clear();
         }
     }
 
@@ -10638,12 +10660,7 @@ impl State {
             }
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute, sent_epochs);
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
+            self.select_kept_list(list_id);
             // Root signatures shared by consecutive PSOs are already held.
             self.keep_unk(list, root, p.root_unk.as_ref());
         } else {
@@ -10658,12 +10675,7 @@ impl State {
             .map_or((pso, first), |alt| (&alt.pso, &alt.first));
         if self.host_pipeline != pso.as_raw() as usize {
             let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
+            self.select_kept_list(list_id);
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // not run on two threads at once (`FirstBind`, #2624).
             let set_pipeline = || unsafe { l.SetPipelineState(pso) };
@@ -10705,21 +10717,38 @@ impl State {
                 first.run(pso.as_raw() as usize, set_pipeline);
             }
             self.host_pipeline = pso.as_raw() as usize;
-            if self.noted_pipelines.insert(self.host_pipeline) {
-                list.used_pipeline(&p.name);
-            }
-            // The title may release the pipeline before it submits the list.
-            if std::ptr::eq(pso, &p.pso) {
-                self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            let base = std::ptr::eq(pso, &p.pso);
+            // The actual switch and first-bind guard always ran above.
+            // A hit only proves membership in both sets on this host list.
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let remembered = base && p.pso_unk.is_some() && self.pipeline_holds.contains(self.host_pipeline);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let remembered = false;
+            if remembered {
+                debug_assert!(self.noted_pipelines.contains(&self.host_pipeline));
+                debug_assert!(self.kept_ptrs.contains(&self.host_pipeline));
             } else {
-                #[cfg(feature = "compiler-trials")]
-                if let Some(alt) = arm.and_then(|a| a.alternative.as_deref()) {
-                    self.keep_unk(list, self.host_pipeline, Some(&alt.unknown));
+                let first_name = self.noted_pipelines.insert(self.host_pipeline);
+                if first_name {
+                    list.used_pipeline(&p.name);
+                }
+                // The title may release the pipeline before it submits the list.
+                if base {
+                    self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    if p.pso_unk.is_some() {
+                        self.pipeline_holds.recorded(self.host_pipeline, first_name);
+                    }
                 } else {
+                    #[cfg(feature = "compiler-trials")]
+                    if let Some(alt) = arm.and_then(|a| a.alternative.as_deref()) {
+                        self.keep_unk(list, self.host_pipeline, Some(&alt.unknown));
+                    } else {
+                        list.keep(pso);
+                    }
+                    #[cfg(not(feature = "compiler-trials"))]
                     list.keep(pso);
                 }
-                #[cfg(not(feature = "compiler-trials"))]
-                list.keep(pso);
             }
         }
         // The builder collected these requirements after the last fallback.

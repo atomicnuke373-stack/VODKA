@@ -122,3 +122,19 @@ cargo test --locked -p larp-gpu --lib --features compiler-trials rt::meshlet_bou
 ```
 
 Require one passed test and `WARP geometry inputs verified with bounds and output guards`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.
+
+## Repeated pipeline bookkeeping
+
+The driver still receives the same pipeline changes, root bindings and draw commands in the same order. This experiment targets CPU work **after** a pipeline switch. It can avoid looking up a previously recorded base pipeline twice to record its diagnostic name and retain its COM reference.
+
+Use a Windows build with `compiler-trials`, without `continuation`, `LARP_NO_MODS=1` and no joint trial. Select `LARP_PSO_HOLD_REUSE` before launch.
+
+| Selection | When a pipeline enters the hint table |
+| --- | --- |
+| Unset or 0 | Never |
+| `eager` | After both ordinary bookkeeping operations on the first eligible switch |
+| `repeat` | After both operations and a repeated name lookup on the same list |
+
+Each of the 16 buckets holds two complete addresses. Low address bits alone give poor distribution for aligned objects. A collision can only miss the shortcut. A list change or full reset clears the hints alongside the two sets. A same-list flush moves the COM references to the host list and preserves membership. Variants, missing COM interfaces and the first-bind guard keep their original handling. The added storage is 32 pointer slots and control state per recording in the trial build. No new heap allocation is required. The setting does not change prepared programs, cache layout or keys.
+
+Run `cargo test --locked -p larp-gpu --lib --features compiler-trials draw::pipeline_holds::tests`. Repeat ordinary recording and reset coverage with the control and continuation builds. Compare CPU recording time on short lists, all-new pipelines and alternating materials. In a separate trace check identical bind counts, names, order and first-bind waits. The hint can miss on long cycles and costs a probe when active. Never attribute a reduction in bookkeeping to faster driver calls. Compare both modes and remove this factor from the combined run if the full change regresses.
