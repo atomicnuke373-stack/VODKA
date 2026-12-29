@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { addBind, addFirst, addTiming, selectFirstKeys, selectKeys, MAX_KEYS, MIN_US } from "./lib/pipeline-stalls.mjs";
+import { addBind, addFirst, addListBind, addTiming, isTrainingBind, selectFirstKeys, selectListKeys, selectKeys, MAX_KEYS, MIN_US } from "./lib/pipeline-stalls.mjs";
 
 async function readLog(file, collect = addBind) {
     const initial = await stat(file);
@@ -33,8 +33,7 @@ async function readLog(file, collect = addBind) {
             }
             // A filtered record still belongs to a session. Do not silently
             // join launches when a repeat or a fast API call was outside it.
-            if (collect === addFirst && line.includes("SetPipelineState") &&
-                line.replace(/\x1b\[[0-9;]*m/g, "").includes("PSO bind: SetPipelineState")) {
+            if (isTrainingBind(collect, line)) {
                 if (finished) throw new Error("Unexpected bind after Play finished.");
                 sawBind = true;
             }
@@ -67,7 +66,8 @@ async function main(args) {
         return;
     }
     const first = args[0] === "--first";
-    if (first) args.shift();
+    const lists = args[0] === "--lists";
+    if (first || lists) args.shift();
     const json = args[0] === "--json";
     if (json) args.shift();
     let limit = 128;
@@ -78,11 +78,11 @@ async function main(args) {
     }
     if (args.length < 2 || args.length > 16 || args.some(s => s.startsWith("-"))
         || limit < 1 || limit > MAX_KEYS) {
-        throw new Error("Use node scripts/pipeline-stalls.mjs [--first] [--json] [--limit 1..512] control1.log control2.log [...]");
+        throw new Error("Use node scripts/pipeline-stalls.mjs [--first|--lists] [--json] [--limit 1..512] control1.log control2.log [...]");
     }
     const runs = [];
-    for (const file of args) runs.push(await readLog(file, first ? addFirst : addBind));
-    const report = first ? selectFirstKeys(runs, limit) : selectKeys(runs, limit);
+    for (const file of args) runs.push(await readLog(file, lists ? addListBind : first ? addFirst : addBind));
+    const report = lists ? selectListKeys(runs, limit) : first ? selectFirstKeys(runs, limit) : selectKeys(runs, limit);
     console.log(json ? JSON.stringify(report, null, 2) : report.value);
 }
 

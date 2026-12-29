@@ -1,5 +1,5 @@
 //! Optional CPU-side startup experiment. Record just SetPipelineState on a
-//! private direct list. Nothing here is submitted or shared with gameplay.
+//! private command list. Nothing here is submitted or shared with gameplay.
 
 use std::sync::atomic::Ordering;
 use std::sync::{LazyLock, Mutex, OnceLock};
@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12Device, ID3D12GraphicsCommandList,
+    D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator,
+    ID3D12Device, ID3D12GraphicsCommandList,
 };
 use windows::core::Interface;
 
@@ -24,7 +25,8 @@ enum Selection {
     All,
     Graphics(Vec<String>),
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    First(Vec<(bool, String)>),
+    // Compute PSO, exact blob key, compute command list.
+    First(Vec<(bool, String, bool)>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -43,24 +45,32 @@ impl Selection {
             _ => {}
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        if let Some(raw) = value.strip_prefix("first:") {
+        if let Some(raw) = value.strip_prefix("first:").or_else(|| value.strip_prefix("lists:")) {
+            let routed = value.starts_with("lists:");
             if raw.len() > MAX_TARGETS * 34 - 1 {
                 return None;
             }
             let mut items = Vec::new();
             for entry in raw.split(',') {
-                let (compute, name) = if let Some(name) = entry.strip_prefix('c') {
-                    (true, name)
+                let (compute, name, on_compute) = if let Some(name) = entry.strip_prefix('c') {
+                    (true, name, false)
+                } else if routed && let Some(name) = entry.strip_prefix('a') {
+                    (true, name, true)
                 } else {
-                    (false, entry.strip_prefix('g')?)
+                    (false, entry.strip_prefix('g')?, false)
                 };
                 if name.len() != 32 || !name.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
                     return None;
                 }
-                items.push((compute, name.to_owned()));
+                items.push((compute, name.to_owned(), on_compute));
+            }
+            if routed && !items.iter().any(|item| item.2) {
+                return None;
             }
             items.sort_unstable();
-            if items.windows(2).any(|w| w[0] == w[1]) {
+            // A single PSO cannot train two list types, even if the names
+            // were supplied by hand instead of the offline selector.
+            if items.windows(2).any(|w| w[0].0 == w[1].0 && w[0].1 == w[1].1) {
                 return None;
             }
             return Some(Self::First(items));
@@ -106,10 +116,19 @@ fn permitted(native: bool, clean: bool, hardware: bool, isolated: bool, locked: 
 impl Selection {
     fn slot(&self, compute: bool, name: &str) -> Option<u16> {
         let Self::First(keys) = self else { return None };
-        let i = keys.binary_search_by(|(kind, key)| {
+        let i = keys.binary_search_by(|(kind, key, _)| {
             kind.cmp(&compute).then_with(|| key.as_str().cmp(name))
         }).ok()?;
         u16::try_from(i).ok()
+    }
+
+    fn compute_list(&self, target: Target, compute: bool) -> bool {
+        let (Self::First(items), Target::First(i)) = (self, target) else { return false };
+        compute && items.get(usize::from(i)).is_some_and(|entry| entry.0 && entry.2)
+    }
+
+    fn lists_available(&self, enabled: impl FnOnce() -> bool) -> bool {
+        !matches!(self, Self::First(items) if items.iter().any(|entry| entry.2)) || enabled()
     }
 
     fn slots(&self, name: &str) -> [Option<u16>; 2] {
@@ -146,7 +165,11 @@ fn selection() -> &'static Selection {
                         tracing::warn!("PSO prebind: first-use selection unavailable");
                         return Selection::Off;
                     }
-                    let compute = items.iter().filter(|(kind, _)| *kind).count();
+                    if !mode.lists_available(crate::queues::async_compute) {
+                        tracing::warn!("PSO prebind: compute list selection unavailable");
+                        return Selection::Off;
+                    }
+                    let compute = items.iter().filter(|entry| entry.0).count();
                     tracing::info!(compute, graphics = items.len() - compute, "PSO prebind: first-use selection");
                 }
                 if let Selection::Graphics(keys) = &mode {
@@ -211,11 +234,13 @@ fn eligible(pending: &Pending) -> bool {
 }
 
 // Drop the list before its allocator. Only successfully closed lists go
-// back into the pool, at most one pair per concurrently recording worker.
+// back into the pool, at most one pair per concurrently recording worker
+// of each type. Both idle pools are released when startup ends.
 struct Scratch {
     list: ID3D12GraphicsCommandList,
     allocator: ID3D12CommandAllocator,
     device: ID3D12Device,
+    compute_list: bool,
 }
 
 // A stripe can belong to a different worker for the duration of a slow
@@ -244,8 +269,32 @@ fn restore_guard(first: &mut crate::pipeline::host::FirstBind, success: bool, ca
     }
 }
 
+fn open_list(device: ID3D12Device, idle: Option<Scratch>, compute_list: bool) -> Result<Scratch> {
+    if let Some(scratch) = idle {
+        ensure!(device == scratch.device, "PSO and prebind list have different devices");
+        ensure!(compute_list == scratch.compute_list, "prebind list type mismatch");
+        // SAFETY: exclusive ownership, last recording closed and never
+        // submitted. Reclaim the allocator before reopening its only list.
+        unsafe {
+            scratch.allocator.Reset().context("allocator Reset")?;
+            scratch.list.Reset(&scratch.allocator, None).context("list Reset")?;
+        }
+        return Ok(scratch);
+    }
+    let kind = if compute_list { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+    // SAFETY: one matching allocator and one newly opened list on the
+    // same device. Neither is ever used to execute work on a queue.
+    unsafe {
+        let allocator: ID3D12CommandAllocator =
+            device.CreateCommandAllocator(kind).context("CreateCommandAllocator")?;
+        let list = device.CreateCommandList(0, kind, &allocator, None).context("CreateCommandList")?;
+        Ok(Scratch { list, allocator, device, compute_list })
+    }
+}
+
 fn exercise(
     idle: Option<Scratch>,
+    compute_list: bool,
     pending: &Pending,
     p: &HostPipeline,
     elapsed: &mut Option<Duration>,
@@ -255,31 +304,14 @@ fn exercise(
     // actual device, including when the host is using a device interposer.
     unsafe { p.pso.GetDevice(&mut owner) }.context("PSO GetDevice")?;
     let device = owner.context("PSO GetDevice returned no device")?;
-    let scratch = if let Some(scratch) = idle {
-        ensure!(device == scratch.device, "PSO and prebind list have different devices");
-        // SAFETY: exclusive ownership, last recording closed and never
-        // submitted. Reclaim the allocator before reopening its only list.
-        unsafe {
-            scratch.allocator.Reset().context("allocator Reset")?;
-            scratch.list.Reset(&scratch.allocator, None).context("list Reset")?;
-        }
-        scratch
-    } else {
-        // SAFETY: CreateCommandList returns an already open list.
-        unsafe {
-            let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
-            let allocator: ID3D12CommandAllocator =
-                device.CreateCommandAllocator(direct).context("CreateCommandAllocator")?;
-            let list = device.CreateCommandList(0, direct, &allocator, None).context("CreateCommandList")?;
-            Scratch { list, allocator, device }
-        }
-    };
+    ensure!(!compute_list || p.compute, "graphics pipeline cannot use a compute list");
+    let scratch = open_list(device, idle, compute_list)?;
     // A request may have arrived during setup. Close even an empty list.
     if eligible(pending) {
         // This is the PSO's first bind, so it takes the same turn as a title
         // list's (`FirstBind`). The time is the call's own, without the wait.
         *elapsed = bind_if(&p.first_bind, p.pso.as_raw() as usize, || eligible(pending), || {
-            // SAFETY: an open direct list and a live PSO of its device.
+            // SAFETY: an open, compatible list and a live PSO of its device.
             unsafe { scratch.list.SetPipelineState(&p.pso) };
         });
     }
@@ -292,6 +324,7 @@ fn exercise(
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 #[derive(Default, Clone, Copy)]
 struct FirstCounts {
+    compute_lists: u64,
     compute: u64,
     graphics: u64,
     cancelled: u64,
@@ -345,6 +378,7 @@ impl Totals {
         if matches!(selection(), Selection::First(_)) {
             tracing::info!(
                 compute = self.first.compute,
+                compute_lists = self.first.compute_lists,
                 graphics = self.first.graphics,
                 cancelled = self.first.cancelled,
                 failed = self.failed,
@@ -369,7 +403,7 @@ impl Totals {
 #[derive(Default)]
 struct Pool {
     claims: Claims,
-    idle: Vec<Scratch>,
+    idle: [Vec<Scratch>; 2],
     active: usize,
     ended: bool,
     totals: Totals,
@@ -381,19 +415,24 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline, target: Target) {
     if !eligible(pending) {
         return;
     }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let compute_list = selection().compute_list(target, p.compute);
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    let compute_list = false;
+    let lane = usize::from(compute_list);
     let idle = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.ended || pool.totals.failed != 0 || !pool.claims.take(target) {
             return;
         }
         pool.active += 1;
-        pool.idle.pop()
+        pool.idle[lane].pop()
     };
     // A failed experiment must not turn a valid PSO into a failed make.
     let start = Instant::now();
     let mut elapsed = None;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        exercise(idle, pending, p, &mut elapsed)
+        exercise(idle, compute_list, pending, p, &mut elapsed)
     }))
     .unwrap_or_else(|_| Err(anyhow::anyhow!("prebind panicked")));
     let worker_time = start.elapsed();
@@ -410,10 +449,13 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline, target: Target) {
         {
             pool.claims.cancelled(target, success, elapsed.is_some());
             pool.totals.first.add(target, p.compute, success, elapsed.is_some());
+            if compute_list && success && elapsed.is_some() {
+                pool.totals.first.compute_lists += 1;
+            }
         }
         pool.active -= 1;
         if !pool.ended && let Some(scratch) = scratch {
-            pool.idle.push(scratch);
+            pool.idle[lane].push(scratch);
         }
         (pool.ended && pool.active == 0).then_some(pool.totals)
     };
@@ -664,5 +706,100 @@ mod first_tests {
         restore_guard(&mut first, false, true);
         first.run_traced(key, &mut wait, || {});
         assert!(matches!(wait.state, "ready" | "busy_first"));
+    }
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+mod list_tests {
+    use super::*;
+
+    #[test]
+    fn command_lists_match_both_the_exact_blob_and_the_finished_pipeline_kind() {
+        let a = "0000000000000000000000000000000a";
+        let b = "0000000000000000000000000000000b";
+        let selected = Selection::parse(&format!("lists:c{b},a{a},g{a}")).unwrap();
+        let control = Selection::parse(&format!("first:c{b},c{a},g{a}")).unwrap();
+        for (name, slots) in [(a, [Some(0), Some(1)]), (b, [None, Some(2)])] {
+            assert_eq!(selected.slots(name), slots);
+            assert_eq!(control.slots(name), slots);
+        }
+        for i in 0..3 {
+            let target = Target::First(i);
+            assert_eq!(selected.compute_list(target, true), i == 1);
+            assert!(!selected.compute_list(target, false));
+            assert!(!control.compute_list(target, true));
+        }
+        for other in [Target::All, Target::Key(1), Target::First(u16::MAX)] {
+            assert!(!selected.compute_list(other, true));
+        }
+        assert!(selected.target(Some(a)).is_none());
+    }
+
+    #[test]
+    fn a_disabled_compute_queue_cannot_silently_change_the_comparison() {
+        let a = "0000000000000000000000000000000a";
+        for first in [format!("first:c{a}"), format!("keys:{a}"), "1".to_owned(), "0".to_owned()] {
+            assert!(Selection::parse(&first).unwrap().lists_available(|| panic!("ordinary")));
+        }
+        let selected = Selection::parse(&format!("lists:a{a}")).unwrap();
+        assert!(!selected.lists_available(|| false));
+        assert!(selected.lists_available(|| true));
+    }
+
+    #[test]
+    fn command_list_selection_rejects_ambiguous_names_and_never_widens_legacy_modes() {
+        let a = "0000000000000000000000000000000a";
+        for pattern in [
+            "lists:", "lists:cX", "lists:gX", "lists:aX,cX", "lists:cX,gX,aX",
+            "lists:aX,aX", "first:aX", "keys:aX", "lists:bX", "lists:aX,",
+            "lists:aX, gX", "lists:aX0", "lists:aX,g", "lists:aX\n",
+        ] {
+            assert!(Selection::parse(&pattern.replace('X', a)).is_none());
+        }
+    }
+
+    #[test]
+    fn interleaved_compute_targets_share_the_original_512_claim_limit() {
+        let entries = (0..MAX_TARGETS).rev().map(|i| {
+            let tag = if i % 2 == 0 { 'a' } else { 'c' };
+            format!("{tag}{i:032x}")
+        }).collect::<Vec<_>>().join(",");
+        let selected = Selection::parse(&format!("lists:{entries}")).unwrap();
+        let mut claims = Claims::default();
+        for i in 0..MAX_TARGETS {
+            let slot = selected.slot(true, &format!("{i:032x}")).unwrap();
+            let target = Target::First(slot);
+            assert_eq!(usize::from(slot), i);
+            assert_eq!(selected.compute_list(target, true), i % 2 == 0);
+            assert!(claims.take(target));
+            assert!(!claims.take(target));
+            claims.cancelled(target, true, false);
+            assert!(claims.take(target));
+        }
+        assert!(Selection::parse(&format!("lists:{entries},a{MAX_TARGETS:032x}")).is_none());
+    }
+
+    #[test]
+    #[ignore = "isolated WARP command list types"]
+    fn warp_prebinds_the_same_compute_pipeline_on_both_list_types() {
+        let device = crate::device_test::warp().expect("WARP device");
+        let (_root, pipeline) = crate::rt::prebind_test_pair(&device);
+        let mut pool = Pool::default();
+        for compute in [false, true, true, false, true, false] {
+            let lane = usize::from(compute);
+            let scratch = open_list(device.clone(), pool.idle[lane].pop(), compute).unwrap();
+            let expected = if compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+            // SAFETY: matching live objects from this device. Never submitted.
+            unsafe {
+                assert_eq!(scratch.list.GetType(), expected);
+                scratch.list.SetPipelineState(&pipeline);
+                scratch.list.Close().unwrap();
+            }
+            pool.idle[lane].push(scratch);
+        }
+        assert_eq!([pool.idle[0].len(), pool.idle[1].len()], [1, 1]);
+        assert!(open_list(device.clone(), pool.idle[0].pop(), true).is_err());
+        assert!(open_list(device, pool.idle[1].pop(), false).is_err());
+        eprintln!("WARP verified six private binds across direct and compute lists");
     }
 }

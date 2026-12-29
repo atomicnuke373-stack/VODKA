@@ -546,6 +546,23 @@ Only existing retained startup objects that have not been requested can use a sl
 
 With tracing off, compare time to play, warm frame times, 1% lows and p99 stalls. Check matched visuals, motion and a separate warm restart on both hardware families. A one-time improvement near startup may leave sustained performance unchanged. This reuses the existing driver, private command list and runtime switch. It changes no prepared shader, graphics manifest, pipeline key or player dependency.
 
+### Warming a compute pipeline on the observed command list
+
+A compute pipeline may first be used on a direct list or a compute list. The ordinary prebind path always records on a direct list. This independent experiment tests whether matching the original list type changes a recurring first-use stall. It cannot make the driver retain a warmed state.
+
+Record two to sixteen unprimed control sessions as above. The current bind trace also records the actual host list type in `command_list`. Keep both the input logs and output pipeline keys private.
+
+```text
+node scripts/pipeline-stalls.mjs --lists --json --limit 128 control1.log control2.log
+```
+
+- Use the returned `control` and `value` separately as `LARP_PSO_PREBIND` in fresh processes. The plain command without `--json` prints only the candidate value. Keep a separate unprimed control.
+- The selector keeps the same eligibility, ranking and 512-target ceiling as `--first`. It ignores variants and omits a compute key if any sampled base bind, including a fast repeat, records the other list type. It requires at least one recurring compute-list target within the requested limit. Do not merge old and new logs.
+- The control uses `first:` and all direct lists. The `lists:` candidate selects the same keys in the same order. Only `a` entries use a compute list. Both `c` (compute PSO) and `g` (graphics PSO) use direct lists. Selection is disabled when compute lists are unavailable. Keep the original queue settings unchanged.
+- Check `compute_lists` in the first-use totals. It counts successful, closed prebinds on compute lists. Check cancellations, startup time, repeated slow calls and overlaps with late frames. A zero count, a failure or unequal work cannot establish the intended comparison. Turn tracing off for scored runs.
+
+Startup uses separate idle lists and [matching command allocators](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-reset). A closed pair can be reused by another startup worker of the same type on the same device. Each type can hold up to its peak concurrent recording count until startup ends. No list runs on a queue. Test both list types on WARP, then compare hardware controls, motion and a separate warm restart as above. The trial adds no compiler requirement, shader output, pipeline identity or cache format.
+
 ### Collision checks
 
 The first attempt took twelve high bits from the existing address mix. That left 13,219 unrelated first uses behind a busy lock in a synthetic case with closely spaced addresses. With the second address calculation that count was zero for the same inputs. In a different mixed case the original 64 locks gave 23,020 such waits, twelve high bits gave 120 and the revised table gave 48. This model used 12,288 simultaneous bursts and 225,112 requested binds for the mixed case. Only 1,763 of those bursts finished earlier in the model. An intentionally repetitive stride case still gave 12,011 collisions on the revised table. The model assumes fixed service times, ignores operating system scheduling and does not measure driver or frame time.

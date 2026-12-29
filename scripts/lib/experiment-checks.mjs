@@ -270,6 +270,12 @@ const nodeSuites = [
         "first-use selection rejects unguarded mixed primed or ambiguous training data",
         "first-use ranking counts sessions before the lower median and retains stage tags",
         "first-use ranking preserves the full 512 slot limit for mixed graphics and compute",
+        "list training pairs identical blobs across direct and compute command lists",
+        "unranked repeats prevent an ambiguous compute list choice across runs",
+        "list training rejects malformed or missing types and primed logs",
+        "a matched list comparison must actually warm at least one compute list",
+        "list selection keeps stage identity at the 512 target boundary",
+        "unranked binds still belong to the control session for both training modes",
     ]],
     ["presentmon", [
         "two metric formats and exact QPC deltas keep all application intervals",
@@ -866,6 +872,14 @@ const releaseTrial = [...releaseControl, ...names("host::release_steps::tests", 
         "unrelated_owners_and_single_returns_keep_their_original_charge",
         "the_credit_path_stops_dropping_after_a_device_failure",
 ])];
+const listBinds = names("pipeline::make::prebind::list_tests", [
+        "command_lists_match_both_the_exact_blob_and_the_finished_pipeline_kind",
+        "a_disabled_compute_queue_cannot_silently_change_the_comparison",
+        "command_list_selection_rejects_ambiguous_names_and_never_widens_legacy_modes",
+        "interleaved_compute_targets_share_the_original_512_claim_limit",
+]);
+const listWarp = "pipeline::make::prebind::list_tests::warp_prebinds_the_same_compute_pipeline_on_both_list_types";
+const listMarker = "WARP verified six private binds across direct and compute lists";
 const releaseWarp = "host::release_steps::tests::warp_checks_both_typed_release_batches";
 const releaseMarker = "WARP verified staged release for three scratch and three constant buffers";
 const maskWarp = "texheap::budget_reads::tests::warp_reopens_a_fragmented_heap_after_a_cached_miss";
@@ -1748,6 +1762,10 @@ export function plan() {
         suite("Release diagnostics", gpu, "compiler-trials,diagnostics", releaseTrial),
         suite("Release WARP", gpu, "compiler-trials", [releaseWarp], releaseMarker),
         suite("Release WARP diagnostics", gpu, "compiler-trials,diagnostics", [releaseWarp], releaseMarker),
+        suite("Command list prebind", gpu, "compiler-trials", listBinds),
+        suite("Command list prebind diagnostics", gpu, "compiler-trials,diagnostics", listBinds),
+        suite("Command list prebind WARP", gpu, "compiler-trials", [listWarp], listMarker),
+        suite("Command list prebind WARP diagnostics", gpu, "compiler-trials,diagnostics", [listWarp], listMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

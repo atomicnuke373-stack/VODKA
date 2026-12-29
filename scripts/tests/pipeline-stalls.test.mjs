@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { addBind, addFirst, addTiming, parseBind, selectFirstKeys, selectKeys, MAX_KEYS } from "../lib/pipeline-stalls.mjs";
+import { addBind, addFirst, addListBind, addTiming, isTrainingBind, parseBind, selectFirstKeys, selectListKeys, selectKeys, MAX_KEYS } from "../lib/pipeline-stalls.mjs";
 
 const name = i => i.toString(16).padStart(32, "0");
 const a = name(10), b = name(11), c = name(12);
@@ -302,4 +302,90 @@ test("first-use ranking preserves the full 512 slot limit for mixed graphics and
     assert.equal(selected.value.split(",").length, MAX_KEYS);
     assert.equal(selected.value.endsWith("c" + name(1)), true);
     assert.throws(() => selectFirstKeys(logs, MAX_KEYS + 1));
+});
+
+const listLine = (key, list, kind = "compute", api = 800, bind = "first") =>
+    cold(key, api, kind, bind) + ' command_list="' + list + '"';
+function listRun(id, rows) {
+    const totals = new Map();
+    for (const row of rows) addListBind(totals, row);
+    return { id, totals };
+}
+
+test("list training pairs identical blobs across direct and compute command lists", () => {
+    const left = listRun("left", [
+        listLine(c, "direct", "graphics", 610), listLine(a, "compute"),
+        listLine(b, "direct", "compute", 700), listLine(a, "compute", "compute", 900),
+    ]);
+    const right = listRun("right", [
+        listLine(a, "compute", "compute", 960).replace('"compute"', "compute"),
+        listLine(c, "direct", "graphics", 900), listLine(b, "direct", "compute", 680),
+    ]);
+    const result = selectListKeys([left, right]);
+    assert.equal(result.ambiguous, 0);
+    assert.equal(result.computeLists, 1);
+    assert.equal(result.control, "first:c" + a + ",c" + b + ",g" + c);
+    assert.equal(result.value, "lists:a" + a + ",c" + b + ",g" + c);
+    assert.deepEqual(result.selected.map(r => r.lowerMedianUs), [900, 680, 610]);
+    assert.equal(result.control, selectFirstKeys([left, right]).value);
+});
+
+test("unranked repeats prevent an ambiguous compute list choice across runs", () => {
+    const rows = [listLine(a, "compute"), listLine(b, "compute"), listLine(a, "direct", "graphics")];
+    const left = listRun("l", rows);
+    const right = listRun("r", [...rows, listLine(a, "direct", "compute", 35, "repeat"),
+        listLine(b, "direct").replace("variant=false", "variant=true")]);
+    const answer = selectListKeys([left, right]);
+    assert.equal(answer.ambiguous, 1);
+    assert.equal(answer.control, "first:c" + b + ",g" + a);
+    assert.equal(answer.value, "lists:a" + b + ",g" + a);
+    assert.deepEqual([...left.totals.keys()], ["c" + a, "c" + b, "g" + a]);
+    assert.throws(() => selectListKeys([left, left]));
+    assert.throws(() => selectListKeys([left, run("missing", [["c" + a, 800]])]));
+});
+
+test("list training rejects malformed or missing types and primed logs", () => {
+    const good = listLine(a, "compute");
+    for (const bad of [cold(a, 950, "compute"), listLine(a, "compute", "graphics"),
+        listLine(a, "copy"), good + " command_list=", good + " command_list=compute",
+        good.slice(0, -1), good + "x", good.replace("ready", "bogus"),
+        good.replace("prewarmed=false", "prewarmed=true"), good.replace(" variant=false", ""),
+        "[logging: dropped 1 event]", "PSO prebind: startup totals"]) {
+        assert.throws(() => addListBind(new Map(), bad));
+    }
+    assert.equal(addListBind(new Map(), "not a bind"), false);
+    assert.ok(addListBind(new Map(), good.replace('command_list="compute"', "command_list=compute")));
+    assert.ok(addFirst(new Map(), cold(a, 950, "compute")));
+});
+
+test("a matched list comparison must actually warm at least one compute list", () => {
+    const rows = [listLine(a, "direct", "compute", 900), listLine(b, "compute", "compute", 550)];
+    const left = listRun("l", rows);
+    const right = listRun("r", rows);
+    assert.throws(() => selectListKeys([left, right], 1));
+    assert.equal(selectListKeys([left, right], 2).computeLists, 1);
+    assert.throws(() => selectListKeys([left, listRun("r", [rows[0]])]));
+});
+
+test("list selection keeps stage identity at the 512 target boundary", () => {
+    const rows = Array.from({ length: 513 }, (_, i) =>
+        listLine(name(i), i % 2 ? "direct" : "compute", "compute", 500 + i));
+    const runs = [listRun("one", rows), listRun("two", rows.slice().reverse())];
+    const result = selectListKeys(runs, 512);
+    assert.equal(result.computeLists, 256);
+    assert.equal(result.value.length, 6 + 512 * 34 - 1);
+    assert.equal(result.control, selectFirstKeys(runs, 512).value);
+    assert.throws(() => selectListKeys(runs, 513));
+});
+
+test("unranked binds still belong to the control session for both training modes", () => {
+    const fast = listLine(c, "direct", "compute", 8, "repeat");
+    assert.equal(addListBind(new Map(), fast), false);
+    for (const collect of [addListBind, addFirst]) {
+        assert.ok(isTrainingBind(collect, fast));
+        assert.ok(isTrainingBind(collect, fast.replace("bind:", "\x1b[2mbind:\x1b[0m")));
+        assert.equal(isTrainingBind(collect, "unrelated SetPipelineState"), false);
+    }
+    assert.equal(isTrainingBind(addTiming, fast), false);
+    assert.equal(isTrainingBind(addBind, fast), false);
 });

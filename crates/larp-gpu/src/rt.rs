@@ -9023,6 +9023,12 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn prebind_test_pair(device: &ID3D12Device) -> (ID3D12RootSignature, ID3D12PipelineState) {
+    let pass = pass(device, "test command list prebind", DECODE, &DECODE_ROOT).expect("compute test pipeline");
+    (pass.root, pass.pso)
+}
+
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
     let mut code: Option<ID3DBlob> = None;

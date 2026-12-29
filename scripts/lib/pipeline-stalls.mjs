@@ -161,8 +161,40 @@ export function addBind(totals, line) {
 // One selected slot warms at most one host object. Rank one measured
 // driver call per description per session, without accumulating repeats
 // or time spent waiting behind another worker.
+export function isTrainingBind(collect, line) {
+    return (collect === addFirst || collect === addListBind) && line.includes("SetPipelineState") &&
+        line.replace(color, "").includes("PSO bind: SetPipelineState");
+}
+
 export function addFirst(totals, line) {
+    return collectFirst(totals, event(line, true, true));
+}
+
+// List type and shader type are independent. Even an unranked base
+// repeat can tell us a compute PSO has been used on both list types.
+const listEvidence = new WeakMap();
+
+export function addListBind(totals, line) {
     const sample = event(line, true, true);
+    if (!sample) return false;
+    const raw = line.replace(color, "");
+    const fields = raw.match(/(?:^|\s)command_list=/g);
+    const list = /(?:^|\s)command_list=(?:"(direct|compute)"|(direct|compute))(?=\s|$)/.exec(raw);
+    if (fields?.length !== 1 || !list) throw new Error("Expected one explicit host command list per bind.");
+    const async = (list[1] ?? list[2]) === "compute";
+    if (async && sample.kind !== "compute") throw new Error("Graphics bind on a compute list.");
+    const added = collectFirst(totals, sample);
+    if (!sample.variant) {
+        let evidence = listEvidence.get(totals);
+        if (!evidence) listEvidence.set(totals, evidence = new Map());
+        const key = (sample.kind === "compute" ? "c" : "g") + sample.key;
+        evidence.set(key, (evidence.get(key) ?? 0) | (async ? 2 : 1));
+        if (evidence.size > maxKeysPerRun) throw new Error("Too many command list keys.");
+    }
+    return added;
+}
+
+function collectFirst(totals, sample) {
     if (!sample) return false;
     if (!sample.wait || sample.api === null) throw new Error("First-use selection needs current guard and API timings.");
     observe(totals, sample);
@@ -178,11 +210,15 @@ export function selectFirstKeys(runs, limit = 128) {
     return ranked(runs, limit, true);
 }
 
+export function selectListKeys(runs, limit = 128) {
+    return ranked(runs, limit, true, true);
+}
+
 export function selectKeys(runs, limit = 128) {
     return ranked(runs, limit, false);
 }
 
-function ranked(runs, limit, first) {
+function ranked(runs, limit, first, lists = false) {
     const name = first ? /^[gc][0-9a-f]{32}$/ : blob;
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_KEYS) {
         throw new Error("Expected a limit from 1 through 512.");
@@ -208,9 +244,26 @@ function ranked(runs, limit, first) {
     // At least two sessions and at least half the runs. Break ties with
     // the lower median of the observed per-run totals, then stable key order.
     const need = Math.max(2, Math.ceil(runs.length / 2));
+    const commands = new Map();
+    if (lists) {
+        for (const { totals } of runs) {
+            const evidence = listEvidence.get(totals);
+            if (!evidence || [...totals.keys()].some(key => !evidence.has(key))) {
+                throw new Error("Command list evidence missing for a selected pipeline.");
+            }
+            for (const [key, mask] of evidence) {
+                if (seen.has(key)) commands.set(key, (commands.get(key) ?? 0) | mask);
+            }
+        }
+    }
+    let ambiguous = 0;
     const ranks = [];
     for (const [key, times] of seen) {
         if (times.length < need) continue;
+        if (lists && commands.get(key) === 3) {
+            ambiguous++;
+            continue;
+        }
         times.sort((a, b) => a - b);
         ranks.push({ key, runs: times.length, lowerMedianUs: times[(times.length - 1) >> 1] });
     }
@@ -219,6 +272,20 @@ function ranked(runs, limit, first) {
     if (!ranks.length) throw new Error(first ? "No repeated first-use stalls met the selection rule." :
         "No repeated graphics stalls met the selection rule.");
     const selected = ranks.slice(0, limit);
+    if (lists) {
+        const routed = selected.map(row => ({
+            ...row,
+            key: commands.get(row.key) === 2 ? "a" + row.key.slice(1) : row.key,
+        }));
+        const computeLists = routed.filter(r => r.key[0] === "a").length;
+        if (!computeLists) throw new Error("No recurring compute-list stall within the selected limit.");
+        return {
+            sessions: runs.length, observed: seen.size, recurring: ranks.length, ambiguous,
+            computeLists, selected: routed,
+            control: "first:" + selected.map(r => r.key).join(","),
+            value: "lists:" + routed.map(r => r.key).join(","),
+        };
+    }
     return {
         sessions: runs.length, observed: seen.size, recurring: ranks.length, selected,
         value: (first ? "first:" : "keys:") + selected.map(r => r.key).join(","),

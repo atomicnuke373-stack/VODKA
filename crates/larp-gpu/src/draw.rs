@@ -10818,6 +10818,7 @@ impl State {
                         bind,
                         variant,
                         kind = if compute { "compute" } else { "graphics" },
+                        command_list = if list.compute { "compute" } else { "direct" },
                         prewarmed = trace.prewarmed && !variant,
                         list = list_id,
                         pso = format_args!("{:p}", if compute { p.pso.as_raw() } else { pso.as_raw() }),
