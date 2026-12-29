@@ -48,8 +48,11 @@ namespace VodkaPatch
             string runtime = Path.Combine(dir, pair.Members[0].Name);
             string launcher = Path.Combine(dir, pair.Members[1].Name);
             string saved = Path.Combine(dir, Engine.Backup, pair.Members[0].Name + ".original");
+            string earlier = Path.Combine(dir, "VODKA rollback 0.9.2");
+            string earlierFile = Path.Combine(earlier, "vodka.exe.original");
             var marker = new[] {".vodka-wizard-fixture", "launcher-config.json", "bindings.ini", "save.dat", "cache.bin", "mods.txt", "Uninstall.exe"};
             Action check = () => Verify(marker.All(k => File.ReadAllText(Path.Combine(dir, k)) == "preserve " + k)
+                && File.ReadAllText(earlierFile) == "previous backup"
                 && !Directory.EnumerateFiles(dir, "*.tmp", SearchOption.AllDirectories).Any(), "unrelated files and cleanup");
             Action<int> ignore = n => {};
             Action update = () => engine.Run(State.Original, true, ignore);
@@ -62,6 +65,9 @@ namespace VodkaPatch
                 Verify(Helper.Run(new[] { "--update", "." }) == 20, "relative path rejected");
                 Verify(Wizard(args[2], dir, "--update", dir) == 20, "unmarked directory rejected");
                 foreach (var k in marker) File.WriteAllText(Path.Combine(dir, k), "preserve " + k);
+                Verify(Engine.Backup == "VODKA rollback 0.9.3", "separate recovery folder");
+                Directory.CreateDirectory(earlier);
+                File.WriteAllText(earlierFile, "previous backup");
                 Fails(() => engine.Inspect(), "missing pair");
                 foreach (var k in pair.Members) File.Copy(Path.Combine(args[0], k.Name), Path.Combine(dir, k.Name));
                 Verify(engine.Inspect() == State.Original, "source");
@@ -94,7 +100,7 @@ namespace VodkaPatch
                     Verify(File.ReadAllBytes(Path.Combine(dir, Engine.Backup, item.Name + ".original")).SequenceEqual(
                         File.ReadAllBytes(Path.Combine(args[0], item.Name))), "exact rollback bytes");
                 }
-                Verify(FileVersionInfo.GetVersionInfo(launcher).ProductVersion == "0.9.3", "version");
+                Verify(FileVersionInfo.GetVersionInfo(launcher).ProductVersion == "0.9.4", "version");
                 check();
                 Fails(update, "stale update confirmation");
                 File.WriteAllBytes(saved, broken);
@@ -182,6 +188,8 @@ namespace VodkaPatch
                 // Only our own fixture. Unknown files intentionally prevent directory removal.
                 foreach (var name in marker.Concat(new[] { "vodka.exe", "vodka-launcher.exe", ".vodka-install.lock" }))
                     File.Delete(Path.Combine(dir, name));
+                File.Delete(earlierFile);
+                if (Directory.Exists(earlier)) Directory.Delete(earlier, false);
                 var originals = Path.Combine(dir, Engine.Backup);
                 if (Directory.Exists(originals))
                 {

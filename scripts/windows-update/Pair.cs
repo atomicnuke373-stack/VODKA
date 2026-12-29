@@ -35,7 +35,7 @@ namespace VodkaPatch
         internal byte[] Upgrade(byte[] old)
         {
             if (old.Length != OldLength || Delta.Hash(old) != OldHash)
-                throw new InvalidDataException("This update needs the original VODKA 0.9.2 files.");
+                throw new InvalidDataException("This update needs the original VODKA 0.9.3 files.");
             byte[] updated = Delta.Apply(old, patch, NewLength);
             if (Delta.Hash(updated) != NewHash)
                 throw new InvalidDataException("The reconstructed file failed verification.");

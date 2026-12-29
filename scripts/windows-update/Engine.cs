@@ -11,7 +11,7 @@ namespace VodkaPatch
 
     internal sealed class Engine
     {
-        internal const string Backup = "VODKA rollback 0.9.2";
+        internal const string Backup = "VODKA rollback 0.9.3";
         private readonly string root;
         private readonly Pair pair;
         private readonly string backup;
@@ -44,7 +44,7 @@ namespace VodkaPatch
         {
             for (var dir = new DirectoryInfo(root); dir != null; dir = dir.Parent)
                 if (!Present(dir.FullName, true))
-                    throw new DirectoryNotFoundException("Select an existing VODKA 0.9.2 folder.");
+                    throw new DirectoryNotFoundException("Select an existing VODKA 0.9.3 folder.");
             Present(backup, true);
             Present(lease, false);
         }
@@ -55,7 +55,7 @@ namespace VodkaPatch
             using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 if (f.Length != item.OldLength && f.Length != item.NewLength)
-                    throw new InvalidDataException("Unexpected file size for " + item.Name + ". Keep the original VODKA 0.9.2 pair together.");
+                    throw new InvalidDataException("Unexpected file size for " + item.Name + ". Keep the original VODKA 0.9.3 pair together.");
                 using (var reader = new BinaryReader(f))
                 {
                     byte[] bytes = reader.ReadBytes(checked((int)f.Length));

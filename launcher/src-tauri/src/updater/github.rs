@@ -461,6 +461,29 @@ mod tests {
     }
     const NAME: &str = ASSET_NAME;
     #[test]
+    fn installed_preview_requires_a_stable_windows_zip_even_with_a_wizard() {
+        let mut feed = [
+            release("v0.9.3", NAME),
+            release("v0.9.4", "VODKA-0.9.3-to-0.9.4.exe"),
+        ];
+        feed[0].prerelease = true;
+        feed[1].prerelease = true;
+        assert!(choose(&feed, "0.9.3").unwrap().is_none());
+        feed[1].prerelease = false;
+        assert!(choose(&feed, "0.9.3").is_err());
+        feed[1].assets.push(asset(NAME, &[1; 4096]));
+        feed[1].prerelease = true;
+        assert!(choose(&feed, "0.9.3").unwrap().is_none());
+        feed[1].prerelease = false;
+        let selected = choose(&feed, "0.9.3").unwrap().unwrap();
+        assert_eq!(selected.1.name, NAME);
+        let info = metadata_for("0.9.3", Some(selected)).unwrap();
+        assert!(info.update_available);
+        assert_eq!(info.latest_version, "0.9.4");
+        assert!(choose(&feed, "0.9.4").unwrap().is_none());
+    }
+
+    #[test]
     fn select_highest_real_upgrade_for_current_version_only() {
         let mut set = vec![
             release("v0.9.7", "VODKA-0.9.6-to-0.9.7.exe"),
@@ -647,14 +670,16 @@ mod tests {
         let mut r = release(&tag, NAME);
         r.assets[0] = asset(NAME, &bytes);
         let mut staged = stage(
-            "0.9.2",
+            FIRST_RELEASE,
             archive(&r).unwrap().unwrap(),
             &bytes[..],
             |_, _| {},
         )
         .unwrap();
         assert!(staged.info.update_available);
-        assert!(staged.prepare("0.9.2", false).is_err());
+        assert_eq!(staged.info.current_version, FIRST_RELEASE);
+        assert_eq!(staged.info.latest_version, CURRENT_VERSION);
+        assert!(staged.prepare(FIRST_RELEASE, false).is_err());
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let launcher = root.join("vodka-launcher.exe");
@@ -728,7 +753,7 @@ mod tests {
         let local = std::fs::read(std::env::var_os("VODKA_TEST_UPDATE_ZIP").unwrap()).unwrap();
         assert_eq!(format!("{:x}", Sha256::digest(&local)), candidate.2);
         let response = asset_bytes(&client, candidate.1.id).unwrap();
-        let mut staged = stage("0.9.2", candidate, response, |_, _| {}).unwrap();
+        let mut staged = stage(FIRST_RELEASE, candidate, response, |_, _| {}).unwrap();
         let checked = staged.prepare(CURRENT_VERSION, false).unwrap();
         assert_eq!(checked.info.latest_version, CURRENT_VERSION);
         assert!(!checked.shaders.is_empty());

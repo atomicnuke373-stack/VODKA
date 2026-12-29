@@ -26,15 +26,41 @@ The normal Windows release build uses the `continuation` feature. The developer 
 
 See the [pipeline comparison](development/continuation-map.md) for the controlled experiment and [portable build guide](development/local-preview.md) for an isolated package. A local package is unsuitable for the stable update channel. Retain the verified update checks and version policy for any future stable build.
 
-## Reproduce the 0.9.2 to 0.9.3 migration wizard
+## Build the 0.9.3 to 0.9.4 update wizard
 
-Start with the supported, unchanged Windows 0.9.2 package and a verified 0.9.3 release. Use a separate output directory. Keep the original and target files available throughout. Supply the full matching build stamp and both SHA-256 values from the reviewed release inventory.
+The preview branch contains wizard source only. The [previous wizard source](https://github.com/atomicnuke373-stack/VODKA/tree/v0.9.3/scripts/windows-update) stays with the 0.9.3 release. Use a clean checkout and keep all outputs in a new private folder outside any installation.
+
+The builder needs two Windows ZIPs. Players only need the finished update EXE for this route.
+
+1. Use the original [0.9.3 Windows ZIP](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.3/vodka-win64.zip). The builder pins the 27,690,955-byte archive to SHA-256 `9cd6972e179df46c66efd991f93a2c70c234298c06d9c48804317a13bd427f99`. A source ZIP or an installed folder cannot stand in for it.
+2. Build the 0.9.4 Windows ZIP with the release process above. Keep the matching build ID, archive digest and both executable digests from independent verification. Do not use a portable local build.
+3. Run the input checks and isolated update tests. Use a new output folder for each run.
 
 ```powershell
-.\scripts\windows-update\Build-Update.ps1 -Original $oldFolder -Target $releaseFolder -BuildId $targetBuildId -Output $newFolder -EngineSHA256 $verifiedEngine -LauncherSHA256 $verifiedLauncher
+$inputs = @{
+    OriginalZip = $original093
+    TargetZip   = $candidate094
+    BuildId     = $targetBuildId
+}
+.\scripts\windows-update\Build-Update.ps1 @inputs -Output $testFolder -Preview
 ```
 
-This builds the patch helper and the original VODKA setup wizard in update-only mode. The build creates and verifies two deltas, then tests the compiled wizard in a disposable folder. It also checks interrupted updates, rollback, wrong inputs and locked files. A local developer can pass `-Preview` in place of the verified hashes to produce a test-only artifact. Keep intermediate build files private. Publish the final updater, `vodka-win64.zip` and `SHA256SUMS.txt` with the corresponding source, including these build scripts, at the exact release tag.
+`PreviewOnly.exe` accepts only the silent, marked test fixture. After reviewing the candidate hashes and passing the release checks, build the interactive wizard from the same inputs.
+
+```powershell
+$verified = @{
+    TargetZipSHA256 = $verifiedArchive
+    EngineSHA256    = $verifiedEngine
+    LauncherSHA256  = $verifiedLauncher
+}
+.\scripts\windows-update\Build-Update.ps1 @inputs @verified -Output $releaseFolder
+```
+
+The builder compares the inventories and all 184 shader files. Only the two programs and the top-level README and changelog may differ. The wizard changes just the programs, so installed documentation stays as it was. Any other change requires a new packaging review. The delta builder reconstructs each target and checks it byte for byte. It rejects a wizard as large as the target ZIP.
+
+The shared setup UI uses a separate `VODKA rollback 0.9.3` folder. The tests exercise interrupted updates, locked files, recovery, rollback and preservation of the earlier 0.9.2 backup. Inspect the interactive UI separately on a disposable installation. Retain the prior wizard for restoring the older pair. Never publish the build directory, local fixtures or a test-only wizard.
+
+The intended Windows assets are `VODKA-0.9.3-to-0.9.4.exe`, `vodka-win64.zip` and `SHA256SUMS.txt` with their matching tagged source. After building, verify each final asset digest and include both file hashes in the release checksums. The updater EXE and the launcher ZIP are separate distribution routes.
 
 ## In-app release format
 

@@ -6,6 +6,7 @@
 - Restored first-use protection when the scratch command list fails after a pipeline bind.
 - Added an offline [stall analysis tool](scripts/pipeline-stalls.mjs), tests and [comparison instructions](docs/development/continuation-map.md). The tool never uploads logs.
 - Restored the portable preview guides needed by the existing packaging checks. No new game runtime or graphics setting is required.
+- Updated the Windows patch builder for 0.9.3 to 0.9.4. It checks the original ZIP against the public release digest, checks support files and preserves the prior rollback folder. Added tests for the launcher feed and wizard inputs.
 
 This is a source preview. Windows build, visual checks and performance verification remain outstanding.
 

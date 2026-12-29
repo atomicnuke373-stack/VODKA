@@ -18,33 +18,49 @@ namespace VodkaPatch
                 .Cast<Match>().Select(m => m.Groups[1].Value).Distinct().Single();
         }
 
-        // The installed 0.9.2 pair is bound to byte identity, independently of its version text.
-        private static readonly string[] Hashes = {
-            "286FD48DE30C2EE1638CFD88CF37002E3E44A0B69317090CFB2F46845283426D",
-            "8494B6703596CBD0FC3E9E8FF5F7E90700C17421B4F497BA488239847042328A"
-        };
-        private static readonly string[] Names = { "vodka.exe", "vodka-launcher.exe" };
+        private static readonly string[] Names = UpdateInputs.Programs;
 
         private static void Main(string[] args)
         {
-            if (args.Length != 4) throw new ArgumentException("Expected 0.9.2 folder, target folder, output folder and target build ID.");
-            string from = args[0], to = args[1], output = args[2], build = args[3];
-            if (!Regex.IsMatch(build, @"\A[0-9a-f]{12}-\d{14}\z"))
+            bool preview = args.Length == 5 && args[4] == "preview";
+            if (!preview && (args.Length != 7 || args.Skip(4).Any(s => !Regex.IsMatch(s, @"\A[0-9a-fA-F]{64}\z"))))
+                throw new ArgumentException("Expected both ZIPs, staging folder, build ID and either preview or all three target hashes.");
+            string output = args[2], build = args[3];
+            if (!Regex.IsMatch(build, @"\A[0-9a-f]{12}-[0-9]{14}\z"))
                 throw new ArgumentException("Expected a specific target build ID.");
-            if (FileVersionInfo.GetVersionInfo(Path.Combine(from, Names[1])).ProductVersion != "0.9.2" ||
-                FileVersionInfo.GetVersionInfo(Path.Combine(to, Names[1])).ProductVersion != "0.9.3")
+
+            string from = Path.Combine(output, "source-0.9.3"), to = Path.Combine(output, "target-0.9.4");
+            string[] hashes = UpdateInputs.Prepare(args[0], args[1], from, to, args[4]);
+            if (FileVersionInfo.GetVersionInfo(Path.Combine(from, Names[1])).ProductVersion != "0.9.3" ||
+                FileVersionInfo.GetVersionInfo(Path.Combine(to, Names[1])).ProductVersion != "0.9.4")
                 throw new InvalidDataException("Launcher versions do not match the requested update.");
-            var payload = new List<string> { build };
+
+            // Verify both pairs completely before writing either delta.
+            var sources = new byte[Names.Length][];
+            var targets = new byte[Names.Length][];
             string oldBuild = null;
             for (int i = 0; i < Names.Length; ++i)
             {
-                string name = Names[i];
-                byte[] source = File.ReadAllBytes(Path.Combine(from, name));
-                if (Delta.Hash(source) != Hashes[i]) throw new InvalidDataException("Unrecognized 0.9.2 file " + name);
-                byte[] target = File.ReadAllBytes(Path.Combine(to, name));
-                if (i == 0) oldBuild = Identity(source);
-                if (Identity(source) != oldBuild || Identity(target) != build || build == oldBuild)
+                sources[i] = File.ReadAllBytes(Path.Combine(from, Names[i]));
+                targets[i] = File.ReadAllBytes(Path.Combine(to, Names[i]));
+                if (Delta.Hash(sources[i]) != hashes[i] || Delta.Hash(targets[i]) != hashes[i + 2])
+                    throw new InvalidDataException("A staged executable changed.");
+                if (!preview && !String.Equals(args[5 + i], hashes[i + 2], StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Release hash mismatch for " + Names[i]);
+                string sourceId = Identity(sources[i]);
+                if (i == 0) oldBuild = sourceId;
+                if (sourceId != oldBuild || Identity(targets[i]) != build || build == oldBuild)
                     throw new InvalidDataException("Mismatched executable build IDs.");
+            }
+            string launcher = Encoding.ASCII.GetString(targets[1]);
+            if (launcher.Contains("local.1") && launcher.Contains("Local preview builds have no update channel"))
+                throw new InvalidDataException("Rebuild the launcher without VODKA_LOCAL_PREVIEW.");
+
+            var payload = new List<string> { build };
+            for (int i = 0; i < Names.Length; ++i)
+            {
+                string name = Names[i];
+                byte[] source = sources[i], target = targets[i];
                 byte[] patch = null;
                 // SDK SET_EXECUTABLES_1 and RAW_ONLY. Select by actual size after decoding both.
                 foreach (long kind in new long[] { 15, 1 })
@@ -60,7 +76,7 @@ namespace VodkaPatch
                 if (patch.Length >= target.Length) throw new InvalidDataException("Delta is larger than the executable.");
                 using (var f = new FileStream(Path.Combine(output, name + ".delta"), FileMode.CreateNew))
                     f.Write(patch, 0, patch.Length);
-                payload.Add(String.Join(" ", name, source.Length, Hashes[i], target.Length, Delta.Hash(target),
+                payload.Add(String.Join(" ", name, source.Length, hashes[i], target.Length, hashes[i + 2],
                     patch.Length, Delta.Hash(patch)));
             }
             using (var file = new FileStream(Path.Combine(output, "pair.txt"), FileMode.CreateNew))

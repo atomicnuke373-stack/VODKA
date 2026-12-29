@@ -57,7 +57,7 @@ ShowUnInstDetails show
   VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
   VIAddVersionKey /LANG=1033 "LegalCopyright" "VODKA contributors, GPL-3.0-or-later"
   !define MUI_WELCOMEPAGE_TITLE "Update ${APP_NAME} to ${VERSION}"
-  !define MUI_WELCOMEPAGE_TEXT "Close the game and launcher first.$\r$\n$\r$\nSelect your existing VODKA 0.9.2 folder. This wizard updates the launcher and engine together. Your settings, saves and shader cache stay in place.$\r$\n$\r$\nRun this wizard again to restore 0.9.2 from your backup."
+  !define MUI_WELCOMEPAGE_TEXT "Close the game and launcher first.$\r$\n$\r$\nSelect your existing VODKA 0.9.3 folder. This wizard updates the launcher and engine together. Your settings, saves and shader cache stay in place.$\r$\n$\r$\nRun this wizard again to restore 0.9.3 from your backup."
   !define MUI_FINISHPAGE_TITLE "VODKA is ready"
   !define MUI_FINISHPAGE_TEXT "The launcher and engine passed verification. You can use your existing VODKA shortcut."
 !else
@@ -72,7 +72,7 @@ ShowUnInstDetails show
 !ifdef HELPER
   !define MUI_PAGE_HEADER_TEXT "Choose the VODKA folder"
   !define MUI_PAGE_HEADER_SUBTEXT "Select the folder containing your existing launcher and engine."
-  !define MUI_DIRECTORYPAGE_TEXT_TOP "Choose the VODKA installation to update. If this version is already installed, you can choose to restore 0.9.2."
+  !define MUI_DIRECTORYPAGE_TEXT_TOP "Choose the VODKA installation to update. If this version is already installed, you can choose to restore 0.9.3."
   !define MUI_PAGE_CUSTOMFUNCTION_LEAVE InspectPair
   !define MUI_DIRECTORYPAGE_VERIFYONLEAVE
   InstallButtonText "Continue"

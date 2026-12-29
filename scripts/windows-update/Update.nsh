@@ -9,7 +9,12 @@ Var fixture
 Function .onInit
   ; No unattended updates of an installation. Silent checks run only in
   ; the explicit disposable directory supplied by the build tests.
-  IfSilent 0 prepare
+  !ifdef PREVIEW_ONLY
+    ; An unverified test build cannot open the interactive installation flow.
+    IfSilent 0 reject
+  !else
+    IfSilent 0 prepare
+  !endif
     ReadEnvStr $fixture "VODKA_WIZARD_FIXTURE"
     StrCmp $fixture "" reject
     StrCmp $fixture $INSTDIR 0 reject
@@ -26,7 +31,7 @@ FunctionEnd
 Function ExplainError
   StrCpy $detail "VODKA could not verify this update. Keep the rollback folder and try the update again."
   ${If} $result == 10
-    StrCpy $detail "Select the supported VODKA 0.9.2 folder with its original files. If recovering, keep the rollback folder intact."
+    StrCpy $detail "Select the supported VODKA 0.9.3 folder with its original files. If recovering, keep the rollback folder intact."
   ${ElseIf} $result == 11
     StrCpy $detail "Close the game and launcher, check free space and folder permissions, then try again. Keep the rollback folder."
   ${ElseIf} $result == 21
@@ -45,12 +50,12 @@ Function InspectPair
   ${ElseIf} $result == 32
     StrCpy $action "--resume"
   ${ElseIf} $result == 31
-    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "VODKA ${VERSION} is already installed. Restore the original launcher and engine to 0.9.2?" IDYES restore
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "VODKA ${VERSION} is already installed. Restore the original launcher and engine to 0.9.3?" IDYES restore
     Abort
     restore:
     StrCpy $action "--restore"
   ${ElseIf} $result == 33
-    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "An update stopped before it finished. Restore the verified 0.9.2 files before trying again?" IDYES recover
+    MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "An update stopped before it finished. Restore the verified 0.9.3 files before trying again?" IDYES recover
     Abort
     recover:
     StrCpy $action "--recover"
@@ -83,7 +88,7 @@ Section "Update"
   verified:
     ${If} $action == "--restore"
     ${OrIf} $action == "--recover"
-      StrCpy $0 "0.9.2"
+      StrCpy $0 "0.9.3"
     ${Else}
       StrCpy $0 "${VERSION}"
     ${EndIf}

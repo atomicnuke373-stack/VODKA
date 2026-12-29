@@ -4,12 +4,12 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 
-[assembly: AssemblyTitle("VODKA 0.9.3 Update")]
+[assembly: AssemblyTitle("VODKA 0.9.4 Update")]
 [assembly: AssemblyProduct("VODKA")]
-[assembly: AssemblyDescription("Update an existing 0.9.2 installation or restore its original files.")]
-[assembly: AssemblyVersion("0.9.3.0")]
-[assembly: AssemblyFileVersion("0.9.3.0")]
-[assembly: AssemblyInformationalVersion("0.9.3")]
+[assembly: AssemblyDescription("Update an existing 0.9.3 installation or restore its original files.")]
+[assembly: AssemblyVersion("0.9.4.0")]
+[assembly: AssemblyFileVersion("0.9.4.0")]
+[assembly: AssemblyInformationalVersion("0.9.4")]
 [assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace VodkaPatch

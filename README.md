@@ -8,6 +8,8 @@ A new option lets developers warm only graphics pipelines that stalled in severa
 
 This is an independent continuation of skuza's VODKA 0.9.2. The experiment has no verified FPS gain or gameplay results on this revision. It does not include a Microsoft shader database.
 
+The [Windows update builder](docs/build-windows.md#build-the-093-to-094-update-wizard) now targets the original 0.9.3 launcher and engine. Its source includes a separate rollback folder and checks for changed support files. The launcher will only offer a verified Windows ZIP from a stable release.
+
 ## Updating an existing 0.9.2 installation to 0.9.3
 
 The original 0.9.2 launcher checks the previous update service. Run the VODKA update wizard once to switch to this GitHub channel.
