@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { report, CaptureError } from "../lib/presentmon.mjs";
+import { report, reportWithBinds, CaptureError } from "../lib/presentmon.mjs";
 
 // Synthetic rows only, with an absolute tick large enough to lose counter
 // precision if the parser were to convert each timestamp to a JS number.
@@ -154,4 +154,157 @@ test("budget comparisons preserve exact means and printed boundaries", () => {
     const raw = capture(sample, { raw: true }).replace("18446744070000000000", "18446744073709551616");
     assert.throws(() => report(raw, 10000000), error =>
         error instanceof CaptureError && error.message.includes("QPC counter out of range"));
+});
+
+// Simulate one process on a ten MHz clock, beyond Number's integer range.
+const epoch = 901234567890123456n;
+const offset = ms => epoch + BigInt(Math.round(ms * 10000));
+const windowLine = body => "INFO larp_gpu::trial_counts::bind_windows: VODKA bind window v1 " + body + "\r\n";
+const startLine = windowLine("open origin=" + offset(-40) + " pid=98765 hz=10000000 limit=500");
+function eventLine(n, start, enter, leave, stop, attrs = {}) {
+    const { kind = "graphics", phase = "first", variant = false, primed = false, guard = "none" } = attrs;
+    return windowLine("event origin=" + offset(-40) + " n=" + n + " start=" + offset(start) +
+        " enter=" + offset(enter) + " leave=" + offset(leave) + " stop=" + offset(stop) +
+        " kind=" + kind + " class=" + phase + " variant=" + variant + " primed=" + primed +
+        " guard=" + guard + " us=" + Math.max(500, Math.ceil((stop - start) * 1000)));
+}
+const playLine = (n, t = 250) => windowLine("play origin=" + offset(-40) + " end=" + offset(t) + " events=" + n);
+const fixtureCSV = (legacy = false) => capture(sample, { legacy, raw: true }).replace(/1844674407\d{10}/g,
+    s => String(epoch + BigInt(s) - 18446744070000000000n));
+const windows = [
+    eventLine(1, 7, 8, 15, 16, { primed: true }),
+    eventLine(2, 11, 14, 19, 20, { kind: "compute", phase: "repeat", guard: "busy_done" }),
+    eventLine(3, 54, 55, 56, 58, { phase: "concurrent_first", variant: true }),
+];
+const fixtureLog = startLine + windows[1] + windows[0] + windows[2] + playLine(3);
+
+test("raw frame starts align both metrics formats and count simultaneous calls once", () => {
+    for (const legacy of [false, true]) {
+        const z = reportWithBinds(fixtureCSV(legacy), fixtureLog);
+        assert.equal(z.diagnosticOnly, true);
+        assert.equal(z.hardwareVerified, false);
+        assert.equal(z.scored, false);
+        assert.equal(z.omittedFinalRow, true);
+        assert.equal(z.all.frames, 5);
+        assert.equal(z.all.affected, 4);
+        assert.equal(z.all.elapsedMs, 145);
+        assert.equal(z.all.overlapMs, 17);
+        assert.equal(z.all.simultaneousMs, 5);
+        assert.equal(z.all.insideApiMs, 12);
+        assert.equal(z.all.outsideAllApisMs, 5);
+        assert.equal(z.all.contendedBeforeApiMs, 3);
+        assert.equal(z.all.computeApiMs, 5);
+        assert.equal(z.all.unprimedBaseFirstMs, 0);
+        assert.equal(z.all.variantApiMs, 1);
+        assert.equal(z.late45.frames, 3);
+        assert.equal(z.late60.frames, 4);
+        assert.equal(z.late60.withoutObservedBind, 1);
+        assert.equal(z.late60.stillLateRemovingApi, 3);
+        assert.equal(z.late60.stillLateRemovingAllOverlap, 3);
+        assert.equal(z.worst.csvRow, 6);
+        assert.equal(z.worst.overlapMs, 0);
+        assert.equal(z.slowestOnePercent.frames, 1);
+        assert.deepEqual(z.calls, { total: 3, first: 1, repeat: 1, concurrent: 1,
+            compute: 1, variants: 1, prewarmed: 1, contended: 1 });
+        assert.doesNotMatch(JSON.stringify(z), /private|98765|123456789ABCDEF0|90123456|origin=|tick=/i);
+    }
+});
+
+test("edge contacts retain tick uncertainty and clip both ends of the capture", () => {
+    const csv = fixtureCSV();
+    const log = startLine + eventLine(1, -2, -1, 1, 2) + eventLine(2, 144, 145, 146, 147) + playLine(2);
+    const z = reportWithBinds(csv, log);
+    assert.equal(z.all.overlapMs, 3);
+    assert.equal(z.all.insideApiMs, 1);
+    assert.equal(z.all.lowerMs, 2.9998);
+    assert.equal(z.all.upperMs, 3.0002);
+    assert.equal(z.worst.overlapMs, 1);
+    assert.equal(z.all.unprimedBaseFirstMs, 1);
+    const touch = reportWithBinds(csv, startLine + eventLine(1, 8, 9, 10, 10) + playLine(1));
+    assert.equal(touch.late60.affected, 0);
+    assert.equal(touch.late60.uncertain, 1);
+    assert.equal(touch.late60.upperMs, 0.0001);
+    assert.equal(touch.late60.withoutObservedBind, 3);
+    const empty = reportWithBinds(csv, startLine + playLine(0));
+    assert.equal(empty.calls.total, 0);
+    assert.equal(empty.late60.withoutObservedBind, 4);
+});
+
+test("a missing counter stamp or damaged sequence rejects the complete trace", () => {
+    const csv = fixtureCSV();
+    for (const log of [
+        "", "other\n", fixtureLog.slice(0, -2), fixtureLog + "\0\n", startLine,
+        startLine + startLine + playLine(0), startLine + playLine(1),
+        windows[0] + startLine + playLine(1),
+        startLine + windows[1] + playLine(1), startLine + windows[0] + windows[0] + playLine(2),
+        startLine + windows[0] + playLine(0), startLine + playLine(0, 145),
+        fixtureLog + playLine(2, 255), fixtureLog + playLine(3, 234),
+        fixtureLog.replace(" n=1 ", " n=01 "), fixtureLog.replace(" n=2 ", " n=65537 "),
+        fixtureLog.replace("enter=" + offset(14), "enter=0"),
+        fixtureLog.replace("start=" + offset(7), "start=" + offset(9)),
+        fixtureLog.replace("leave=" + offset(15), "leave=" + offset(18)),
+        fixtureLog.replace("leave=" + offset(15), "leave=" + offset(7)),
+        fixtureLog.replace("primed=true", "primed=1"), fixtureLog.replace("guard=none", "guard=bad"),
+        fixtureLog.replace("variant=false primed=true", "variant=true primed=true"),
+        fixtureLog.replace("us=9000", "us=500"), fixtureLog.replace("us=9000", "us=499"),
+        fixtureLog.replace("window v1", "window v3"), fixtureLog.replace("INFO ", "WARN "),
+        fixtureLog.replace("INFO ", "INFO private "), fixtureLog.replace("trial_counts", "other"),
+        fixtureLog.replace("pid=98765", "pid=98764"), fixtureLog.replace("hz=10000000", "hz=1000"),
+        fixtureLog.replace("origin=" + offset(-40), "origin=" + offset(-30)),
+        fixtureLog.replace("limit=500", "limit=9223372036854775808"),
+        fixtureLog.replace("start=", "start=0 start="), fixtureLog.replace(" pid=", " file=private pid="),
+        fixtureLog.replace("hz=10000000", "hz=10000000" + "0".repeat(1001)),
+    ]) {
+        assert.throws(() => reportWithBinds(csv, log), e =>
+            e instanceof CaptureError && !/private|9876|123456789ABCDEF0|90123456|origin=|tick=/i.test(e.message));
+    }
+});
+
+test("a trace cannot substitute a translated clock, generated frame or other swap chain", () => {
+    for (const csv of [capture(sample), capture(sample, { legacy: true }),
+        fixtureCSV().replace("Application,", "Other,"),
+        fixtureCSV().replace(",Application,", ",Repeated,"),
+        fixtureCSV().replace("ABCDEF0", "ABCDEF1"),
+        fixtureCSV().replace(String(offset(0)), String(offset(0.25))),
+        fixtureCSV().replaceAll("98765", "98766"),
+    ]) assert.throws(() => reportWithBinds(csv, fixtureLog), CaptureError);
+    const colored = fixtureLog.replaceAll("INFO ", "\x1b[32mINFO\x1b[0m ");
+    assert.deepEqual(reportWithBinds(fixtureCSV(), colored), reportWithBinds(fixtureCSV(), fixtureLog));
+});
+
+test("independent tick bitmap agrees with nested and reordered concurrent calls", () => {
+    const csv = fixtureCSV();
+    let seed = 3497;
+    const draw = m => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % m);
+    // Exhaustively mark every tenth millisecond. The reader gets no grid hints.
+    for (let trial = 0; trial < 32; trial++) {
+        const outer = new Uint8Array(1450), api = new Uint8Array(1450);
+        let lines = "";
+        for (let n = 1; n <= 64; n++) {
+            const start = draw(1600) - 50;
+            const enter = start + draw(20);
+            const leave = enter + draw(30);
+            const stop = leave + draw(8);
+            lines = eventLine(n, start / 10, enter / 10, leave / 10, stop / 10) + lines;
+            for (let i = Math.max(0, start); i < Math.min(stop, 1450); i++) outer[i]++;
+            for (let i = Math.max(0, enter); i < Math.min(leave, 1450); i++) api[i]++;
+        }
+        const z = reportWithBinds(csv, startLine + lines + playLine(64));
+        for (const [group, from] of [[z.all, 0], [z.late60, 100], [z.late45, 300], [z.worst, 950]]) {
+            assert.equal(group.overlapMs, outer.slice(from).filter(Boolean).length / 10);
+            assert.equal(group.simultaneousMs, outer.slice(from).filter(x => x > 1).length / 10);
+            assert.equal(group.insideApiMs, api.slice(from).filter(Boolean).length / 10);
+        }
+    }
+});
+
+test("a logger loss notice invalidates even a contiguous empty timeline", () => {
+    const csv = fixtureCSV();
+    const lost = "[logging: dropped 2 events while output was slow]\n";
+    const empty = startLine + playLine(0, 147);
+    for (const log of [empty + lost, lost + fixtureLog, startLine + lost + playLine(0),
+        fixtureLog + lost, fixtureLog + lost.replace("2", "1").replace("\n", "\r\n")]) {
+        assert.throws(() => reportWithBinds(csv, log), e =>
+            e instanceof CaptureError && e.message === "The logger dropped events. Repeat the diagnostic.");
+    }
 });

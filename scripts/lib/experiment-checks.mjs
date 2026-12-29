@@ -279,6 +279,12 @@ const nodeSuites = [
         "same interval on either side of 60 Hz is visible without display inference",
         "isolated hitches and a steady deficit need different repairs",
         "budget comparisons preserve exact means and printed boundaries",
+        "raw frame starts align both metrics formats and count simultaneous calls once",
+        "edge contacts retain tick uncertainty and clip both ends of the capture",
+        "a missing counter stamp or damaged sequence rejects the complete trace",
+        "a trace cannot substitute a translated clock, generated frame or other swap chain",
+        "independent tick bitmap agrees with nested and reordered concurrent calls",
+        "a logger loss notice invalidates even a contiguous empty timeline",
     ]],
     ["trial-report", [
         "separate unobserved work from fallback and actual work",
@@ -1693,6 +1699,10 @@ export function plan() {
         suite("Pipeline record diagnostics", gpu, "compiler-trials,diagnostics", pipelineDiagnostic),
         suite("Pipeline ownership WARP", gpu, "compiler-trials", [pipelineOwnershipWarp], pipelineOwnershipMarker),
         suite("Pipeline ownership WARP diagnostics", gpu, "compiler-trials,diagnostics", [pipelineOwnershipWarp], pipelineOwnershipMarker),
+        suite("Private bind clock", gpu, "compiler-trials,diagnostics", names("trial_counts::bind_windows::tests", [
+            "only_independent_unmodified_explicit_traces_have_a_clock",
+            "native_ticks_are_nondecreasing_and_stamps_are_inactive_without_a_start",
+        ])),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

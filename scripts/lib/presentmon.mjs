@@ -1,5 +1,7 @@
 // Offline PresentMon 2.6.1 diagnostics. Never echo process names, identifiers,
 // swap-chain addresses, absolute timestamps, file names or raw CSV rows.
+import { correlate } from "./bind-windows.mjs";
+
 const required = ["Application", "ProcessID", "SwapChainAddress", "FrameType"];
 const clocks = [
     "CPUStartQPC", "CPUStartQPCTime", "CPUStartQPCTimeInMs",
@@ -41,7 +43,7 @@ function schema(header, hz) {
     return { ids, raw, clock: clock[0], legacy, work, interval, display };
 }
 
-function read(csv, hz) {
+function read(csv, hz, raw = false) {
     check(typeof csv === "string" && csv.length <= 32 * 1024 * 1024, "Use a completed UTF-8 CSV up to 32 MiB.");
     // Bound the number of entries before allocating the array of lines.
     let count = 0;
@@ -53,6 +55,7 @@ function read(csv, hz) {
     if (lines.at(-1) === "") lines.pop();
     check(lines.length >= 3 && lines.length <= 100001, "Need 2 to 100000 consecutive frames.");
     const s = schema(lines[0], hz);
+    if (raw) check(s.raw, "A bind comparison requires raw CPUStartQPC ticks.");
     const seconds = s.clock === "CPUStartTimeInSeconds";
     const frames = [];
     let app, pid, chain, previous;
@@ -92,9 +95,9 @@ function read(csv, hz) {
                 "Gap, duplicate or clock mismatch. Check frequency and original row order.", row);
         }
         previous = now;
-        frames.push({ time, duration, cpuBusy, cpuWait, gpuBusy, gpuWait, tracked: gpuTime > 0, unseen });
+        frames.push({ tick: raw ? now : undefined, time, duration, cpuBusy, cpuWait, gpuBusy, gpuWait, tracked: gpuTime > 0, unseen });
     }
-    return { frames, profile: s.interval, displayField: s.display };
+    return { frames, profile: s.interval, displayField: s.display, pid };
 }
 
 const round = x => Math.round(x * 10000) / 10000;
@@ -170,6 +173,10 @@ function work(frames) {
         cpuBusy: summary(frames, "cpuBusy"), cpuWait: summary(frames, "cpuWait"),
         gpuBusy: summary(gpu, "gpuBusy"), gpuWait: summary(gpu, "gpuWait"),
     };
+}
+
+export function reportWithBinds(csv, log) {
+    return correlate(log, hz => read(csv, hz, true), message => { throw new CaptureError(message); });
 }
 
 export function report(csv, hz) {

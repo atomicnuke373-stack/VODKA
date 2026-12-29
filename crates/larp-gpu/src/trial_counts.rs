@@ -5,6 +5,9 @@
 use std::fmt::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) mod bind_windows;
+
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SERIAL: AtomicU64 = AtomicU64::new(0);
 
@@ -20,6 +23,8 @@ pub fn configure() {
         if std::env::var("VODKA_TEST_NATIVE_BANDS").as_deref() == Ok("1") {
             DETAIL_INVALID.0.store(1, Relaxed);
         }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        bind_windows::configure();
         ENABLED.store(true, Relaxed);
     }
 }
@@ -207,6 +212,7 @@ fn report(phase: &str) {
     if ENABLED.load(Relaxed) {
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         if phase == "play" {
+            bind_windows::checkpoint();
             let (choices, reduced, invalid) = crate::cardmem::detail::interim();
             DETAIL_CHOICES.0.store(choices, Relaxed);
             DETAIL_COARSER.add(u64::from(reduced));

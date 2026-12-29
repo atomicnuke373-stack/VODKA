@@ -10778,14 +10778,25 @@ impl State {
             if let Some(trace) = p.bind_trace.as_deref() {
                 // Keep the outer timer for contention. Time the API inside
                 // the first-bind guard so waiting cannot train a warm-up.
+                #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                let mut window = crate::trial_counts::bind_windows::Window::default();
                 let mut api_us = 0;
                 let mut wait = crate::pipeline::host::BindWait::default();
                 let timed = || {
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    window.begin();
                     api_us = first.run_traced(pso.as_raw() as usize, &mut wait, || {
+                        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                        window.enter();
                         let start = std::time::Instant::now();
                         set_pipeline();
-                        start.elapsed().as_micros() as u64
+                        let elapsed = start.elapsed().as_micros() as u64;
+                        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                        window.leave();
+                        elapsed
                     });
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    window.end();
                 };
                 let (bind, elapsed_us) = if compute {
                     trace.measure(timed)
@@ -10796,6 +10807,8 @@ impl State {
                     // The trace name and first-use classification belong to
                     // the base description. Do not train it from a variant.
                     let variant = !std::ptr::eq(pso, &p.pso);
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    window.publish(elapsed_us, compute, bind, variant, trace.prewarmed && !variant, wait.state);
                     tracing::info!(
                         elapsed_us,
                         api_us,

@@ -17,7 +17,7 @@ The first command only prints the plan and works on other platforms. The second 
 
 | Stage | Required result |
 | --- | --- |
-| Diagnostic tools | 19 pipeline tests, 7 PresentMon tests, 83 counter reader tests, 21 comparison plan tests and 5 verification tests |
+| Diagnostic tools | 19 pipeline tests, 13 PresentMon tests, 83 counter reader tests, 21 comparison plan tests and 5 verification tests |
 | Default | 47 GPU library tests and 41 streaming tests |
 | Continuation | 60 GPU library tests and 41 streaming tests |
 | Combined development build | 94 GPU library tests |
@@ -65,10 +65,11 @@ The first command only prints the plan and works on other platforms. The second 
 | Pipeline file reads and queue | 14 continuation controls and 28 tests in each trial build |
 | Disk to RAM storage | The 13 checks included in each streaming suite also run with diagnostics |
 | Pipeline ownership | Five new unit tests in each trial build, six existing controls repeated with diagnostics and a WARP test in each build |
+| Bind timing | Two clock and selection tests under trial diagnostics. The [offline overlap checks](frame-experiments.md#which-slow-pipeline-calls-overlap-a-late-frame) use synthetic data. |
 | WARP | Thirty-seven isolated runs. Verify the exact success message for each, including the texture upload, budget, layout, allocation and root signature comparisons in both trial builds. |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 2039 Rust test executions including repeated controls, 135 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 2041 Rust test executions including repeated controls, 141 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 

@@ -332,6 +332,25 @@ The calculation uses `MsBetweenAppStart` or `FrameTime` in milliseconds. It divi
 
 Reject mixed identities, missing swap-chain identification, gaps, unknown or generated frame labels and invalid metrics. Retain rows with a missing display measurement. The current format reports time **until** display, while the older format reports **duration** on screen. These can disagree. The [CSV writer](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/PresentMon/CsvOutput.cpp) may label an unclassified or repeated frame as an application frame. This report is diagnostic only. It cannot establish native rendering, physical scanout, visual parity or release readiness.
 
+### Which slow pipeline calls overlap a late frame?
+
+Run this check separately from timing and visual comparisons. Use the same native graphics path and a private Windows build with both `compiler-trials` and `diagnostics`, without `continuation` or joint overrides. Start a clean gameplay process with `LARP_NO_MODS=1`, `LARP_LOG_TRIAL_COUNTS=1` and `LARP_PSO_BIND_TRACE_US=500`. Keep the guard and prebind choices fixed. The diagnostic adds four clock readings to a traced switch. It does not change a pipeline selection, root signature, shader, disk cache or user setting.
+
+Use the [PresentMon console](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/README-ConsoleApplication.md) as above with **`--qpc_time`** for raw `CPUStartQPC` ticks. Stop the capture and allow another gameplay report to finish before closing the game normally. Keep one complete private log and its matching CSV local. A bind clock header contains the process ID, frequency, origin and threshold. These details identify the capture and must not be published.
+
+```powershell
+node scripts/presentmon.mjs --bind-windows diagnostic.log recording.csv
+```
+
+Use one process and one swap chain. The console accepts a completed CSV up to 32 MiB and a completed UTF-8 log up to 64 MiB with at most 65,536 timed events. The log needs a clock header, a contiguous set of unique event numbers and a play checkpoint beyond the last frame start. Parallel events can arrive out of order. A logger loss notice, missing records, malformed windows and mismatched clocks invalidate the report.
+
+The report compares adjacent frame starts. The last CSV row supplies the final boundary. In each group the reader counts a tick only once even if multiple workers were in the same interval. `simultaneousMs` is the part covered by multiple workers. `insideApiMs` includes the two readings around the existing driver timer. `contendedBeforeApiMs` covers the portion before the call when the guard reported contention. It includes other CPU work. First calls, repeats, compute work and variants can overlap. Never add these categories together.
+
+- Compare `unprimedBaseFirstMs` with `repeatApiMs` and `variantApiMs` on the slowest one percent. A concentration in unprimed first calls warrants checking the [first-use experiment](#first-use-of-unrelated-pipelines) in separate runs.
+- Check `late45` and `late60`. The reader uses the actual counter frequency for each boundary. The lower and upper totals contract or expand each observed window by [one tick at each edge](https://learn.microsoft.com/en-us/windows/win32/sysinfo/acquiring-high-resolution-time-stamps) for cross-thread ambiguity.
+- `stillLateRemovingAllOverlap` subtracts the expanded union of recorded windows, including waits. `stillLateRemovingApi` subtracts only the nominal union of API intervals. Both are hypothetical. Parallel CPU work, outstanding GPU work and intervals below the trace threshold can dominate these frames.
+- A clean report does not prove the timing log captured every bind or that a worker delayed presentation. Repeat with tracing and counters off for a performance claim. Compare frame-time tails and inspect separate matched images and motion recordings.
+
 ### Separate isolated hitches from sustained frame cost
 
 Read `budgetScenarios.fps45` and `budgetScenarios.fps60` separately. The original interval statistics always keep every row. The scenarios use the reported decimal values, preserve the frame count and change no renderer settings. They answer a narrow question. If selected slow intervals were shortened exactly to the target budget, would the average meet that target?
