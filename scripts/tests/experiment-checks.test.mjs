@@ -18,10 +18,15 @@ function complete(step) {
 
 test("all selectors are literal, bounded, isolated and checked", () => {
     const suites = plan().filter(step => step.kind === "rust");
-    assert.deepEqual(suites.map(s => s.expected.length), [47, 28, 60, 28, 94, 5, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 21, 21, 10, 18, 18, 11, 19, 19, 5, 12, 12, 1, 1, 10, 16, 16]);
+    assert.deepEqual(suites.map(s => s.expected.length), [47, 28, 60, 28, 94, 5, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 21, 21, 10, 18, 18, 11, 19, 19, 5, 12, 12, 1, 1, 10, 16, 16, 5, 5, 4, 4]);
     for (const step of suites) {
         const { args, expected, marker } = step;
-        assert.ok(args.includes("--lib") && args.includes("--locked") && args.includes("--exact"));
+        const app = expected.every(n => n.startsWith("evidence::tests::"));
+        assert.equal(args[args.indexOf("-p") + 1] === "larp", app);
+        assert.equal(args.includes("--lib"), !app);
+        assert.equal(args.includes("--bin"), app);
+        if (app) assert.equal(args[args.indexOf("--bin") + 1], "vodka");
+        assert.ok(args.includes("--locked") && args.includes("--exact"));
         assert.ok(args.includes("--test-threads=1"));
         assert.equal(args.includes("--ignored"), Boolean(marker));
         assert.equal(args.includes("--no-capture"), Boolean(marker));
@@ -87,7 +92,11 @@ test("all selectors are literal, bounded, isolated and checked", () => {
     assert.ok(suites[44].expected.every(n => !n.includes("::local::") && suites[45].expected.includes(n)));
     assert.deepEqual(suites[45].expected, suites[46].expected);
     assert.equal(suites[45].expected.filter(n => n.includes("::thin::local::")).length, 6);
-    for (const n of [10, 13, 15, 17, 24, 26, 28, 31, 34, 37, 40, 42, 45]) {
+    assert.deepEqual(suites[47].expected, suites[48].expected);
+    assert.equal(suites[47].expected.filter(n => n.startsWith("cardmem::detail::tests::")).length, 4);
+    assert.deepEqual(suites[49].expected, suites[50].expected);
+    assert.ok(suites[49].expected.every(n => n.startsWith("evidence::tests::")));
+    for (const n of [10, 13, 15, 17, 24, 26, 28, 31, 34, 37, 40, 42, 45, 47, 49]) {
         assert.ok(suites[n].args.includes("compiler-trials"));
         assert.ok(suites[n + 1].args.includes("compiler-trials,diagnostics"));
     }

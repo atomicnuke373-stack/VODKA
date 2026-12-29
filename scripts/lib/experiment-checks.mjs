@@ -335,6 +335,22 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const detailChecks = [
+    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    ...names("cardmem::detail::tests", [
+        "reductions_match_the_band_returned_after_saturation",
+        "pressure_that_recovers_before_the_next_sample_still_counts",
+        "inactive_hooks_overrides_and_simulated_limits_are_excluded",
+        "only_changes_between_samples_establish_coverage",
+    ]),
+];
+const detailPlay = names("evidence::tests", [
+    "ordinary_play_has_no_forced_fallback_and_rejects_incomplete_samples",
+    "texture_guard_marks_covered_runs_and_explains_rejections",
+    "missing_band_evidence_cannot_be_replaced_by_a_later_end",
+    "the_last_flush_cannot_create_texture_coverage",
+]);
+
 const queueBase = [
     ...names("list::thin::scheduler_tests", [
         "early_priority_and_largest_first_default_on_with_opt_out",
@@ -535,11 +551,12 @@ function suite(title, pkg, feature, expected, marker = "") {
         throw new Error("Invalid test selection for " + title);
     }
     if (marker && expected.length !== 1) throw new Error("Run each WARP test alone");
+    const target = pkg === "larp" ? ["--bin", "vodka"] : ["--lib"];
     const filters = ["--exact", "--format", "pretty", "--test-threads=1"];
     if (marker) filters.push("--ignored", "--no-capture");
     return {
         title, tool: "cargo", kind: "rust", expected: [...expected], marker,
-        args: ["test", ...cargo, "-p", pkg, "--lib", ...features(feature), "--", ...filters, ...expected],
+        args: ["test", ...cargo, "-p", pkg, ...target, ...features(feature), "--", ...filters, ...expected],
     };
 }
 
@@ -604,6 +621,10 @@ export function plan() {
         suite("List queue controls", gpu, "continuation", queueBase),
         suite("List queue search and ordering", gpu, "compiler-trials", queueChecks),
         suite("List queue diagnostics", gpu, "compiler-trials,diagnostics", queueChecks),
+        suite("Texture guard", gpu, "compiler-trials", detailChecks),
+        suite("Texture guard diagnostics", gpu, "compiler-trials,diagnostics", detailChecks),
+        suite("Play evidence", "larp", "compiler-trials", detailPlay),
+        suite("Play evidence diagnostics", "larp", "compiler-trials,diagnostics", detailPlay),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

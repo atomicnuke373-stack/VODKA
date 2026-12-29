@@ -60,7 +60,27 @@ struct Stream {
 
 impl Stream {
     fn emit(&mut self, out: &mut impl Write, event: &str, fields: &str) -> Result<()> {
-        let (qpc, utc) = self.clock.stamp()?;
+        self.emit_with_sample(out, event, fields, false, || {})
+    }
+
+    fn emit_with_sample(
+        &mut self,
+        out: &mut impl Write,
+        event: &str,
+        fields: &str,
+        first: bool,
+        sample: impl FnOnce(),
+    ) -> Result<()> {
+        // Bracket the measured decisions inside the reported interval.
+        // A write or flush can block while the title is streaming.
+        let (qpc, utc) = if first {
+            let stamp = self.clock.stamp()?;
+            sample();
+            stamp
+        } else {
+            sample();
+            self.clock.stamp()?
+        };
         let line = format!(
             "VODKA_EVIDENCE {{\"event\":{},\"pid\":{},\"processStartUtc\":\"{}\",\"utc\":\"{utc}\",\"qpcNs\":{qpc}{fields}}}\n",
             quote(event),
@@ -154,6 +174,8 @@ impl Launch {
         // gameplay device is available. Full has no Play event stream.
         if !full {
             let play = Play {
+                #[cfg(feature = "compiler-trials")]
+                detail: larp_gpu::cardmem::detail::Guard::requested(),
                 force: self.force,
                 ..Play::default()
             };
@@ -211,6 +233,8 @@ pub(crate) fn startup_output(w: u32, h: u32) {
 
 #[derive(Default)]
 struct Play {
+    #[cfg(feature = "compiler-trials")]
+    detail: Option<larp_gpu::cardmem::detail::Guard>,
     pending: Option<(Stream, Settings, Device)>,
     active: Option<Stream>,
     output: Option<(u32, u32)>,
@@ -310,6 +334,12 @@ impl Play {
                 if fields.iter().any(|(k, _)| *k == "gpuPercent") {
                     write!(values, ",\"gpuPercent\":{}", get("gpuPercent")?)?;
                 }
+                #[cfg(feature = "compiler-trials")]
+                if let Some(guard) = self.detail.as_mut() {
+                    return stream.emit_with_sample(out, event, &values, guard.is_first(), || {
+                        guard.sample();
+                    });
+                }
                 stream.emit(out, event, &values)?;
             }
             "end" => {
@@ -318,12 +348,36 @@ impl Play {
                     .active
                     .as_mut()
                     .context("closed before evidence readiness")?;
+                #[cfg(feature = "compiler-trials")]
+                if let Some(guard) = self.detail.take() {
+                    return finish_detail(stream, out, guard.finish());
+                }
                 stream.emit(out, "end", "")?;
             }
             _ => bail!("unknown evidence checkpoint"),
         }
         Ok(())
     }
+}
+
+#[cfg(feature = "compiler-trials")]
+fn finish_detail(
+    stream: &mut Stream,
+    out: &mut impl Write,
+    result: larp_gpu::cardmem::detail::Outcome,
+) -> Result<()> {
+    let fields = format!(
+        ",\"textureGuard\":{},\"textureSamples\":{},\"bandChoices\":{}",
+        quote(result.reason),
+        result.samples,
+        result.choices,
+    );
+    if result.reason != "unchanged" {
+        // Keep the diagnosis but never certify an incomplete or altered run.
+        stream.emit(out, "detail-rejected", &fields)?;
+        bail!("native texture evidence excluded ({})", result.reason);
+    }
+    stream.emit(out, "end", &fields)
 }
 
 fn observe(event: &str, fields: &[(&str, u64)]) {
@@ -736,6 +790,77 @@ mod tests {
         assert!(String::from_utf8_lossy(&log).contains("\"sourceFallbackTested\":false"));
         assert!(run.event(&mut log, "sample", &[("frames", 1)]).is_err());
         assert!(counter(&[("frames", 1), ("frames", 2)], "frames").is_err());
+    }
+
+    #[cfg(feature = "compiler-trials")]
+    #[test]
+    fn the_last_flush_cannot_create_texture_coverage() {
+        use std::cell::Cell;
+        struct Writer<'a>(&'a Cell<u64>, usize);
+        impl Write for Writer<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.1 += 1;
+                if self.1 == 2 {
+                    self.0.set(self.0.get() + 1);
+                }
+                Ok(())
+            }
+        }
+
+        let decisions = Cell::new(7);
+        let mut writer = Writer(&decisions, 0);
+        let mut log = stream();
+        let mut captured = Vec::new();
+        for first in [true, false, false] {
+            log.emit_with_sample(&mut writer, "sample", "", first, || {
+                captured.push(decisions.get());
+            })
+            .unwrap();
+        }
+        assert_eq!(captured, [7, 7, 8]);
+        assert_eq!(writer.1, 3);
+    }
+
+    #[cfg(feature = "compiler-trials")]
+    #[test]
+    fn texture_guard_marks_covered_runs_and_explains_rejections() {
+        for (reason, event) in [("unchanged", "end"), ("coarser", "detail-rejected")] {
+            let mut log = Vec::new();
+            let result = larp_gpu::cardmem::detail::Outcome {
+                samples: 3,
+                choices: 41,
+                reason,
+            };
+            let outcome = finish_detail(&mut stream(), &mut log, result);
+            assert_eq!(outcome.is_ok(), reason == "unchanged");
+            let log = String::from_utf8(log).unwrap();
+            assert_eq!(log.lines().count(), 1);
+            assert!(log.contains(&format!("\"event\":\"{event}\"")));
+            assert!(log.contains(&format!("\"textureGuard\":\"{reason}\"")));
+            assert!(log.contains("\"textureSamples\":3,\"bandChoices\":41}"));
+        }
+    }
+
+    #[cfg(feature = "compiler-trials")]
+    #[test]
+    fn missing_band_evidence_cannot_be_replaced_by_a_later_end() {
+        let mut run = play();
+        run.detail = Some(larp_gpu::cardmem::detail::Guard::default());
+        let mut log = Vec::new();
+        run.event(&mut log, "startup", READY).unwrap();
+        run.event(&mut log, "render phases", READY).unwrap();
+        assert!(run.event(&mut log, "end", &[]).is_err());
+        let len = log.len();
+        run.event(&mut log, "end", &[]).unwrap();
+        assert_eq!(len, log.len());
+        let log = String::from_utf8(log).unwrap();
+        assert!(log.contains("\"event\":\"detail-rejected\""));
+        assert!(!log.contains("\"event\":\"end\""));
+        assert!(!log.contains("\"textureGuard\":\"unchanged\""));
     }
 
     #[test]
