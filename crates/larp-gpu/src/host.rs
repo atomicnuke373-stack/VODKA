@@ -10812,7 +10812,8 @@ const LATE_MOST: usize = 256;
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
-type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+type Declared = WriteGroup<crate::shadow::Shadow>;
+type WriteGroup<T> = (std::sync::Arc<T>, Vec<(usize, usize)>);
 
 /// Per host copy, ranges (address, end) a submission's card copies wrote
 /// from another host copy ([`refresh_late`]), and that copy: kept closed
@@ -10820,7 +10821,8 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 /// back into title memory from them (the other copy's own flight puts the
 /// same bytes there). Until then they count as that other copy's writes
 /// in the air.
-type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::sync::Arc<crate::shadow::Shadow>);
+type Closed = ClosedGroup<crate::shadow::Shadow>;
+type ClosedGroup<T> = (std::sync::Arc<T>, Vec<(usize, usize)>, std::sync::Arc<T>);
 
 /// What flights' [`Closed`] ranges add to the line: (address, end) and
 /// (owner, address, end), the owner the copy the bytes came from.
@@ -10830,10 +10832,10 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
         .flat_map(|(_, ranges, from)| ranges.iter().map(move |&(a, b)| (std::sync::Arc::as_ptr(from) as usize, a, b)))
 }
 
-fn relay_declarations(flights: &[&Flight]) -> Vec<Declared> {
-    let mut back: Vec<Declared> = Vec::new();
-    for flight in flights {
-        for (shadow, ranges) in &flight.back {
+fn relay_declarations<'a, T: 'a>(batches: impl IntoIterator<Item = &'a [WriteGroup<T>]>) -> Vec<WriteGroup<T>> {
+    let mut back: Vec<WriteGroup<T>> = Vec::new();
+    for batch in batches {
+        for (shadow, ranges) in batch {
             match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
                 Some((_, all)) => {
                     for range in ranges {
@@ -10849,15 +10851,18 @@ fn relay_declarations(flights: &[&Flight]) -> Vec<Declared> {
     back
 }
 
-fn release_declarations(flight: &Flight) -> Vec<Declared> {
-    let mut all: Vec<Declared> = flight.back.clone();
-    for (shadow, ranges, _) in &flight.closed {
+fn release_declarations<T>(
+    back: &[WriteGroup<T>],
+    closed: &[ClosedGroup<T>],
+    mut duplicate: impl FnMut(&(usize, usize)),
+) -> Vec<WriteGroup<T>> {
+    let mut all = back.to_vec();
+    for (shadow, ranges, _) in closed {
         match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
             Some((_, list)) => {
                 for range in ranges {
                     if list.contains(range) {
-                        let number = flight.number;
-                        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
+                        duplicate(range);
                     } else {
                         list.push(*range);
                     }
@@ -10895,14 +10900,20 @@ fn release_declarations(flight: &Flight) -> Vec<Declared> {
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
 fn release(flight: &Flight) {
+    let original = || {
+        release_declarations(&flight.back, &flight.closed, |range| {
+            let number = flight.number;
+            crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
+        })
+    };
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     let all = return_ranges::groups(
         return_ranges::mode(),
         flight.closed.is_empty().then_some(flight.back.as_slice()),
-        || release_declarations(flight),
+        original,
     );
     #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
-    let all = release_declarations(flight);
+    let all = original();
     for (shadow, ranges) in all.iter() {
         shadow.copy_back_done(ranges);
     }
@@ -16951,14 +16962,15 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
+                let original = || relay_declarations(flights.iter().map(|f| f.back.as_slice()));
                 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
                 let back = {
                     let mode = return_ranges::mode();
                     let single = return_ranges::single(mode, flights.iter().map(|f| f.back.as_slice()));
-                    return_ranges::groups(mode, single, || relay_declarations(&flights))
+                    return_ranges::groups(mode, single, original)
                 };
                 #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
-                let back = relay_declarations(&flights);
+                let back = original();
                 relay_hand_back(&back);
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.

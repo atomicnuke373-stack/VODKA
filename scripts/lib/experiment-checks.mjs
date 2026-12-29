@@ -352,6 +352,8 @@ const returnChecks = [
         "two_owners_and_closed_ranges_keep_other_flights_held",
         "every_short_list_matches_both_original_span_algorithms",
         "sorted_disjoint_nested_reverse_and_empty_have_distinct_storage_rules",
+        "bridge_several_spans_and_fall_back_on_fragmentation",
+        "streaming_matches_reference_on_shuffled_views_and_keeps_the_original_list",
     ]),
 ];
 

@@ -871,6 +871,22 @@ impl Flights {
     }
 }
 
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn test_retirements(
+    declarations: &[(u64, &[(usize, usize)])],
+    releases: &[&[(usize, usize)]],
+) -> Vec<Vec<(usize, usize)>> {
+    let mut flights = Flights::default();
+    for &(number, ranges) in declarations {
+        for &range in ranges {
+            flights.declare(range, number);
+        }
+    }
+    let free = releases.iter().map(|ranges| flights.done(ranges)).collect();
+    assert!(flights.0.is_empty());
+    free
+}
+
 /// The merge of what the card wrote in a stretch of a copy. `now` is what
 /// the card's memory holds there, read once; `was` is the copy's reference
 /// for the stretch (its snapshot, or the CPU's side of a copy in the card's

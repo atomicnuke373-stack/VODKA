@@ -14,6 +14,7 @@ pub(super) enum Mode {
     Borrow,
     Join,
     Combined,
+    Stream,
     Check,
 }
 
@@ -25,6 +26,7 @@ fn select(value: &str, no_mods: bool, mixed: bool) -> Mode {
         "borrow" => Mode::Borrow,
         "join" => Mode::Join,
         "combined" => Mode::Combined,
+        "stream" => Mode::Stream,
         "check" => Mode::Check,
         _ => Mode::Original,
     }
@@ -52,7 +54,7 @@ pub(super) fn single<'a, T: 'a>(
     mode: Mode,
     batches: impl Iterator<Item = &'a [T]>,
 ) -> Option<&'a [T]> {
-    if !matches!(mode, Mode::Borrow | Mode::Combined | Mode::Check) {
+    if !matches!(mode, Mode::Borrow | Mode::Combined | Mode::Stream | Mode::Check) {
         return None;
     }
     let mut nonempty = batches.filter(|batch| !batch.is_empty());
@@ -71,7 +73,7 @@ pub(super) fn groups<'a, T>(
     original: impl FnOnce() -> Vec<Group<T>>,
 ) -> Cow<'a, [Group<T>]> {
     if let Some(existing) = existing {
-        if matches!(mode, Mode::Borrow | Mode::Combined) {
+        if matches!(mode, Mode::Borrow | Mode::Combined | Mode::Stream) {
             return Cow::Borrowed(existing);
         }
         if mode == Mode::Check {
@@ -107,14 +109,61 @@ impl Plan<'_> {
     }
 }
 
+/// For out-of-order views the input can be long while the union fits in
+/// one or two spans. Keep sorted, strictly separated islands. A new span
+/// may connect several islands. Never widen across a gap or spill here.
+/// Abandon early on a fifth distinct island without any overlap.
+fn stream(input: &[Span], relay: bool) -> Option<Local> {
+    let mut out = Local::new();
+    let mut joined = false;
+    for &(from, to) in input {
+        if from > to {
+            return None;
+        }
+        if relay && from == to {
+            continue;
+        }
+        let mut at = 0;
+        while at < out.len() && out[at].1 < from {
+            at += 1;
+        }
+        if at == out.len() || to < out[at].0 {
+            if out.len() == 8 || (!joined && out.len() >= 4) {
+                return None;
+            }
+            out.insert(at, (from, to));
+            continue;
+        }
+        joined = true;
+        let mut merged = (out[at].0.min(from), out[at].1.max(to));
+        let mut next = at + 1;
+        while next < out.len() && out[next].0 <= merged.1 {
+            merged.1 = merged.1.max(out[next].1);
+            next += 1;
+        }
+        out[at] = merged;
+        if next > at + 1 {
+            let kept = out.len() - (next - at - 1);
+            out.copy_within(next.., at + 1);
+            out.truncate(kept);
+        }
+    }
+    Some(out)
+}
+
 /// The waited path keeps empty ranges. The relay filters them out.
 /// Unordered bounds take the sorting path, even in a one-element list.
-fn prepare(input: &[Span], path: Path) -> Plan<'_> {
+fn prepare(input: &[Span], path: Path, try_stream: bool) -> Plan<'_> {
     let relay = path == Path::Relay;
     let mut disjoint = true;
     let mut previous: Option<Span> = None;
     for &(from, to) in input {
         if from > to || previous.is_some_and(|(a, _)| from < a) {
+            if try_stream && input.len() > 8 {
+                if let Some(local) = stream(input, relay) {
+                    return Plan::Local(local);
+                }
+            }
             let mut local = Local::from_slice(input);
             if relay {
                 local.retain(|r| r.0 < r.1);
@@ -160,7 +209,7 @@ pub(super) fn plan(input: &[Span], path: Path, mode: Mode) -> Option<Plan<'_>> {
     if matches!(mode, Mode::Original | Mode::Borrow) {
         return None;
     }
-    let candidate = prepare(input, path);
+    let candidate = prepare(input, path, matches!(mode, Mode::Stream | Mode::Check));
     if mode == Mode::Check {
         let reference = match path {
             Path::Waited => crate::shadow::joined(input.to_vec()),
@@ -170,7 +219,7 @@ pub(super) fn plan(input: &[Span], path: Path, mode: Mode) -> Option<Plan<'_>> {
                 out
             }
         };
-        if candidate.as_slice() != reference.as_slice() {
+        if candidate.as_slice() != reference.as_slice() || prepare(input, path, false).as_slice() != reference.as_slice() {
             tracing::error!("snapshot return span mismatch on {path:?}");
         }
         return None;
@@ -185,7 +234,8 @@ mod tests {
     #[test]
     fn return_modes_exclude_mixed_runs_and_checks_keep_the_original() {
         for (value, mode) in [
-            ("borrow", Mode::Borrow), ("join", Mode::Join), ("combined", Mode::Combined), ("check", Mode::Check),
+            ("borrow", Mode::Borrow), ("join", Mode::Join), ("combined", Mode::Combined),
+            ("stream", Mode::Stream), ("check", Mode::Check),
         ] {
             assert_eq!(select(value, true, false), mode);
             assert_eq!(select(value, false, false), Mode::Original);
@@ -197,7 +247,7 @@ mod tests {
             for mode in [Mode::Original, Mode::Borrow, Mode::Check] {
                 assert!(plan(&input, path, mode).is_none());
             }
-            for mode in [Mode::Join, Mode::Combined] {
+            for mode in [Mode::Join, Mode::Combined, Mode::Stream] {
                 assert_eq!(plan(&input, path, mode).unwrap().as_slice(), &[(1, 6)]);
             }
         }
@@ -232,35 +282,34 @@ mod tests {
         let b = Arc::new(4);
         let first: [Group<i32>; 2] = [(a.clone(), vec![(0, 4), (4, 7)]), (b.clone(), vec![(0, 4)])];
         let later: [Group<i32>; 1] = [(a.clone(), vec![(0, 4)])];
-        // The first flight closes (0,4) again plus a distinct range.
-        // Any closed group goes through the regular deduplicating path.
-        let release = groups(Mode::Borrow, None, || {
-            let mut all = first.to_vec();
-            all[0].1.push((7, 9));
-            all
+        let c = Arc::new(4);
+        let closed = [
+            (a.clone(), vec![(0, 4), (7, 9)], b.clone()),
+            (a.clone(), vec![(7, 9)], b.clone()),
+            (c.clone(), vec![(3, 8)], a.clone()),
+        ];
+        let mut duplicates = Vec::new();
+        let release = groups(Mode::Stream, closed.is_empty().then_some(first.as_slice()), || {
+            super::super::release_declarations(&first, &closed, |range| duplicates.push(*range))
         });
-        let both = single(Mode::Combined, [first.as_slice(), later.as_slice()].into_iter());
+        assert_eq!(duplicates, [(0, 4), (7, 9)]);
+        let batches = [first.as_slice(), later.as_slice()];
+        let both = single(Mode::Stream, batches.into_iter());
         assert!(both.is_none());
-        let comparison = groups(Mode::Combined, both, || first.to_vec());
-        assert_eq!(prepare(&comparison[0].1, Path::Relay).as_slice(), &[(0, 7)]);
+        let comparison = groups(Mode::Stream, both, || super::super::relay_declarations(batches));
+        assert!(same(&comparison, &first));
+        assert_eq!(prepare(&comparison[0].1, Path::Relay, true).as_slice(), &[(0, 7)]);
         assert_eq!(release[0].1, [(0, 4), (4, 7), (7, 9)]);
-        let end = groups(Mode::Borrow, Some(&later), || unreachable!());
-        let mut holds = std::collections::HashMap::new();
-        for batch in [&release, &end] {
-            for (owner, ranges) in batch.iter() {
-                for &span in ranges {
-                    *holds.entry((Arc::as_ptr(owner), span)).or_insert(0usize) += 1;
-                }
-            }
-        }
-        for (owner, ranges) in release.iter() {
-            for &span in ranges {
-                *holds.get_mut(&(Arc::as_ptr(owner), span)).unwrap() -= 1;
-            }
-        }
-        assert_eq!(holds[&(Arc::as_ptr(&a), (0, 4))], 1);
-        assert_eq!(holds[&(Arc::as_ptr(&b), (0, 4))], 0);
-        assert_eq!(holds.values().sum::<usize>(), 1);
+        assert_eq!(release.len(), 3);
+        assert!(Arc::ptr_eq(&release[2].0, &c));
+        assert_eq!(crate::shadow::test_retirements(&[(1, &closed[2].1)], &[&release[2].1]), [vec![(3, 8)]]);
+        let end = groups(Mode::Stream, Some(&later), || unreachable!());
+        let freed = crate::shadow::test_retirements(
+            &[(1, &first[0].1), (1, &closed[0].1), (1, &closed[1].1), (2, &later[0].1)],
+            &[&release[0].1, &end[0].1],
+        );
+        assert_eq!(freed, [vec![(4, 7), (7, 9)], vec![(0, 4)]]);
+        assert_eq!(crate::shadow::test_retirements(&[(1, &first[1].1)], &[&release[1].1]), [vec![(0, 4)]]);
     }
 
     #[test]
@@ -281,10 +330,10 @@ mod tests {
                     _ => spans.push((from, to)),
                 }
             }
-            assert_eq!(prepare(&input, Path::Waited).as_slice(), spans.as_slice());
+            assert_eq!(prepare(&input, Path::Waited, false).as_slice(), spans.as_slice());
             spans.clear();
             super::super::join_ranges(&mut spans, input);
-            assert_eq!(prepare(&input, Path::Relay).as_slice(), spans.as_slice());
+            assert_eq!(prepare(&input, Path::Relay, false).as_slice(), spans.as_slice());
         }
     }
 
@@ -292,18 +341,69 @@ mod tests {
     fn sorted_disjoint_nested_reverse_and_empty_have_distinct_storage_rules() {
         let mut ranges: Vec<_> = (0..128).map(|i| (4 * i, 4 * i + 1)).collect();
         for path in [Path::Waited, Path::Relay] {
-            assert!(matches!(prepare(&ranges, path), Plan::Borrowed(_)));
+            assert!(matches!(prepare(&ranges, path, false), Plan::Borrowed(_)));
         }
         ranges.reverse();
-        assert!(matches!(prepare(&ranges, Path::Relay), Plan::Local(ref x) if x.spilled()));
-        assert_eq!(prepare(&ranges, Path::Waited).as_slice(), crate::shadow::joined(ranges.clone()).as_slice());
+        assert!(matches!(prepare(&ranges, Path::Relay, false), Plan::Local(ref x) if x.spilled()));
+        assert_eq!(prepare(&ranges, Path::Waited, false).as_slice(), crate::shadow::joined(ranges.clone()).as_slice());
         let nested: Vec<_> = (0..128).map(|i| (i, 256 - i)).collect();
-        let merged = prepare(&nested, Path::Relay);
+        let merged = prepare(&nested, Path::Relay, false);
         assert_eq!(merged.as_slice(), &[(0, 256)]);
         assert!(matches!(merged, Plan::Local(ref x) if !x.spilled()));
         let empty = [(0, 0), (1, 2), (3, 3)];
-        assert_eq!(prepare(&empty, Path::Waited).as_slice(), &empty);
-        assert_eq!(prepare(&empty, Path::Relay).as_slice(), &[(1, 2)]);
-        assert!(prepare(&[], Path::Relay).as_slice().is_empty());
+        assert_eq!(prepare(&empty, Path::Waited, false).as_slice(), &empty);
+        assert_eq!(prepare(&empty, Path::Relay, false).as_slice(), &[(1, 2)]);
+        assert!(prepare(&[], Path::Relay, false).as_slice().is_empty());
+    }
+
+    #[test]
+    fn bridge_several_spans_and_fall_back_on_fragmentation() {
+        let bridge = [(6, 7), (3, 5), (0, 1), (9, 11), (1, 9), (12, 12), (23, 28), (8, 10), (5, 7)];
+        for path in [Path::Waited, Path::Relay] {
+            let streamed = plan(&bridge, path, Mode::Stream).unwrap();
+            let reference = plan(&bridge, path, Mode::Combined).unwrap();
+            assert_eq!(streamed.as_slice(), reference.as_slice());
+            assert!(matches!(streamed, Plan::Local(ref s) if !s.spilled()));
+            assert!(matches!(reference, Plan::Local(ref s) if s.spilled()));
+            assert!(plan(&bridge, path, Mode::Check).is_none());
+        }
+        let disjoint: Vec<_> = (0..5).rev().map(|n| (3 * n, 3 * n + 2)).collect();
+        assert!(stream(&disjoint, false).is_none());
+        let mut nine = vec![(0, 1), (1, 2)];
+        nine.extend((1..9).map(|n| (n * 3, n * 3 + 1)));
+        assert!(stream(&nine, false).is_none());
+        nine.reverse();
+        assert_eq!(prepare(&nine, Path::Waited, true).as_slice(), crate::shadow::joined(nine.clone()).as_slice());
+        assert!(stream(&[(7, 4)], true).is_none());
+    }
+
+    #[test]
+    fn streaming_matches_reference_on_shuffled_views_and_keeps_the_original_list() {
+        let mut seed = 73u32;
+        let mut next = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as usize
+        };
+        for i in 0..2048 {
+            let mut input = Vec::new();
+            for _ in 0..9 + next() % 103 {
+                let from = next() % 256;
+                input.push((from, from + next() % (1 + i % 200)));
+            }
+            let old = input.clone();
+            for path in [Path::Waited, Path::Relay] {
+                let actual = plan(&input, path, Mode::Stream).unwrap();
+                let expected = match path {
+                    Path::Waited => crate::shadow::joined(old.clone()),
+                    Path::Relay => {
+                        let mut spans = Vec::new();
+                        super::super::join_ranges(&mut spans, old.iter().copied());
+                        spans
+                    }
+                };
+                assert_eq!(actual.as_slice(), expected.as_slice());
+                assert_eq!(input, old);
+            }
+        }
     }
 }
