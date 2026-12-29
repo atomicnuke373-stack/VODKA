@@ -25,6 +25,8 @@ namespace VodkaPatch
             {
                 var engine = new Engine(args[1], Pair.Open());
                 var observed = engine.Inspect();
+                if (observed == State.Updated && (args[0] == "--inspect" || args[0] == "--restore") &&
+                    !engine.HasVerifiedRollback()) return 34;
                 switch (args[0])
                 {
                     case "--inspect": return 30 + (int)observed;

@@ -58,7 +58,7 @@ $verified = @{
 
 The builder compares the inventories and all 184 shader files. Only the two programs and the top-level README and changelog may differ. The wizard changes just the programs, so installed documentation stays as it was. Any other change requires a new packaging review. The delta builder reconstructs each target and checks it byte for byte. It rejects a wizard as large as the target ZIP.
 
-The shared setup UI uses a separate `VODKA rollback 0.9.3` folder. The tests exercise interrupted updates, locked files, recovery, rollback and preservation of the earlier 0.9.2 backup. Inspect the interactive UI separately on a disposable installation. Retain the prior wizard for restoring the older pair. Never publish the build directory, local fixtures or a test-only wizard.
+The shared setup UI uses a separate `VODKA rollback 0.9.3` folder. It offers a restore only after verifying both backup files. A fresh installation or an in-app update alone does not create a wizard backup. The tests exercise interrupted updates, locked files, recovery, rollback and preservation of the earlier 0.9.2 backup. Inspect the interactive UI separately on a disposable installation. Retain the prior wizard for restoring the older pair. Never publish the build directory, local fixtures or a test-only wizard.
 
 The intended Windows assets are `VODKA-0.9.3-to-0.9.4.exe`, `vodka-win64.zip` and `SHA256SUMS.txt` with their matching tagged source. After building, verify each final asset digest and include both file hashes in the release checksums. The updater EXE and the launcher ZIP are separate distribution routes.
 

@@ -72,7 +72,7 @@ ShowUnInstDetails show
 !ifdef HELPER
   !define MUI_PAGE_HEADER_TEXT "Choose the VODKA folder"
   !define MUI_PAGE_HEADER_SUBTEXT "Select the folder containing your existing launcher and engine."
-  !define MUI_DIRECTORYPAGE_TEXT_TOP "Choose the VODKA installation to update. If this version is already installed, you can choose to restore 0.9.3."
+  !define MUI_DIRECTORYPAGE_TEXT_TOP "Choose the VODKA installation to update. Restoring 0.9.3 requires both verified backup files from this wizard."
   !define MUI_PAGE_CUSTOMFUNCTION_LEAVE InspectPair
   !define MUI_DIRECTORYPAGE_VERIFYONLEAVE
   InstallButtonText "Continue"

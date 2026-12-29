@@ -34,6 +34,8 @@ Function ExplainError
     StrCpy $detail "Select the supported VODKA 0.9.3 folder with its original files. If recovering, keep the rollback folder intact."
   ${ElseIf} $result == 11
     StrCpy $detail "Close the game and launcher, check free space and folder permissions, then try again. Keep the rollback folder."
+  ${ElseIf} $result == 34
+    StrCpy $detail "VODKA ${VERSION} is installed. This wizard could not verify both files in the VODKA rollback 0.9.3 folder. No files were changed."
   ${ElseIf} $result == 21
     StrCpy $detail "The installed version changed. Reopen this wizard to check the files again."
   ${EndIf}

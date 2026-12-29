@@ -80,6 +80,21 @@ namespace VodkaPatch
             return bytes;
         }
 
+        // A fresh installation can have the current pair and no wizard backup.
+        // This probe is read-only. Run still verifies the copies under the lock.
+        internal bool HasVerifiedRollback()
+        {
+            try
+            {
+                CheckFolder();
+                foreach (var item in pair.Members) ReadOld(item);
+                return true;
+            }
+            catch (FileNotFoundException) { return false; }
+            catch (DirectoryNotFoundException) { return false; }
+            catch (InvalidDataException) { return false; }
+        }
+
         // The marker is a receipt only. It cannot supply paths or executable bytes.
         private string Marker(Member item) { return Path.Combine(backup, item.Name + ".pending"); }
         private byte[] Receipt(Member item)

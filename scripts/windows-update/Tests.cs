@@ -69,6 +69,15 @@ namespace VodkaPatch
                 Directory.CreateDirectory(earlier);
                 File.WriteAllText(earlierFile, "previous backup");
                 Fails(() => engine.Inspect(), "missing pair");
+                // A fresh install or an in-app upgrade has no wizard recovery pair.
+                foreach (var k in pair.Members) File.Copy(Path.Combine(args[1], k.Name), Path.Combine(dir, k.Name));
+                Verify(engine.Inspect() == State.Updated, "fresh target");
+                Verify(probe("--inspect") == 34 && probe("--restore") == 34, "no restore without backups");
+                Verify(wizard("--restore") != 0, "wizard refuses without backups");
+                Verify(engine.Inspect() == State.Updated && !Directory.Exists(Path.Combine(dir, Engine.Backup))
+                    && !File.Exists(Path.Combine(dir, ".vodka-install.lock")), "read-only backup probe");
+                check();
+                foreach (var k in pair.Members) File.Delete(Path.Combine(dir, k.Name));
                 foreach (var k in pair.Members) File.Copy(Path.Combine(args[0], k.Name), Path.Combine(dir, k.Name));
                 Verify(engine.Inspect() == State.Original, "source");
                 using (var taken = File.Open(Path.Combine(dir, ".vodka-install.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
@@ -104,9 +113,11 @@ namespace VodkaPatch
                 check();
                 Fails(update, "stale update confirmation");
                 File.WriteAllBytes(saved, broken);
+                Verify(probe("--inspect") == 34 && probe("--restore") == 34, "no restore of bad backup");
                 Fails(undo, "bad backup");
                 Verify(engine.Inspect() == State.Updated, "no downgrade with corrupt backup");
                 File.WriteAllBytes(saved, stock);
+                Verify(probe("--inspect") == 31, "offer restore after backup repair");
                 undo();
                 Verify(engine.Inspect() == State.Original, "restored source");
                 Verify(probe("--inspect") == 30, "probe stock");
