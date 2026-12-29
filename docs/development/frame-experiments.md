@@ -61,6 +61,33 @@ A synthetic comparison with twelve workers made 301,548 requests for temporary v
 
 Only recording and the exact runtime switch are involved. No new shader, pipeline description, cache version or binary format is introduced. Compare the same warm cache with preparation and runtime separately. See [shader cache](shader-cache.md).
 
+## Fed snapshot shader
+
+Before the first submission of a list, VODKA snapshots CPU-written parts of the fed buffer into private slots. A dispatch reads the original payload and fills any remaining requested words with zero. The original implementation uses one 64-thread group per aligned snapshot. This trial retains its run planner, sources, destination slabs, 16-byte table entries, aliasing rules, barrier scopes and lifetime. It never joins two destination slots or changes the data seen by the game.
+
+Use the ordinary `LARP_SNAPSHOT_SCATTER` setting first. The four new values require a native Windows `compiler-trials` build without continuation, `LARP_NO_MODS=1` and no joint comparison.
+
+| Value | Schedule |
+| --- | --- |
+| Unset or `1` | Original scalar shader |
+| `0` | Existing copy path |
+| `vector` | One slot per group with four words per active lane |
+| `pair` | Two slots per group, 32 lanes each |
+| `quad` | Four slots per group, 16 lanes each |
+| `balanced` | Four for runs of at least four slots up to 512 bytes each, two for runs of at least two up to 1 KiB each, one otherwise |
+
+In balanced mode the shortest slot determines how many groups share each slot along the second dispatch axis, up to 16. A long slot beside short slots does not multiply work for every short neighbour. The run's end limits partial groups. Use [Load4](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-byteaddressbuffer-load4) and [Store4](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-rwbyteaddressbuffer-store4) only for complete groups of four words. Use individual operations at a source or destination edge. Never read a padding word, extend a write into allocation rounding or read a source for a zero-only slot.
+
+An unaligned, oversized, overly fragmented or short batch still uses the existing copy fallback. A failed trial compilation, root or pipeline creation retries the ordinary shader. Keep the normal copy fallback on further failure. This changes a runtime-compiled internal helper in the selected experiment only. It uses the existing FXC compiler and requires no new player download or prepared shader cache format.
+
+### Snapshot checks
+
+A synthetic model covered 423,287 slots across 2,304 batches. Fixed four-slot groups reduced the total number of groups but left a one MiB slot with as many as 4,096 loop iterations per lane. The balanced schedule cut that maximum to 64 on this input and used 250,226 groups against the original 423,287. In 44 batches it used more groups than the original, deliberately splitting long slots. This counts dispatch geometry. Occupancy, divergence, table traffic, compilation and driver scheduling require a real adapter.
+
+An in-memory translation of the helper's indexing and memory operations checked 76,020 slots with short tails, unaligned vector starts, zero-only slots and addresses near the 32-bit limit. It rejected 11 injected errors. Separate shape assertions catch extra work that leaves the same bytes. These checks cannot validate the shader compiler.
+
+Run the [Windows checks](check-experiments.md) including both WARP variants. Each requires the original shader and all four alternatives to compile and execute on direct and compute queues. Compare all payload, padding and guard words of 103 slots per path. Require the exact completion line. Test the production prelude's list replay and cross-queue barriers separately on hardware. Require `vector fed snapshots recorded` with the selected mode in a separate diagnostic run before timing. Check registration of any fallback, CPU recording time, GPU duration, slow-frame tails, geometry, lighting and motion. Leave the ordinary path selected pending repeatable measurements and visual review.
+
 ## Command-list close queue
 
 [ENG-0004](../engineering/lessons.md#eng-0004--2026-12-16--v077-opt-in-ab-screen) recorded a slower streaming tail and lower mean frame rate with the older asynchronous close experiment. Check activation first. On this revision the recording worker usually closes the list. An asynchronous close needs eligible work parked for submission. A setting alone cannot prove the prior workload used the same path.

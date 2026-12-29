@@ -12,6 +12,9 @@
 
 use super::*;
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod packed;
+
 const SCATTER_HLSL: &str = r#"
 cbuffer Params : register(b0) { uint first; };
 ByteAddressBuffer entries : register(t0);
@@ -48,6 +51,8 @@ struct Run {
     slab: u32,
     first: u32,
     count: u32,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    extent: packed::Extent,
 }
 
 type Runs = smallvec::SmallVec<[Run; 2]>;
@@ -59,6 +64,8 @@ pub(super) struct Table {
 }
 
 struct Shader {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    mode: packed::Mode,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
 }
@@ -95,12 +102,26 @@ pub(super) fn prewarm(host: &Host) {
 
 impl Shader {
     fn new(host: &Host) -> windows::core::Result<Self> {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        {
+            let mode = packed::requested();
+            if mode != packed::Mode::Original {
+                match packed::build(&host.device, mode) {
+                    Ok(shader) => return Ok(shader),
+                    Err(error) => tracing::warn!(%error, ?mode, "fed snapshots: using the ordinary shader"),
+                }
+            }
+        }
+        Self::build(&host.device, SCATTER_HLSL, 1)
+    }
+
+    fn build(device: &ID3D12Device, source: &str, constants: u32) -> windows::core::Result<Self> {
         use windows::core::s;
-        let code = compile(SCATTER_HLSL, s!("main"), s!("cs_5_1"))?;
+        let code = compile(source, s!("main"), s!("cs_5_1"))?;
         let root = root_signature_from_params(
-            &host.device,
+            device,
             &[
-                root_param_constants(0, 1),
+                root_param_constants(0, constants),
                 root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
                 root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
                 root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -109,13 +130,35 @@ impl Shader {
         // SAFETY: the bytecode and root signature live through the call, and
         // the description borrows the signature without a count of its own.
         let pso = unsafe {
-            host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             })?
         };
-        Ok(Self { root, pso })
+        Ok(Self {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            mode: packed::Mode::Original,
+            root, pso,
+        })
+    }
+
+    /// # Safety
+    ///
+    /// This shader and its root must be bound, with live, validated
+    /// buffers covering the run's entries, source and destination.
+    unsafe fn dispatch(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.mode != packed::Mode::Original {
+            // SAFETY: the trial shader has the matching four constants.
+            unsafe { packed::dispatch(list, self.mode, run) };
+            return;
+        }
+        // SAFETY: the original table has one group per slot.
+        unsafe {
+            list.SetComputeRoot32BitConstant(0, run.first, 0);
+            list.Dispatch(run.count, 1, 1);
+        }
     }
 }
 
@@ -137,7 +180,7 @@ fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
     }
     let mut runs = Runs::new();
     for (i, copy) in copies.iter().enumerate() {
-        entry(copy)?;
+        let _words = entry(copy)?[3];
         let src = (copy.copy_len != 0).then_some(copy.src_idx);
         if let Some(run) = runs.last_mut()
             && run.slab == copy.slab_idx
@@ -146,12 +189,18 @@ fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
         {
             run.src = run.src.or(src);
             run.count += 1;
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            run.extent.include(_words);
             continue;
         }
         if runs.len() == MOST_RUNS {
             return None;
         }
-        runs.push(Run { src, slab: copy.slab_idx, first: u32::try_from(i).ok()?, count: 1 });
+        runs.push(Run {
+            src, slab: copy.slab_idx, first: u32::try_from(i).ok()?, count: 1,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            extent: packed::Extent::new(_words),
+        });
     }
     Some(runs)
 }
@@ -210,8 +259,7 @@ impl Table {
                 let src = run.src.map_or(self.gpu, |i| batch.sources[i as usize].buffer.GetGPUVirtualAddress());
                 list.SetComputeRootShaderResourceView(2, src);
                 list.SetComputeRootUnorderedAccessView(3, batch.destinations[run.slab as usize].GetGPUVirtualAddress());
-                list.SetComputeRoot32BitConstant(0, run.first, 0);
-                list.Dispatch(run.count, 1, 1);
+                self.shader.dispatch(list, run);
             }
         }
     }
@@ -248,7 +296,11 @@ mod tests {
         // Zeros join any source, and take that of the run behind them.
         let copies = [zeros(0), read(1, 0), zeros(0), read(1, 0), read(2, 0), read(2, 1), zeros(1), read(2, 1)];
         let runs = plan(&copies).unwrap();
-        let run = |src, slab, first, count| Run { src: Some(src), slab, first, count };
+        let run = |src, slab, first, count| Run {
+            src: Some(src), slab, first, count,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            extent: packed::Extent::new(64),
+        };
         assert_eq!(runs.as_slice(), [run(1, 0, 0, 4), run(2, 0, 4, 1), run(2, 1, 5, 3)]);
         assert_eq!(plan(&[zeros(0); LEAST]).unwrap()[0].src, None);
         let mixed: Vec<_> = (0..=MOST_RUNS as u32).map(|i| read(i, 0)).collect();

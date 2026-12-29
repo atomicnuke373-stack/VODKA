@@ -18,7 +18,7 @@ function complete(step) {
 
 test("all selectors are literal, bounded, isolated and checked", () => {
     const suites = plan().filter(step => step.kind === "rust");
-    assert.deepEqual(suites.map(s => s.expected.length), [47, 8, 60, 8, 94, 5, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 21, 21, 10, 18, 18, 11, 19, 19]);
+    assert.deepEqual(suites.map(s => s.expected.length), [47, 8, 60, 8, 94, 5, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 21, 21, 10, 18, 18, 11, 19, 19, 5, 11, 11, 1, 1]);
     for (const step of suites) {
         const { args, expected, marker } = step;
         assert.ok(args.includes("--lib") && args.includes("--locked") && args.includes("--exact"));
@@ -74,11 +74,17 @@ test("all selectors are literal, bounded, isolated and checked", () => {
     assert.ok(suites[36].expected.every(n => !n.includes("::binning::") && suites[37].expected.includes(n)));
     assert.deepEqual(suites[37].expected, suites[38].expected);
     assert.equal(suites[37].expected.filter(n => n.includes("::binning::")).length, 8);
-    for (const n of [10, 13, 15, 17, 24, 26, 28, 31, 34, 37]) {
+    assert.ok(suites[39].args.includes("continuation"));
+    assert.ok(suites[39].expected.every(n => !n.includes("::packed::") && suites[40].expected.includes(n)));
+    assert.deepEqual(suites[40].expected, suites[41].expected);
+    assert.equal(suites[40].expected.filter(n => n.includes("::packed::")).length, 6);
+    assert.deepEqual(suites[42].expected, suites[43].expected);
+    assert.ok(suites[42].marker && suites[42].marker === suites[43].marker);
+    for (const n of [10, 13, 15, 17, 24, 26, 28, 31, 34, 37, 40, 42]) {
         assert.ok(suites[n].args.includes("compiler-trials"));
         assert.ok(suites[n + 1].args.includes("compiler-trials,diagnostics"));
     }
-    assert.equal(suites.filter(s => s.marker).length, 9);
+    assert.equal(suites.filter(s => s.marker).length, 11);
     assert.equal(plan().filter(s => s.kind === "build").length, 3);
 });
 

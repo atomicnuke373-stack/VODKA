@@ -313,6 +313,31 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const snapshotBase = [
+    ...names("host::fedscatter::tests", [
+        "only_whole_dwords_at_32_bit_offsets_go_to_the_shader",
+        "a_run_has_one_source_and_one_slab_and_every_snapshot_is_in_one",
+    ]),
+    ...names("host::fed_prelude_tests", [
+        "a_wipe_covers_each_slabs_new_slots_and_no_older_ones",
+        "a_wipe_goes_ahead_of_every_payload_and_leaves_the_same_bytes",
+    ]),
+    "pipeline::manifest::tests::runtime_switches_preserve_blob_and_manifest_identity",
+];
+const snapshotChecks = [
+    ...snapshotBase,
+    ...names("host::fedscatter::packed::tests", [
+        "native_snapshot_trials_exclude_previous_and_mixed_choices",
+        "balance_tracks_both_extremes_in_each_contiguous_run",
+        "large_outlier_never_multiplies_work_for_short_neighbours",
+        "fixed_schedules_keep_distinct_widths_even_for_large_slots",
+        "shapes_keep_partial_groups_and_the_maximum_table_address",
+        "every_stripe_and_lane_own_each_word_exactly_once",
+    ]),
+];
+const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
+const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for five paths";
+
 const binBase = [
     ...names("ownedslab::tests", [
         "class_and_capacity_follow_producer_size_and_slack",
@@ -522,6 +547,11 @@ export function plan() {
         suite("Copy slab size control", gpu, "continuation", binBase),
         suite("Copy slab sizes", gpu, "compiler-trials", binChecks),
         suite("Copy slab size diagnostics", gpu, "compiler-trials,diagnostics", binChecks),
+        suite("Fed snapshot control", gpu, "continuation", snapshotBase),
+        suite("Fed snapshot planning", gpu, "compiler-trials", snapshotChecks),
+        suite("Fed snapshot diagnostics", gpu, "compiler-trials,diagnostics", snapshotChecks),
+        suite("Fed snapshot readback", gpu, "compiler-trials", [snapshotReadback], snapshotMarker),
+        suite("Fed snapshot diagnostic readback", gpu, "compiler-trials,diagnostics", [snapshotReadback], snapshotMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
