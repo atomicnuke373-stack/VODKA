@@ -107,6 +107,8 @@ const firstUse = [
         "first_binds_of_one_pso_never_overlap_and_later_binds_skip_the_lock",
         "queued_binds_can_release_the_stripe_only_after_their_own_first_call",
         "a_first_bind_with_the_lock_turned_off_takes_none",
+        "first_bind_trace_distinguishes_unlocked_and_ready_turns",
+        "first_bind_trace_separates_busy_completed_and_still_first",
         "pso_bind_trace_requires_a_positive_microsecond_threshold",
         "pso_bind_trace_distinguishes_first_overlap_and_repeat_per_object",
     ]),
@@ -209,6 +211,8 @@ const nodeSuites = [
         "never fabricate API time from old logs or invalid measurements",
         "a long guard delay alone cannot add a pipeline to the selection",
         "a variant is reported separately and never trains the base description",
+        "separate acquisition from the API and other elapsed work",
+        "reject misleading guard records and mixed timing inputs",
     ]],
     ["presentmon", [
         "two metric formats and exact QPC deltas keep all application intervals",

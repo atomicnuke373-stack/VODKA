@@ -1081,7 +1081,7 @@ fn first_bind_stripe(key: usize) -> usize {
 
 // Resolve the same lock in workers and in tests, including a process
 // that explicitly selected the wider trial before its first cold bind.
-fn first_bind_turn(key: usize) -> (&'static Mutex<()>, bool) {
+fn first_bind_turn(key: usize) -> (&'static Mutex<()>, bool, usize) {
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     {
         first_stripes::turn(key)
@@ -1092,7 +1092,52 @@ fn first_bind_turn(key: usize) -> (&'static Mutex<()>, bool) {
         let handoff = *HANDOFF.get_or_init(|| {
             std::env::var("LARP_PSO_BIND_HANDOFF").ok().as_deref() == Some("1")
         });
-        (&FIRST_BIND_LOCKS[first_bind_stripe(key)], handoff)
+        (&FIRST_BIND_LOCKS[first_bind_stripe(key)], handoff, FIRST_BIND_STRIPES)
+    }
+}
+
+/// One unscored trace observation. No pointer, bucket number or object
+/// name is required to determine whether the first attempt was busy.
+pub(crate) struct BindWait {
+    pub(crate) state: &'static str,
+    pub(crate) us: u64,
+    pub(crate) stripes: usize,
+}
+
+impl Default for BindWait {
+    fn default() -> Self {
+        Self { state: "none", us: 0, stripes: 0 }
+    }
+}
+
+impl BindWait {
+    fn acquire<'a>(
+        &mut self,
+        lock: &'a Mutex<()>,
+        published: &AtomicBool,
+        stripes: usize,
+        on_busy: impl FnOnce(),
+    ) -> std::sync::MutexGuard<'a, ()> {
+        use std::sync::TryLockError;
+        let start = std::time::Instant::now();
+        let (held, busy) = match lock.try_lock() {
+            Ok(held) => (held, false),
+            Err(TryLockError::Poisoned(err)) => (err.into_inner(), false),
+            Err(TryLockError::WouldBlock) => {
+                on_busy();
+                (lock.lock().unwrap_or_else(|e| e.into_inner()), true)
+            }
+        };
+        self.us = start.elapsed().as_micros() as u64;
+        self.stripes = stripes;
+        self.state = if !busy {
+            "ready"
+        } else if published.load(std::sync::atomic::Ordering::Acquire) {
+            "busy_done"
+        } else {
+            "busy_first"
+        };
+        held
     }
 }
 
@@ -1108,26 +1153,52 @@ impl FirstBind {
         self.run_if(first_bind_lock_enabled, key, bind)
     }
 
+    /// Trace only. Keep the same publication and handoff path as run().
+    pub(crate) fn run_traced<R>(
+        &self, key: usize, wait: &mut BindWait, bind: impl FnOnce() -> R,
+    ) -> R {
+        #[cfg(feature = "compiler-trials")]
+        let bind = || {
+            let _clock = crate::list::TranslationSection::Bind.begin();
+            bind()
+        };
+        *wait = BindWait::default();
+        self.guarded(first_bind_lock_enabled, key, bind, Some(wait))
+    }
+
     /// [`FirstBind::run`], with the lock only if `enabled`, which is asked
     /// only while no first bind has returned.
     #[inline]
     fn run_if<R>(&self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R) -> R {
+        self.guarded(enabled, key, bind, None)
+    }
+
+    #[inline]
+    fn guarded<R>(
+        &self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R,
+        wait: Option<&mut BindWait>,
+    ) -> R {
         // Acquire: whatever the finished first bind did happens before ours.
         if self.0.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
             return bind();
         }
-        self.run_locked(key, bind)
+        self.run_locked(key, bind, wait)
     }
 
     #[cold]
     #[inline(never)]
-    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        let (lock, handoff) = first_bind_turn(key);
+    fn run_locked<R>(
+        &self, key: usize, bind: impl FnOnce() -> R, wait: Option<&mut BindWait>,
+    ) -> R {
+        let (lock, handoff, stripes) = first_bind_turn(key);
         // `SetPipelineState` returns nothing and does not call back into the
         // layer, so a poisoned stripe guards nothing broken.
         #[cfg(feature = "compiler-trials")]
         let stripe = crate::list::TranslationSection::Stripe.begin();
-        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let held = match wait {
+            Some(probe) => probe.acquire(lock, &self.0, stripes, || {}),
+            None => lock.lock().unwrap_or_else(|e| e.into_inner()),
+        };
         #[cfg(feature = "compiler-trials")]
         drop(stripe);
         self.after_lock(held, handoff, bind)
@@ -4128,6 +4199,60 @@ pub(super) mod tests {
         let _held = first_bind_turn(key).0.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(first.run_if(|| false, key, || 7), 7);
         assert!(!first.done(), "nothing is noted of it");
+    }
+
+    #[test]
+    fn first_bind_trace_distinguishes_unlocked_and_ready_turns() {
+        let obj = FirstBind::default();
+        let mut wait = BindWait::default();
+        let result = obj.guarded(|| false, 7, || 9, Some(&mut wait));
+        assert_eq!(result, 9);
+        assert_eq!((wait.state, wait.us, wait.stripes), ("none", 0, 0));
+        assert!(!obj.done());
+
+        let lock = Mutex::new(());
+        let held = wait.acquire(&lock, &obj.0, 64, || unreachable!());
+        assert_eq!((wait.state, wait.stripes), ("ready", 64));
+        obj.after_lock(held, true, || assert!(lock.try_lock().is_err()));
+        assert!(obj.done());
+        let mut fresh = BindWait::default();
+        assert_eq!(obj.guarded(|| unreachable!(), 7, || 11, Some(&mut fresh)), 11);
+        assert_eq!((fresh.state, fresh.us, fresh.stripes), ("none", 0, 0));
+    }
+
+    #[test]
+    fn first_bind_trace_separates_busy_completed_and_still_first() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        for finished in [false, true] {
+            let lock = Mutex::new(());
+            let obj = FirstBind::default();
+            let mut wait = BindWait::default();
+            std::thread::scope(|scope| {
+                let held = lock.lock().unwrap();
+                let (notify, busy) = channel::<()>();
+                let lock = &lock;
+                let obj = &obj;
+                let sample = &mut wait;
+                let worker = scope.spawn(move || {
+                    let turn = sample.acquire(lock, &obj.0, 4096, || notify.send(()).unwrap());
+                    obj.after_lock(turn, true, || {
+                        assert_eq!(obj.done(), finished);
+                        assert_eq!(lock.try_lock().is_ok(), finished);
+                    });
+                });
+                busy.recv_timeout(Duration::from_secs(15)).unwrap();
+                if finished {
+                    obj.after_lock(held, true, || {});
+                } else {
+                    drop(held);
+                }
+                worker.join().unwrap();
+            });
+            assert_eq!(wait.stripes, 4096);
+            assert_eq!(wait.state, if finished { "busy_done" } else { "busy_first" });
+            assert!(obj.done());
+        }
     }
 
     #[test]

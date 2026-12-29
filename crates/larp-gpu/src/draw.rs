@@ -10701,8 +10701,9 @@ impl State {
                 // Keep the outer timer for contention. Time the API inside
                 // the first-bind guard so waiting cannot train a warm-up.
                 let mut api_us = 0;
+                let mut wait = crate::pipeline::host::BindWait::default();
                 let timed = || {
-                    api_us = first.run(pso.as_raw() as usize, || {
+                    api_us = first.run_traced(pso.as_raw() as usize, &mut wait, || {
                         let start = std::time::Instant::now();
                         set_pipeline();
                         start.elapsed().as_micros() as u64
@@ -10720,6 +10721,9 @@ impl State {
                     tracing::info!(
                         elapsed_us,
                         api_us,
+                        guard = wait.state,
+                        guard_us = wait.us,
+                        guard_slots = wait.stripes,
                         bind,
                         variant,
                         kind = if compute { "compute" } else { "graphics" },

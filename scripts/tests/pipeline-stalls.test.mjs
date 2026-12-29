@@ -138,3 +138,51 @@ test("a variant is reported separately and never trains the base description", (
         assert.throws(() => parseBind(base + suffix));
     }
 });
+
+const traced = (gate, us, slots, key = a, api = 11, total = 900, bind = "first") =>
+    line(key, total, "graphics", bind).replace("INFO gpu:", " INFO larp_gpu::draw:") +
+    ' api_us=' + api + ' guard="' + gate + '" guard_us=' + us + ' guard_slots=' + slots;
+
+test("separate acquisition from the API and other elapsed work", () => {
+    const map = new Map();
+    const rows = [
+        traced("none", 0, 0, a, 600), traced("ready", 3, 4096),
+        traced("busy_first", 612, 4096), traced("busy_done", 861, 4096),
+    ];
+    for (const row of rows) assert.equal(addTiming(map, row), true);
+    const total = map.get("graphics.first");
+    assert.equal(total.calls, 4);
+    assert.equal(total.elapsedUs, 3600);
+    assert.equal(total.apiUs, 633);
+    assert.equal(total.outsideApiUs, 2967);
+    assert.deepEqual(total.guard, {
+        stripes: 4096, none: 1, ready: 1, busy_done: 1, busy_first: 1,
+        acquisitionUs: 1476, busyDoneUs: 861, busyFirstUs: 612, otherUs: 1491,
+    });
+    assert.deepEqual(parseBind(rows[0]), { key: a, us: 600 });
+    assert.equal(parseBind(rows[2]), null);
+    assert.equal(parseBind(traced("busy_first", 120, 64, b, 550, 780, "concurrent_first")), null);
+    assert.equal(JSON.stringify(total).includes(a), false);
+});
+
+test("reject misleading guard records and mixed timing inputs", () => {
+    const clean = traced("busy_first", 880, 64);
+    for (const bad of [traced("bad", 1, 64), traced("none", 1, 0), traced("none", 0, 64),
+        traced("busy_done", 2, 0), traced("ready", 2, 128), traced("ready", 890, 4096),
+        clean.replace(" api_us=11", ""), clean.replace("guard_us=880", "guard_us="),
+        clean.replace("guard_slots=64", "guard_slots=064"), clean.replace('guard="busy_first"', ""),
+        clean + " guard_slots=64", clean + " guard=", clean + " guard_us=bad",
+        clean.replace("INFO", "WARN"), "WARN unrelated: " + clean, clean.replace("larp_gpu", "mock_larp_gpu")]) {
+        assert.throws(() => addTiming(new Map(), bad));
+        assert.throws(() => parseBind(bad));
+    }
+    const old = line(a, 800) + " api_us=11";
+    for (const [left, right] of [[clean, old], [old, clean],
+        [clean, traced("ready", 33, 4096, b, 10, 850, "repeat")]]) {
+        const map = new Map();
+        assert.equal(addTiming(map, left), true);
+        const first = JSON.stringify([...map]);
+        assert.throws(() => addTiming(map, right));
+        assert.equal(JSON.stringify([...map]), first);
+    }
+});

@@ -171,6 +171,24 @@ The first attempt took twelve high bits from the existing address mix. That left
 
 Run the [focused checks](check-experiments.md) and compare cold and warm runs with [the slow bind procedure](continuation-map.md). Keep trace collection separate from scoring. Check device removal, crashes, nonmatching draws and unexpected memory growth on each adapter. A reduction in unrelated waits cannot improve a scene dominated by repeated calls to already bound objects. No shader, cache file, drawing order or quality setting changes in this experiment.
 
+### Separate lock acquisition from driver work
+
+Use the unscored trace described in [slow pipeline switches](continuation-map.md). Compare `LARP_PSO_BIND_HANDOFF=1` and `wide` in separate processes with `LARP_PSO_BIND_TRACE_US=500`. Keep prebinding and every other choice fixed. Run `node scripts/pipeline-stalls.mjs --timing session.log` on each completed private log. Disable tracing on both sides before scoring.
+
+For a slow call the outer interval contains lock acquisition, driver time and other work. The new `guard` section separates these intervals without adding them twice. It counts only reported calls, so it cannot show all locks or all contention. Each worker can overlap other workers.
+
+| Field | Interpretation |
+| --- | --- |
+| `stripes` | 64 or 4,096 when a recorded call used the guard. Zero means this group has no observed lock attempt. |
+| `none` | No lock attempt. A completed first use and a disabled guard can both produce this result. Keep the guard enabled. |
+| `ready` | The lock was available to the first probe. |
+| `busy_done` | The first probe found the lock busy. The exact object's first bind was complete when this worker obtained it. |
+| `busy_first` | The first probe found the lock busy. This object still required a first bind when the worker obtained it. Check for unrelated contention or an earlier unsuccessful attempt. |
+| `acquisitionUs` | Total elapsed microseconds from the probe through acquisition, including scheduling. `busyFirstUs` and `busyDoneUs` are subsets. |
+| `otherUs` | Total elapsed time excluding both acquisition and the driver call, including rounding. |
+
+Use the earlier `apiUs` field for driver cost. The offline warm-up selector continues to exclude concurrent first binds and uses only the measured API cost when present. A long wait with a short call supplies no reason to warm that pipeline. A legacy timing log has no guard breakdown. Do not combine different formats or policies. The trace probe itself changes the length of the critical section. Check release and debug-layer behavior independently.
+
 ## Ray-tracing preparation inputs
 
 This trial compares the last **issued** compute inputs with the next dispatch in one pass. It never advances the saved values on a decode hit. The index decoder, position decoder, instance pass and triangle copies each start from fresh bindings. A zero source is always written. Compare all 64 source bits. Keep every output address, table switch, barrier, dispatch, geometry and shader unchanged.

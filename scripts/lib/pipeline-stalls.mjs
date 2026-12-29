@@ -6,7 +6,7 @@ const maxRuns = 16;
 const maxKeysPerRun = 131072;
 const marker = /(?:^|\s)PSO bind: SetPipelineState(?:\s|$)/;
 const color = /\x1b\[[0-9;]*m/g;
-const field = /(?:^|\s)(elapsed_us|api_us|bind|kind|prewarmed|variant|blob)=("[^"\r\n]*"|[^\s"]+)(?=\s|$)/g;
+const field = /(?:^|\s)(elapsed_us|api_us|bind|kind|prewarmed|variant|blob|guard|guard_us|guard_slots)=("[^"\r\n]*"|[^\s"]+)(?=\s|$)/g;
 const blob = /^[0-9a-f]{32}$/;
 
 function duration(value) {
@@ -14,6 +14,40 @@ function duration(value) {
     const n = Number(value);
     if (!Number.isSafeInteger(n)) throw new Error("Bind duration is too large.");
     return n;
+}
+
+function readWait(row, line, elapsed, api) {
+    const fields = ["guard", "guard_us", "guard_slots"];
+    const given = fields.filter(key => key in row).length;
+    const count = (line.match(/(?:^|\s)(?:guard|guard_us|guard_slots)=/g) ?? []).length;
+    if (!given && !count) return null;
+    if (given !== fields.length || count !== fields.length || api === null ||
+        !["none", "ready", "busy_done", "busy_first"].includes(row.guard)) {
+        throw new Error("Incomplete or invalid first-bind observation.");
+    }
+    if (!/^ *(?:\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?Z +)?INFO +larp_gpu::draw: PSO bind: SetPipelineState /.test(line)) {
+        throw new Error("Unexpected first-bind observation source.");
+    }
+    const us = duration(row.guard_us), slots = duration(row.guard_slots);
+    if (us > elapsed - api || (row.guard === "none" ? slots !== 0 || us !== 0 : slots !== 64 && slots !== 4096)) {
+        throw new Error("Inconsistent first-bind observation.");
+    }
+    return { state: row.guard, us, slots };
+}
+
+function recordWait(group, sample) {
+    const read = sample.wait;
+    if (read === null) return;
+    const result = group.guard ??= {
+        stripes: 0, none: 0, ready: 0, busy_done: 0, busy_first: 0,
+        acquisitionUs: 0, busyDoneUs: 0, busyFirstUs: 0, otherUs: 0,
+    };
+    if (read.slots) result.stripes = read.slots;
+    result[read.state]++;
+    result.acquisitionUs += read.us;
+    if (read.state === "busy_first") result.busyFirstUs += read.us;
+    if (read.state === "busy_done") result.busyDoneUs += read.us;
+    result.otherUs += sample.elapsed - sample.api - read.us;
 }
 
 function event(line, training) {
@@ -46,7 +80,8 @@ function event(line, training) {
     const primed = row.prewarmed === "true";
     if (training && primed) throw new Error("Training needs unprimed control logs.");
     const variant = row.variant === "true";
-    return { key: row.blob, kind: row.kind, bind: row.bind, elapsed, api, primed, variant };
+    const wait = readWait(row, line, elapsed, api);
+    return { key: row.blob, kind: row.kind, bind: row.bind, elapsed, api, primed, variant, wait };
 }
 
 export function parseBind(line) {
@@ -64,12 +99,21 @@ export function addTiming(groups, line) {
     if (!sample) return false;
     if (sample.api === null) throw new Error("Timing reports require api_us on every bind.");
     if (sample.elapsed < MIN_US) return false;
+    // A run has one trace format and one process-wide cold lock policy.
+    // Every group may begin with unlocked repeat calls.
+    for (const prior of groups.values()) {
+        if (Boolean(prior.guard) !== Boolean(sample.wait) ||
+            (prior.guard?.stripes && sample.wait?.slots && prior.guard.stripes !== sample.wait.slots)) {
+            throw new Error("Use a single trace format and lock configuration.");
+        }
+    }
     const label = sample.kind + "." + (sample.variant ? "variant" : sample.bind);
     const group = groups.get(label) ?? {
         calls: 0, prewarmed: 0, slowApi: 0, slowOuterOnly: 0,
         elapsedUs: 0, apiUs: 0, outsideApiUs: 0,
     };
     if (!Number.isSafeInteger(group.elapsedUs + sample.elapsed)) throw new Error("Timing total is too large.");
+    recordWait(group, sample);
     group.calls++;
     if (sample.primed) group.prewarmed++;
     if (sample.api >= MIN_US) group.slowApi++;

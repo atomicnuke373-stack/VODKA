@@ -51,12 +51,14 @@ fn resolve(mode: Choice, key: usize) -> (&'static Mutex<()>, bool) {
     }
 }
 
-pub(super) fn turn(key: usize) -> (&'static Mutex<()>, bool) {
+pub(super) fn turn(key: usize) -> (&'static Mutex<()>, bool, usize) {
     static MODE: OnceLock<Choice> = OnceLock::new();
     let mode = MODE.get_or_init(|| {
         select(std::env::var("LARP_PSO_BIND_HANDOFF").ok().as_deref(), allowed)
     });
-    resolve(*mode, key)
+    let (lock, handoff) = resolve(*mode, key);
+    let stripes = if *mode == Choice::Wide { WIDE.len() } else { FIRST_BIND_LOCKS.len() };
+    (lock, handoff, stripes)
 }
 
 #[cfg(test)]
