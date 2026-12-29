@@ -700,6 +700,13 @@ impl Miss {
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
     pub(super) fn serve<'a>(self, request: &Request, compressed: SourceBytes<'a>) -> Result<Entry<'a>, HRESULT> {
+        self.serve_checked(request, compressed, |_| None)
+    }
+
+    pub(super) fn serve_checked<'a>(
+        self, request: &Request, compressed: SourceBytes<'a>,
+        recheck: impl FnOnce(bool) -> Option<Arc<Vec<u8>>>,
+    ) -> Result<Entry<'a>, HRESULT> {
         let size = request.destination_size as usize;
         let Some((key, limit)) = self.0 else {
             // Keep retryable decodes private even with the cache disabled. A
@@ -713,13 +720,20 @@ impl Miss {
             };
         };
         let releases = RELEASES.load(Relaxed);
-        let mut data = match take_spare(size, limit) {
-            Some(data) => data,
-            None => allocate_output(request, Vec::try_reserve_exact, release_decoded)?,
+        let (mut data, fresh) = match take_spare(size, limit) {
+            Some(data) => (data, false),
+            None => (allocate_output(request, Vec::try_reserve_exact, release_decoded)?, true),
         };
-        // #820/#827: a decoder may have written part of a block when it
-        // fails, with no reliable byte count. Keep the same source alive
-        // through recovery and any final replay inside into_destination.
+        #[cfg(test)]
+        tests::replay27::after_reserve(request);
+        if let Some(peer) = recheck(fresh) {
+            // Return a borrowed empty vector only under the same release
+            // generation and pressure checks. Drop unused new storage.
+            if !fresh {
+                keep_spares(releases, std::iter::once(data));
+            }
+            return Ok(Entry::Decoded(peer));
+        }
         if inflate_uninit(&compressed, &mut data, size).is_err() {
             keep_spares(releases, std::iter::once(data));
             return Ok(Entry::Replay(compressed));

@@ -339,6 +339,8 @@ const nodeSuites = [
         "v16 retains disqualifying texture observations across all samples",
         "v17 distinguishes heap placement and refill work from reference walks",
         "v17 refuses incomplete, inconsistent or mixed counter records",
+        "v18 counts a late peer only after the destination was written",
+        "v18 refuses incomplete, inconsistent or mixed counter records",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -351,6 +353,7 @@ const nodeSuites = [
         "coverage requires current gameplay records and cannot treat a missing count as active",
         "the complete RT pair keeps texture exclusions and separates work from requests",
         "the heap comparison treats search, skips and refill as distinct",
+        "the peer control includes both early checks with only the extra probe varied",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -697,6 +700,26 @@ const snapshotChecks = [
 ];
 const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
 const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for six paths";
+const peerReads = [
+    ...names("modules::dstorage::inflate_cache::prefetch::audit", [
+        "prefetch27_unresolved_candidates_and_errors_never_count_as_writes",
+    ]),
+    ...names("modules::dstorage::inflate_cache::prefetch::tests", [
+        "peer_trials_are_explicit_and_cannot_replace_joint_or_split_reads",
+        "the_final_probe_can_retry_contention_but_never_bypasses_pressure",
+        "prefetch27_declines_invalid_or_unsuitable_input_before_any_probe",
+        "prefetch27_generation_and_each_dimension_are_authoritative",
+        "prefetch27_does_not_wait_and_retries_only_after_a_busy_lookup_or_new_publication",
+        "prefetch27_pressure_and_invalid_lengths_leave_the_reference_bit_untouched",
+        "prefetch27_forecast_is_same_open_exact_contiguous_and_nonwrapping",
+    ]),
+    ...names("modules::dstorage::inflate_cache::tests::replay27", [
+        "prefetch27_forced_overlap_uses_the_peer_and_preserves_read_errors",
+        "a_peer_published_after_reservation_avoids_only_the_second_decode",
+        "prefetch27_successful_short_writes_clear_every_remaining_held_byte",
+    ]),
+];
+
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
     "fullest_fit_skips_fragmented_heaps_and_keeps_first_tie",
@@ -1350,6 +1373,9 @@ export function plan() {
         suite("Buffer heap control", gpu, "continuation", bufferControl),
         suite("Buffer heap search", gpu, "compiler-trials", bufferTrial),
         suite("Buffer heap diagnostics", gpu, "compiler-trials,diagnostics", bufferTrial),
+        suite("Shared decode", "larp-hle", "", peerReads),
+        suite("Shared decode continuation", "larp-hle", "continuation", peerReads),
+        suite("Shared decode diagnostics", "larp-hle", "diagnostics", peerReads),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

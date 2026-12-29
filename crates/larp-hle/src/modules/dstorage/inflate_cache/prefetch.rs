@@ -17,13 +17,60 @@ fn slot(offset: u64, compressed: u32, decoded: u32) -> usize {
     (value.wrapping_mul(0x9e3779b97f4a7c15) >> (64 - SLOTS.ilog2())) as usize
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Peers {
+    #[default]
+    Off,
+    Standard,
+    Fresh,
+    Ready,
+}
+
+impl Peers {
+    fn select(value: &str, clean: bool, mixed: bool, continuation: bool) -> Self {
+        if !clean || mixed || continuation {
+            return Self::Off;
+        }
+        match value {
+            "standard" => Self::Standard,
+            "fresh" => Self::Fresh,
+            "ready" => Self::Ready,
+            _ => Self::Off,
+        }
+    }
+
+    fn recheck(self, fresh: bool) -> bool {
+        self == Self::Ready || (self == Self::Fresh && fresh)
+    }
+}
+
+#[inline]
+fn policy() -> Peers {
+    #[cfg(test)]
+    if let Some(late) = super::tests::replay27::late_policy() {
+        return if late { Peers::Ready } else { Peers::Standard };
+    }
+    if larp_gpu::joint::reuse() {
+        return Peers::Standard;
+    }
+    if cfg!(feature = "continuation") {
+        return Peers::Off;
+    }
+    static MODE: std::sync::OnceLock<Peers> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let Ok(value) = std::env::var("LARP_INFLATE_PEERS") else { return Peers::Off };
+        Peers::select(
+            &value, std::env::var("LARP_NO_MODS").as_deref() == Ok("1"),
+            std::env::var_os("VODKA_TEST_JOINT").is_some() || larp_gpu::joint::active()
+                || super::reuse::mode().record_minimum().is_some(),
+            cfg!(feature = "continuation"),
+        )
+    })
+}
+
 #[inline]
 pub(super) fn enabled() -> bool {
-    #[cfg(test)]
-    if super::tests::replay27::armed() {
-        return true;
-    }
-    larp_gpu::joint::reuse()
+    policy() != Peers::Off
 }
 
 pub(super) fn publish(key: Key) {
@@ -60,6 +107,7 @@ pub(in crate::modules::dstorage) struct Watch {
     seen: u64,
     audit: bool,
     sequential: bool,
+    peers: Peers,
 }
 
 // Sampling the stamp *before* lookup closes the gap between an ordinary miss
@@ -68,7 +116,8 @@ pub(in crate::modules::dstorage) fn lookup(
     request: &Request,
     buffer: bool,
 ) -> (Lookup, Option<Watch>) {
-    let active = enabled();
+    let peers = policy();
+    let active = peers != Peers::Off;
     if !active
         || !eligible(
             active,
@@ -94,7 +143,10 @@ pub(in crate::modules::dstorage) fn lookup(
         Lookup::Miss(Miss(Some((key, limit)))) if matches!(key.source, Source::File { .. }) => {
             let audit = larp_gpu::joint::auditing();
             let sequential = audit && audit::begin(*key);
+            #[cfg(feature = "diagnostics")]
+            larp_gpu::trial_counts::ZLIB_WATCH.add(1);
             Some(Watch {
+                peers,
                 key: *key,
                 limit: *limit,
                 index,
@@ -144,6 +196,14 @@ impl Watch {
         let stamp = PUBLISHED[self.index].load(Acquire);
         let key = self.key;
         let (status, data) = self.probe(stamp, || super::shard(&key), super::pressure);
+        #[cfg(feature = "diagnostics")]
+        if status == Outcome::Ready {
+            if before_read {
+                larp_gpu::trial_counts::ZLIB_READ.add(1);
+            } else {
+                larp_gpu::trial_counts::ZLIB_DECODE.add(1);
+            }
+        }
         if self.audit {
             audit::checked(before_read, status, self.sequential, self.key.size);
         }
@@ -156,6 +216,43 @@ impl Watch {
 
     pub(in crate::modules::dstorage) fn before_decode(&mut self) -> Option<Arc<Vec<u8>>> {
         self.ready(false)
+    }
+
+    // Only a successful read and successful reservation reach this point.
+    // An unchanged stamp costs one atomic load. Busy never waits or spins.
+    pub(in crate::modules::dstorage) fn after_reserve(&mut self, fresh: bool) -> Option<Arc<Vec<u8>>> {
+        if !self.peers.recheck(fresh) {
+            return None;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            if fresh {
+                larp_gpu::trial_counts::ZLIB_FRESH.add(1);
+            } else {
+                larp_gpu::trial_counts::ZLIB_SPARE.add(1);
+            }
+        }
+        let stamp = PUBLISHED[self.index].load(Acquire);
+        let key = self.key;
+        let (status, bytes) = self.probe(stamp, || super::shard(&key), super::pressure);
+        #[cfg(feature = "diagnostics")]
+        {
+            larp_gpu::trial_counts::ZLIB_BUSY.add(u64::from(status == Outcome::Busy));
+            larp_gpu::trial_counts::ZLIB_READY.add(u64::from(status == Outcome::Ready));
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = status;
+        bytes
+    }
+
+    pub(in crate::modules::dstorage) fn finished_late(&self, _len: usize, _success: bool) {
+        #[cfg(feature = "diagnostics")]
+        if _success {
+            larp_gpu::trial_counts::ZLIB_DONE.add(1);
+            larp_gpu::trial_counts::ZLIB_BYTES.add(_len as u64);
+        } else {
+            larp_gpu::trial_counts::ZLIB_FAILED.add(1);
+        }
     }
 
     pub(in crate::modules::dstorage) fn completed(&self, before_read: bool, success: bool) {
@@ -451,11 +548,53 @@ mod tests {
             index: 0,
             audit: false,
             sequential: false,
+            peers: Peers::Standard,
         }
     }
 
     fn off() -> ZlibReclaim {
         ZlibReclaim::Off
+    }
+
+    #[test]
+    fn peer_trials_are_explicit_and_cannot_replace_joint_or_split_reads() {
+        for (key, value, fresh, spare) in [
+            ("standard", Peers::Standard, false, false),
+            ("fresh", Peers::Fresh, true, false),
+            ("ready", Peers::Ready, true, true),
+        ] {
+            assert_eq!(Peers::select(key, true, false, false), value);
+            assert_eq!(value.recheck(true), fresh);
+            assert_eq!(value.recheck(false), spare);
+            for (clean, mixed, packaged) in [(false, false, false), (true, true, false), (true, false, true)] {
+                assert_eq!(Peers::select(key, clean, mixed, packaged), Peers::Off);
+            }
+        }
+        for key in ["", "1", "on", "READY", "fresh "] {
+            assert_eq!(Peers::select(key, true, false, false), Peers::Off);
+        }
+    }
+
+    #[test]
+    fn the_final_probe_can_retry_contention_but_never_bypasses_pressure() {
+        let key = file(2, 4096, 2048, 4096);
+        let mut w = watch(key);
+        let contents = Arc::new(vec![0x71; 4096]);
+        let mut cache = Shard::default();
+        cache.insert(key, contents.clone(), 8192, &mut Vec::new());
+        let bucket = Mutex::new(cache);
+        let held = bucket.lock().unwrap();
+        assert_eq!(w.probe(101, || &bucket, off).0, Outcome::Busy);
+        drop(held);
+        assert_eq!(w.probe(101, || &bucket, || ZlibReclaim::Adaptive).0, Outcome::Pressure);
+        assert_eq!(w.probe(101, || panic!("no new publication"), off).0, Outcome::NoChange);
+        assert!(!bucket.lock().unwrap().data[&key].1);
+        let (ready, value) = w.probe(102, || &bucket, off);
+        assert_eq!(ready, Outcome::Ready);
+        assert!(Arc::ptr_eq(&contents, &value.unwrap()));
+        let held = bucket.lock().unwrap();
+        assert_eq!(held.used, contents.capacity());
+        assert!(held.data[&key].1);
     }
 
     #[test]

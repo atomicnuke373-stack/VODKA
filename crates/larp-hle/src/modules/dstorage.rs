@@ -2245,11 +2245,29 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         return result;
     }
     if let Some(miss) = miss {
-        let entry = miss.serve(request, source)?;
+        // Search the exact same admitted key again only for watched
+        // file-to-buffer requests. A peer hit has already been stored.
+        // It must not be counted or enqueued as another new decode.
+        let mut borrowed = false;
+        let entry = if let Some(watch) = overlap.as_mut() {
+            miss.serve_checked(request, source, |fresh| {
+                let peer = watch.after_reserve(fresh)?;
+                borrowed = true;
+                Some(peer)
+            })?
+        } else {
+            miss.serve(request, source)?
+        };
         if let inflate_cache::Entry::Decoded(bytes) = &entry {
-            // The RAM cache already owns the verified prefix. Give the
-            // disk writer a share only after the destination succeeded.
-            let result = write_decoded(request, into, None, |out| entry.fill(request, out))?;
+            let result = write_decoded(request, into, None, |out| entry.fill(request, out));
+            if borrowed {
+                if let Some(watch) = &overlap {
+                    watch.finished_late(bytes.len(), result.is_ok());
+                }
+                return result;
+            }
+            // Share a fresh decode with the disk writer only after a successful write.
+            let result = result?;
             score::unpacked(request, bytes.len());
             if let Some(store) = wanted
                 && let Some(kept) = stats::timed(Phase::Store, || store.keep_shared(bytes))

@@ -913,3 +913,21 @@ Use `LARP_BUFFER_HEAP_SEARCH` in a native Windows `compiler-trials` process with
 A cut shortens a free run and can only move its start right. On a return, remove each absorbed neighbour from the refill count and add the complete joined run once. Raise both relevant bounds with that final width and the actual left edge. Equality can fit and must be searched. After a failed seek, the bound still covers everything before the saved offset. A released heap takes its search state with it. A new heap in the same slot starts from its own remaining space.
 
 All changes stay under the original per-kind lock. The ordered free map, selection tie rules, placement granularity, growth limits, refill threshold, low-memory checks, worker counts and release ownership stay the same. The switch does not affect preparation, shader identity, cache format, game settings or defaults. Use the [paired checks](check-experiments.md#checking-buffer-heap-work) and time a separate build without diagnostic walks.
+
+## Sharing a block across decompression workers
+
+An admitted file-to-buffer request can miss the RAM cache just before another worker publishes the exact block. The existing consumer can check for a new publication before reading the file and again before decoding. The complete control now requests those same two checks, so the comparison can isolate work after the output allocation.
+
+| Trial value | When to look again |
+| --- | --- |
+| `standard` | Before the read and before decompression |
+| `fresh` | Both standard checks and once after a fresh output reservation |
+| `ready` | Both standard checks and once after any successful output reservation, including a borrowed spare |
+
+Use `LARP_INFLATE_PEERS` on an unmodified experimental build with `LARP_NO_MODS=1`. Joint replay and the continuation package keep their original selection. Leave split record promotion off. The lookup excludes memory sources, writes to title memory, other codecs, verification mode, pressure and requests outside the existing cache limits.
+
+A changed publication number permits a nonblocking probe. It cannot supply data. The cache must match file generation, archive offset, compressed bytes and requested size, and the decoded prefix and full capacity must fit. Recheck pressure with the shard locked. Contention keeps the ordinary path. The lock is gone before writing the destination. A late hit returns a borrowed spare subject to the release generation, drops unused fresh storage and copies exactly the verified prefix. The ordinary write fills the remainder with zeros. Skip the second decode and disk promotion. A failed read or output reservation returns its original failure.
+
+The forced overlap fixture publishes from another request after the consumer has reserved output. The two-check control must perform two reads and two inflations. The extra check must perform two reads and one inflation with the same final image. Repeat the short-read and truncated-file fixtures to verify that a completed peer cannot conceal a failed read.
+
+This leaves the codec, persistent record layout, shader identity, preparation inputs and player settings unchanged. Review the [worker comparison](check-experiments.md#checking-concurrent-decompression) and verify a warm restart.

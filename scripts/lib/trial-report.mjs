@@ -211,6 +211,10 @@ const heapActive = ["BH_BOUND", "BH_PREFIX", "BH_REFILL"];
 const heapChecks = ["BH_LINEAR", "BH_VISITS", "BH_REFILL_LINEAR", "BH_MISMATCH"];
 const heapGroups = [...transientGroups, ["LARP_BUFFER_HEAP_SEARCH", heapActive, [], heapChecks]];
 export const heapNames = Object.freeze([...transientNames, ...heapActive, ...heapChecks]);
+const peerGroups = [...heapGroups, ["LARP_INFLATE_PEERS", ["ZLIB_DONE"], ["ZLIB_BUSY"],
+    ["ZLIB_WATCH", "ZLIB_READ", "ZLIB_DECODE", "ZLIB_FRESH", "ZLIB_SPARE", "ZLIB_READY", "ZLIB_BYTES", "ZLIB_FAILED"]]];
+export const peerNames = Object.freeze([...heapNames, "ZLIB_WATCH", "ZLIB_READ", "ZLIB_DECODE", "ZLIB_FRESH",
+    "ZLIB_SPARE", "ZLIB_BUSY", "ZLIB_READY", "ZLIB_DONE", "ZLIB_BYTES", "ZLIB_FAILED"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -246,6 +250,7 @@ const versions = new Map([
     schema(15, chunkNames, chunkGroups),
     schema(16, transientNames, transientGroups),
     schema(17, heapNames, heapGroups),
+    schema(18, peerNames, peerGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -525,6 +530,14 @@ function describe(values, { revision, fields, definitions }) {
             refills: counts.BH_REFILL, refillLinear: counts.BH_REFILL_LINEAR, mismatch: counts.BH_MISMATCH,
         };
     }
+    if (revision >= 18) {
+        report.peers = {
+            watched: counts.ZLIB_WATCH, beforeRead: counts.ZLIB_READ, beforeDecode: counts.ZLIB_DECODE,
+            fresh: counts.ZLIB_FRESH, spare: counts.ZLIB_SPARE, busy: counts.ZLIB_BUSY,
+            ready: counts.ZLIB_READY, completed: counts.ZLIB_DONE, prefixBytes: counts.ZLIB_BYTES,
+            failed: counts.ZLIB_FAILED,
+        };
+    }
     return report;
 }
 
@@ -622,6 +635,9 @@ export function reader() {
                 fail("Counter overflow or reset during the run.");
             }
             current[item[1]] = value;
+        }
+        if (valid.has("ZLIB_FAILED") && current.ZLIB_FAILED !== 0n) {
+            fail("Late peer destination write failed.");
         }
         if (valid.has("BH_MISMATCH") && current.BH_MISMATCH !== 0n) {
             fail("Buffer heap comparison failed.");

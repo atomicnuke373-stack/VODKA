@@ -40,6 +40,7 @@ const settings = new Map([
     ["LARP_PSO_BIND_HANDOFF", ["spread", "wide", "1", "0"]],
     ["LARP_RT_TRANSIENT_POOL", ["combined", "locks", "sample", "empty", "borrow"]],
     ["LARP_BUFFER_HEAP_SEARCH", ["combined", "search", "bounds", "prefix", "refill"]],
+    ["LARP_INFLATE_PEERS", ["ready", "fresh", "standard"]],
 ]);
 
 export class PlanError extends Error {}
@@ -51,7 +52,7 @@ const logs = "LARP_LOG_TRIAL_COUNTS";
 const placement = "LARP_DIRECT_SLAB_FIT";
 const direct = "LARP_FED_DIRECT";
 const handoff = "LARP_PSO_BIND_HANDOFF";
-const workers = new Set(["LARP_THIN_LARGEST_FIRST", "LARP_CBV_SCRATCH_REUSE", handoff, "LARP_RT_TRANSIENT_POOL", "LARP_BUFFER_HEAP_SEARCH"]);
+const workers = new Set(["LARP_THIN_LARGEST_FIRST", "LARP_CBV_SCRATCH_REUSE", handoff, "LARP_RT_TRANSIENT_POOL", "LARP_BUFFER_HEAP_SEARCH", "LARP_INFLATE_PEERS"]);
 const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS",
     "VODKA_TEST_SLAB_INDEX", "VODKA_TEST_NATIVE_BANDS", "VODKA_TEST_UPLOAD_SEARCH",
     "LARP_PSO_PREBIND", "LARP_PSO_BIND_TRACE_US", "LARP_THIN_TRACE_MS"];
@@ -105,6 +106,7 @@ export function trialPlan(name) {
         timing.LARP_PSO_FIRST_BIND_LOCK = "1";
         timing.LARP_THIN_STEAL_SMALLEST = "1";
         timing[handoff] = "0";
+        if (!grouped) timing.LARP_INFLATE_PEERS = "standard";
     }
     Object.assign(timing, Object.fromEntries(flags));
     const absent = [...settings.keys(), control, direct, bins, ...legacy].filter(k => !(k in timing));
@@ -178,6 +180,10 @@ function observations(plan, report) {
             seen: expected !== null && recorded.includes(expected),
         });
     }
+    result.peerWork = {
+        beforeRead: active("ZLIB_READ"), beforeDecode: active("ZLIB_DECODE"), fresh: active("ZLIB_FRESH"),
+        spare: active("ZLIB_SPARE"), ready: active("ZLIB_READY"), completed: active("ZLIB_DONE"),
+    };
     result.heapWork = {
         bounded: active("BH_BOUND"), prefix: active("BH_PREFIX"), refill: active("BH_REFILL"),
     };
@@ -209,8 +215,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v17" || report.phase !== "play") {
-        throw new PlanError("Use a v17 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v18" || report.phase !== "play") {
+        throw new PlanError("Use a v18 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.
