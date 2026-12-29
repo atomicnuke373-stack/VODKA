@@ -1,0 +1,101 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { checkEnvironment, plan, verify } from "../lib/experiment-checks.mjs";
+
+function complete(step) {
+    const names = step.expected;
+    return {
+        status: 0,
+        stdout: [
+            "running " + names.length + " tests",
+            ...names.map(name => "test " + name + " ... ok"),
+            "test result: ok. " + names.length +
+                " passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.02s",
+        ].join("\r\n"),
+        stderr: "Running library tests\r\n" + step.marker + "\r\n",
+    };
+}
+
+test("all selectors are literal, bounded, isolated and checked", () => {
+    const suites = plan().filter(step => step.kind === "rust");
+    assert.deepEqual(suites.map(s => s.expected.length), [45, 8, 58, 8, 78, 1, 1, 1]);
+    for (const step of suites) {
+        const { args, expected, marker } = step;
+        assert.ok(args.includes("--lib") && args.includes("--locked") && args.includes("--exact"));
+        assert.ok(args.includes("--test-threads=1"));
+        assert.equal(args.includes("--ignored"), Boolean(marker));
+        assert.equal(args.includes("--no-capture"), Boolean(marker));
+        assert.ok(args.join(" ").length < 8000);
+        assert.deepEqual(args.slice(-expected.length), expected);
+        assert.equal(verify(step, complete(step)), expected.length);
+    }
+    const onlyTrial = name => /(?:input_writes|::retained::|pipeline_holds|constant_scan)/.test(name);
+    assert.equal(suites[2].expected.some(onlyTrial), false);
+    assert.equal(suites[4].expected.filter(onlyTrial).length, 17);
+    assert.equal(suites[2].expected.every(n => suites[4].expected.includes(n)), true);
+    assert.equal(suites[0].expected.every(n => suites[2].expected.includes(n)), true);
+    assert.equal(suites.filter(s => s.marker).length, 3);
+    assert.equal(plan().filter(s => s.kind === "build").length, 3);
+});
+
+test("Rust exit zero alone cannot pass", () => {
+    for (const step of plan().filter(s => s.kind === "rust")) {
+        const good = complete(step);
+        for (const stdout of [
+            "", good.stdout.replace(step.expected[0], "other::test"),
+            good.stdout.replace(" ... ok", " ... ignored"),
+            good.stdout.replace("0 failed", "1 failed"),
+            good.stdout.replace("0 ignored", "1 ignored"),
+            good.stdout.replace(/\d+ passed/, "0 passed"),
+            good.stdout + "\n" + good.stdout,
+            good.stdout + "\ntest " + step.expected[0] + " ... ok",
+        ]) assert.throws(() => verify(step, { ...good, stdout }));
+        if (step.marker) {
+            for (const stderr of ["", "skipped", step.marker + " skipped", good.stderr + good.stderr]) {
+                assert.throws(() => verify(step, { ...good, stderr }));
+            }
+        }
+    }
+});
+
+test("reject every interrupted or failed process", () => {
+    for (const step of plan()) {
+        const good = step.kind === "rust" ? complete(step) : { status: 0 };
+        for (const extra of [{ status: null }, { status: 1 }, { error: new Error() }, { signal: "SIGTERM" }]) {
+            assert.throws(() => verify(step, { ...good, ...extra }));
+        }
+        if (step.kind === "build") assert.equal(verify(step, good), 0);
+    }
+});
+
+test("Node suites must exercise all tests", () => {
+    const steps = plan().filter(s => s.kind === "node");
+    assert.deepEqual(steps.map(s => s.expected.length), [11, 5, 5]);
+    function report(names) {
+        const results = names.map((name, i) => "ok " + (i + 1) + " - " + name);
+        return [...results, "# tests " + names.length, "# pass " + names.length,
+            "# fail 0", "# cancelled 0", "# skipped 0", "# todo 0", ""].join("\r\n");
+    }
+    for (const step of steps) {
+        const names = step.expected;
+        const stdout = report(names);
+        assert.equal(verify(step, { status: 0, stdout }), names.length);
+        for (const bad of ["", stdout.repeat(2), report([]), report(names.slice(2)),
+            report(["unexpected", ...names.slice(1)]), report([names[1], ...names.slice(1)]),
+            stdout.replace(/# pass \d+/, "# pass 1"), stdout.replace("skipped 0", "skipped 1")]) {
+            assert.throws(() => verify(step, { status: 0, stdout: bad }));
+        }
+    }
+});
+
+test("require Windows x64 and preserve a clean environment", () => {
+    checkEnvironment("win32", "x64", { DXC: "compiler", RUSTUP_TOOLCHAIN: "toolchain" });
+    assert.throws(() => checkEnvironment("linux", "x64", {}));
+    assert.throws(() => checkEnvironment("win32", "arm64", {}));
+    for (const key of ["larp_rt", "VODKA_TEST_JOINT", "Rustflags", "RUST_TEST_THREADS",
+        "CARGO_BUILD_TARGET", "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER"]) {
+        const env = { [key]: "" };
+        assert.throws(() => checkEnvironment("win32", "x64", env));
+        assert.equal(env[key], "");
+    }
+});

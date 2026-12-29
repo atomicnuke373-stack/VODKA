@@ -1,0 +1,273 @@
+// Focused checks for manual, off-device Windows validation.
+// All commands and exact test filters come from this source file.
+function names(module, entries) {
+    return entries.map(name => module + "::" + name);
+}
+
+const core = [
+    ...names("ownedslab::tests", [
+        "search_requires_an_explicit_development_choice",
+        "same_heap_boundary_fit_requires_a_clear_and_returns_the_full_range",
+        "join_never_crosses_a_live_range_or_displaces_an_ordinary_fit",
+        "rank_ties_follow_vector_order_and_ignore_fragmented_exact_totals",
+        "join_rechecks_after_another_thread_returns_a_suffix_during_growth",
+        "a_miss_can_skip_later_walks_until_a_coalesced_return_raises_the_bound",
+        "rescue_preserves_growth_and_retries_a_failed_driver_allocation_once",
+        "failed_first_clear_leaves_the_tail_usable_without_a_zero_source",
+        "clear_creation_releases_the_lock_and_rechecks_the_old_choice",
+        "reused_slot_queues_zero_and_virgin_slot_does_not",
+        "slot_only_returns_after_last_ref_drop_and_coalesces_off_lock",
+        "fullest_heap_first_drains_sparse_heaps_and_releases_empty_off_lock",
+        "reuse_growth_rolls_back_failure_and_losing_creator_off_lock",
+        "owned_and_uploaded_never_share_a_heap",
+        "budget_gate_only_checks_new_heap_growth",
+    ]),
+    ...names("host::cache_statistics::tests", [
+        "cache_observations_partition_created_objects_without_promoting_unknowns",
+        "no_derived_hits_for_empty_changing_or_inconsistent_counters",
+        "live_counters_cannot_establish_a_hit_even_when_they_match",
+    ]),
+    ...names("host::clear_batch::tests", [
+        "explicit_native_only_and_no_runtime_emulation",
+        "independent_group_preserves_each_destination_and_size",
+        "any_conflict_or_invalid_size_declines_the_entire_batch",
+    ]),
+    ...names("host::tight_hashes::tests", [
+        "policy_is_native_development_only",
+        "accounting_tracks_flags_without_changing_the_requested_width",
+        "skip_ineligible_sizes_and_remember_a_negative_probe",
+        "observation_keeps_the_existing_resource_and_try_keeps_a_valid_compact_one",
+        "refusal_falls_back_once_on_a_live_device_and_skips_later_attempts",
+        "late_refusal_cannot_reactivate_a_removed_device",
+    ]),
+    ...names("pipeline::blobs::tests", [
+        "queued_loads_are_not_disk_loads",
+        "borrowing_a_disk_buffer_is_opt_in_and_development_only",
+        "disk_attempt_keeps_exact_payload_and_a_live_owner",
+        "both_disk_paths_reject_incomplete_or_mutated_entries",
+        "rejected_queued_blob_retries_without_counting_a_load",
+        "cache_summary_reads_cumulative_counters_without_resetting",
+    ]),
+    ...names("pipeline::manifest::tests", [
+        "runtime_trials_preserve_the_same_warm_entries",
+    ]),
+    ...names("detile_gpu::tests", [
+        "detile_batch_defaults_on_and_accepts_kill_switches",
+        "detile_wave_batches_each_arena_once_and_preserves_mixed_writes",
+        "detile_wave_reduces_many_uploads_to_three_transitions",
+        "detile_wave_serializes_aliases_and_skips_non_gpu_waves",
+        "scratch_pool_keeps_a_large_tail_for_the_next_mip",
+    ]),
+    ...names("detile_gpu::shape::tests", [
+        "explicit_native_and_unmodified_only",
+        "variants_keep_the_exact_guard_addressing_and_memory_operations",
+        "groups_never_increase_and_each_active_block_is_written_once",
+    ]),
+    ...names("draw::tests", [
+        "sparse_and_repeated_resets_leave_no_title_or_table_state",
+        "boxed_lists_are_reused_after_reset",
+    ]),
+    ...names("device_test", [
+        "fresh_fence_requires_exact_success_before_readback",
+    ]),
+];
+
+const joint = [
+    ...names("joint_gpu::tests", [
+        "joint_decoder_rejects_collisions_corrupt_ranges_and_stale_slots",
+        "joint_roots_never_inherit_or_omit_changed_payloads",
+        "joint_transform_reuse_is_bitwise_local_and_keeps_boundaries",
+    ]),
+    ...names("rt::decode_pack::tests", [
+        "decode_pack_forecast_matches_emission_across_jobs_eviction_and_last_hit",
+        "compact_keeps_pool_and_initial_state_for_every_budget_threshold",
+        "decode_pack_reclaims_pages_only_on_exact_large_repeats",
+        "decode_pack_keeps_every_root_word_and_each_decoder_separate",
+        "decode_pack_rejects_invalid_layouts_and_overflows_before_allocation",
+        "decode_pack_preserves_pool_class_and_retries_stock_only_on_failure",
+        "decode_pack_uses_independent_exact_trial_and_evidence_switches",
+    ]),
+    ...names("rt::joint_rt_tests", [
+        "joint_decode_raw_layout_keeps_holes_and_packed_forecast_unchanged",
+        "joint_decode_every_root_and_high_address_word_must_match",
+    ]),
+    ...names("rt", [
+        "position_constants_first_bind_repeats_and_all_change_masks",
+    ]),
+];
+
+const trials = [
+    ...names("joint_gpu::retained::tests", [
+        "explicit_native_development_only",
+        "colliding_direct_slots_keep_the_newest_and_recover_older_disjoint_bytes",
+        "compact_reset_preserves_storage_but_drops_every_prediction",
+        "compact_refuses_a_lost_table_or_an_unusable_reservation",
+        "the_hash_never_establishes_identity",
+        "streaming_pauses_only_the_overflow_table_and_can_resume",
+    ]),
+    ...names("rt::decode_pack::tests", [
+        "compact_recording_matches_forecast_with_collisions_and_a_final_overflow_hit",
+    ]),
+    ...names("rt::joint_rt_tests", [
+        "overflow_rescues_a_real_eviction_without_reusing_storage_across_recordings",
+        "recovered_addresses_always_name_an_earlier_complete_decode",
+    ]),
+    ...names("rt::input_writes::tests", [
+        "require_native_hardware_rt_without_another_comparison",
+        "first_write_and_all_change_masks_reconstruct_the_full_arguments",
+        "decoder_hits_do_not_change_inputs_for_the_next_dispatch",
+        "spill_hit_between_real_dispatches_does_not_advance_the_source_or_output",
+    ]),
+    ...names("draw::constant_scan::tests", [
+        "keep_dense_slots_and_require_an_explicit_unmodified_run",
+        "indexed_lookup_rechecks_hints_and_never_confers_root_validity",
+        "bitwise_comparison_preserves_integer_payloads_unaligned_views_and_scalar_tails",
+    ]),
+    ...names("draw::pipeline_holds::tests", [
+        "only_explicit_unmodified_independent_trials",
+        "cold_streams_stay_empty_and_collisions_require_full_identity",
+        "ordinary_reads_and_com_holds_are_unchanged_across_mixed_bindings",
+        "real_state_invalidates_on_list_change_and_recording_reset",
+    ]),
+];
+
+const hle = [
+    ...names("modules::dstorage::inflate_cache::reuse::tests", [
+        "default_and_joint_modes_are_excluded",
+        "search_keeps_order_and_the_first_smallest_fit",
+        "same_order_capacity_reference_bits_and_released_arcs_under_churn",
+        "full_shard_duplicate_never_evicts_or_replaces_the_winner",
+    ]),
+    ...names("modules::dstorage::inflate_cache::tests", [
+        "spare_buffers_fit_closely_and_stay_within_one_workers_bound",
+        "pressure_releases_cache_ownership_but_keeps_active_copies",
+        "concurrent_misses_cannot_double_charge_or_override_a_value",
+        "repeated_decode_matches_bytes_and_never_reuses_a_mutated_memory_source",
+    ]),
+];
+
+const nodeSuites = [
+    ["pipeline-stalls", [
+        "graphics records can carry quotes and colour",
+        "prefer measured API cost and exclude concurrent waiting",
+        "invalid, primed and incomplete evidence fails before ranking",
+        "two stalls in one run cannot stand in for two independent walks",
+        "sort by coverage, lower median time and stable name",
+        "require at least half of larger control sets",
+        "bounded profile matches the renderer input format",
+        "timing report separates the driver call from slow outer intervals",
+        "never fabricate API time from old logs or invalid measurements",
+        "a long guard delay alone cannot add a pipeline to the selection",
+        "a variant is reported separately and never trains the base description",
+    ]],
+    ["presentmon", [
+        "two metric formats and exact QPC deltas keep all application intervals",
+        "tail rounds up and mean uses time rather than averaging instantaneous FPS",
+        "no silent sample deletion and no clock, metric or identity substitutions",
+        "invalid rows produce a public-safe diagnostic",
+        "same interval on either side of 60 Hz is visible without display inference",
+    ]],
+    ["experiment-checks", [
+        "all selectors are literal, bounded, isolated and checked",
+        "Rust exit zero alone cannot pass",
+        "reject every interrupted or failed process",
+        "Node suites must exercise all tests",
+        "require Windows x64 and preserve a clean environment",
+    ]],
+];
+
+const warp = [
+    ["Texture uploads", "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte",
+        "detile parity warp=true cases=66 writes=132"],
+    ["Geometry bounds", "rt::meshlet_bounds_tests::warp_checks_geometry_inputs",
+        "WARP geometry inputs verified with bounds and output guards"],
+    ["Compact geometry", "rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs",
+        "WARP compact positions verified for four input paths"],
+];
+
+const features = feature => feature ? ["--features", feature] : [];
+const cargo = ["--locked", "--jobs", "2", "--color", "never"];
+function suite(title, pkg, feature, expected, marker = "") {
+    if (!expected.length || new Set(expected).size !== expected.length ||
+        expected.some(name => !/^[a-z0-9_]+(?:::[a-z0-9_]+)+$/.test(name))) {
+        throw new Error("Invalid test selection for " + title);
+    }
+    if (marker && expected.length !== 1) throw new Error("Run each WARP test alone");
+    const filters = ["--exact", "--format", "pretty", "--test-threads=1"];
+    if (marker) filters.push("--ignored", "--no-capture");
+    return {
+        title, tool: "cargo", kind: "rust", expected: [...expected], marker,
+        args: ["test", ...cargo, "-p", pkg, "--lib", ...features(feature), "--", ...filters, ...expected],
+    };
+}
+
+export function plan() {
+    const steps = nodeSuites.map(([name, expected]) => ({
+        title: name, tool: "node", kind: "node", expected: [...expected],
+        args: ["--test", "--test-reporter=tap", "scripts/tests/" + name + ".test.mjs"],
+    }));
+    const gpu = "larp-gpu";
+    steps.push(
+        suite("GPU controls", gpu, "", core),
+        suite("Streaming controls and trials", "larp-hle", "", hle),
+        suite("Continuation paths", gpu, "continuation", [...core, ...joint]),
+        suite("Continuation streaming", "larp-hle", "continuation", hle),
+        suite("Combined experiments", gpu, "compiler-trials", [...core, ...joint, ...trials]),
+        ...warp.map(([title, name, marker]) => suite(title, gpu, "compiler-trials", [name], marker)),
+    );
+    for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
+        steps.push({
+            title: "Runtime " + feature, kind: "build", tool: "cargo",
+            args: ["check", ...cargo, "-p", "larp", "--bin", "vodka", ...features(feature)],
+        });
+    }
+    return steps;
+}
+
+export function checkEnvironment(platform, arch, env) {
+    if (platform !== "win32" || arch !== "x64") throw new Error("Use an isolated Windows x64 machine");
+    // Preserve the operator's environment. Refuse incompatible inputs instead
+    // of clearing them or changing the selected installation.
+    const unexpected = Object.keys(env).some(key =>
+        /^(?:LARP_|VODKA_|RUST_TEST_|RUSTFLAGS$|CARGO_ENCODED_RUSTFLAGS$|CARGO_BUILD_TARGET$|CARGO_TARGET_.+_RUNNER$)/i.test(key));
+    if (unexpected) throw new Error("Use a clean environment without overrides for runtime, tests or target");
+}
+
+export function verify(step, result) {
+    const fail = message => { throw new Error(step.title + " failed. " + message); };
+    if (result?.error || result?.signal || result?.status !== 0) {
+        fail("The command did not complete successfully");
+    }
+    if (step.kind === "build") return 0;
+    const stdout = (result.stdout ?? "").replaceAll("\r\n", "\n");
+    if (step.kind === "node") {
+        const fields = name => [...stdout.matchAll(new RegExp("^# " + name + " (\\d+)$", "gm"))].map(m => Number(m[1]));
+        const count = fields("tests");
+        const names = [...stdout.matchAll(/^ok [0-9]+ - (.+)$/gm)].map(m => m[1]);
+        const supplied = new Set(names);
+        if (count.length !== 1 || !count[0] || count[0] !== step.expected.length ||
+            names.length !== count[0] || supplied.size !== names.length ||
+            step.expected.some(name => !supplied.has(name)) ||
+            fields("pass").length !== 1 || fields("pass")[0] !== count[0] ||
+            ["fail", "cancelled", "skipped", "todo"].some(name => {
+                const a = fields(name);
+                return a.length !== 1 || a[0] !== 0;
+            })) fail("Incomplete Node test report");
+        return count[0];
+    }
+    if (step.kind !== "rust" || !step.expected?.length) fail("Unknown test suite");
+    const passed = [...stdout.matchAll(/^test ([a-z0-9_:]+) +\.\.\. ok$/gm)].map(m => m[1]);
+    const summary = [...stdout.matchAll(/^test result: (.+)$/gm)];
+    if (summary.length !== 1 || !summary[0][1].startsWith(
+        "ok. " + step.expected.length + " passed; 0 failed; 0 ignored; 0 measured; ")) {
+        fail("Incorrect Rust test totals");
+    }
+    const found = new Set(passed);
+    if (found.size !== passed.length || passed.length !== step.expected.length ||
+        step.expected.some(name => !found.has(name))) fail("At least one named test did not pass");
+    if (step.marker) {
+        const lines = (result.stderr ?? "").replaceAll("\r\n", "\n").split("\n");
+        if (lines.filter(line => line === step.marker).length !== 1) fail("Missing or repeated WARP result");
+    }
+    return passed.length;
+}
