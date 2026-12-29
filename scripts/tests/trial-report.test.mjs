@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, footprintNames, recordNames, commandNames, holdNames, recoveryNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, footprintNames, recordNames, commandNames, holdNames, recoveryNames, loanNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1788,15 +1788,60 @@ test("v27 rejects failed writes and refuses mixed or damaged samples", () => {
     }
 });
 
+function loanSample(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v28 phase=play sample=" + n + " ";
+    return prefix + loanNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v28 separates transferred capacity from posts and misses", () => {
+    const key = "LARP_INFLATE_REUSE";
+    const first = { SP_BYTES: 9007199254740997n, SP_POST: 8 };
+    const r = read(loanSample(1, first) + loanSample(2, {
+        SP_BYTES: first.SP_BYTES + 131072n, SP_POST: 10, SP_CHECK: 5,
+        SP_TAKE: 1, SP_BUSY: 4, SP_LARGE: 2,
+    }));
+    assert.equal(r.format, "vodka-trials-v28");
+    assert.equal(r.scored, false);
+    assert.equal(r.hardwareVerified, false);
+    const d = r.afterFirstSample;
+    assert.deepEqual(d.work, [key]);
+    assert.deepEqual(d.fallback, [key]);
+    assert.deepEqual(d.spareTransfers, {
+        taken: "1", oversized: "2", busy: "4", posts: "2", checked: "5", bytes: "131072",
+    });
+    assert.deepEqual(read(loanSample(1, first)).cumulative.observed, [key]);
+    assert.deepEqual(read(loanSample(1, { SP_CHECK: 1 })).cumulative.work, []);
+    assert.equal(r.cumulative.spareTransfers.bytes, String(first.SP_BYTES + 131072n));
+    assert.equal(read(recoverySample(1)).cumulative.spareTransfers, undefined);
+});
+
+test("v28 rejects failed writes and refuses mixed or damaged samples", () => {
+    for (const key of [...rejectedBuilds, "UH_MISMATCH", "DW_MISMATCH", "MR_MISMATCH", "FP_MISMATCH", "CR_MISMATCH", "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"]) {
+        assert.throws(() => read(loanSample(1, { [key]: 1 })), TrialError);
+        assert.throws(() => read(loanSample(1) + loanSample(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [loanSample(1) + recoverySample(2), recoverySample(1) + loanSample(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of loanNames.slice(recoveryNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(loanSample(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(loanSample(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(loanSample(1, { [key]: 1 }) + loanSample(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...recoveryNames].sort());
-    assert.ok(src.includes('"VODKA trials v27 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...loanNames].sort());
+    assert.ok(src.includes('"VODKA trials v28 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v27 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v28 phase=play sample=1 ";
     const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "FP_MISMATCH", "MR_MISMATCH", "DW_MISMATCH", "UH_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;

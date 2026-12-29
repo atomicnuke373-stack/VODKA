@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { recoveryNames, reader } from "../lib/trial-report.mjs";
+import { loanNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = recoveryNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v27 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = loanNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v28 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
@@ -88,7 +88,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 659);
+    assert.equal(tried, 661);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -230,7 +230,7 @@ test("complete comparisons preserve cache identity and separate work from reques
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v26" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v27" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;
@@ -483,4 +483,28 @@ test("the recovery arm preserves a ready comparison and requires a successful de
     const d = trialCoverage("complete-combined", report(first)).cumulative;
     assert.ok(d.observed.includes(key));
     assert.equal(d.decodeRecoveryWork.completed, false);
+});
+
+test("the worker comparison preserves local reuse and distinguishes transfers from checks", () => {
+    const key = "LARP_INFLATE_REUSE";
+    assert.equal(trialPlan("complete-combined").timing.set[key], "workers");
+    for (const value of ["workers64", "both"]) {
+        const alt = trialPlan("complete-combined/" + key + "/" + value);
+        assert.equal(alt.timing.set[key], value);
+        assert.equal(alt.matched, "complete-combined");
+    }
+    for (const name of ["combined", "scatter-combined", "direct-combined", "direct-scatter-combined"]) {
+        const ref = trialPlan(name);
+        assert.equal(ref.timing.set[key], "both");
+        assert.deepEqual(ref.choices[key], ["omit", "entries", "spares", "scratch", "combined"]);
+        assert.throws(() => trialPlan(name + "/" + key + "/workers"), PlanError);
+    }
+    const first = { SP_POST: 9, SP_CHECK: 4, SP_BUSY: 2, SP_LARGE: 4 };
+    const second = { ...first, SP_TAKE: 1, SP_BYTES: 131072 };
+    const x = trialCoverage("complete-combined", report(first, second));
+    assert.deepEqual(x.afterFirstSample.loanWork, { transferred: true, oversized: false, busy: false });
+    assert.deepEqual(x.cumulative.loanWork, { transferred: true, oversized: true, busy: true });
+    assert.ok(x.afterFirstSample.familyWork.includes(key));
+    const d = trialCoverage("complete-combined", report(first)).cumulative;
+    assert.equal(d.loanWork.transferred, false);
 });

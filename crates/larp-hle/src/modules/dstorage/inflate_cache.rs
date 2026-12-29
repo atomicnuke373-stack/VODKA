@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
+mod loans;
 pub(super) mod prefetch;
 pub(super) mod records;
 mod reuse;
@@ -244,7 +245,13 @@ fn lock_spares(spares: &Mutex<Spares>) -> MutexGuard<'_, Spares> {
 }
 
 fn take_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
-    let fast = reuse::mode().spares();
+    let mode = reuse::mode();
+    if size > SPARE_BYTES && mode.loan_minimum().is_some() {
+        #[cfg(feature = "diagnostics")]
+        larp_gpu::trial_counts::SP_LARGE.add(1);
+        return None;
+    }
+    let fast = mode.spares();
     let data = SPARES.with(|spares| {
         let mut held = lock_spares(spares);
         if fast { held.take_using::<true>(size) } else { held.take(size) }
@@ -272,10 +279,13 @@ fn take_record_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
 /// `releases` was read. The count is raised before any worker's buffers are
 /// cleared, so these are either seen here to be late or cleared after.
 fn keep_spares(releases: u64, buffers: impl Iterator<Item = Vec<u8>>) {
-    SPARES.with(|spares| {
-        let mut spares = lock_spares(spares);
+    SPARES.with(|owner| {
+        let mut spares = lock_spares(owner);
         if RELEASES.load(Relaxed) == releases && !under_pressure() {
-            if reuse::mode().record_minimum().is_some() {
+            let mode = reuse::mode();
+            if let Some(minimum) = mode.loan_minimum() {
+                buffers.for_each(|data| loans::give(owner, &mut spares, data, releases, minimum));
+            } else if mode.record_minimum().is_some() {
                 buffers.for_each(|data| spares.put_with(data, true));
             } else {
                 buffers.for_each(|data| spares.put(data));
@@ -744,7 +754,14 @@ impl Miss {
             };
         };
         let releases = RELEASES.load(Relaxed);
-        let (mut data, fresh) = match take_spare(size, limit) {
+        // Release the local pool lock before any nonblocking transfer.
+        // Only empty storage moves. Content still comes from this request.
+        let spare = take_spare(size, limit).or_else(|| {
+            let minimum = reuse::mode().loan_minimum()?;
+            if !matches!(key.source, Source::File { .. }) || larp_gpu::joint::active() { return None; }
+            loans::borrow(size, limit, releases, minimum)
+        });
+        let (mut data, fresh) = match spare {
             Some(data) => (data, false),
             None => {
                 let reserve = |data: &mut Vec<u8>, size| {

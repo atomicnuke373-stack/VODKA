@@ -259,6 +259,12 @@ const recoveryGroups = holdGroups.map(def => def[0] !== "LARP_INFLATE_PEERS" ? d
 ]);
 export const recoveryNames = Object.freeze([...holdNames,
     "ZLIB_RECOVERED", "ZLIB_DEFER", "ZLIB_RESUME", "ZLIB_FAILURE_PROBE", "ZLIB_PIN"]);
+const loanGroups = recoveryGroups.map(def => def[0] !== "LARP_INFLATE_REUSE" ? def : [
+    def[0], [...def[1], "SP_TAKE", "SP_LARGE"], [...def[2], "SP_BUSY"],
+    [...(def[3] ?? []), "SP_POST", "SP_CHECK", "SP_BYTES"],
+]);
+export const loanNames = Object.freeze([...recoveryNames,
+    "SP_TAKE", "SP_LARGE", "SP_BUSY", "SP_POST", "SP_CHECK", "SP_BYTES"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -304,6 +310,7 @@ const versions = new Map([
     schema(25, commandNames, commandGroups),
     schema(26, holdNames, holdGroups),
     schema(27, recoveryNames, recoveryGroups),
+    schema(28, loanNames, loanGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -652,6 +659,12 @@ function describe(values, { revision, fields, definitions }) {
         report.decodeRecovery = {
             completed: counts.ZLIB_RECOVERED, delayed: counts.ZLIB_DEFER, available: counts.ZLIB_RESUME,
             allocationFailures: counts.ZLIB_FAILURE_PROBE, retained: counts.ZLIB_PIN,
+        };
+    }
+    if (revision >= 28) {
+        report.spareTransfers = {
+            taken: counts.SP_TAKE, oversized: counts.SP_LARGE, busy: counts.SP_BUSY,
+            posts: counts.SP_POST, checked: counts.SP_CHECK, bytes: counts.SP_BYTES,
         };
     }
     return report;

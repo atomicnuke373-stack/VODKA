@@ -359,6 +359,8 @@ const nodeSuites = [
         "v26 rejects an upload owner mismatch and refuses mixed or damaged samples",
         "v27 counts a recovered destination separately from a retained candidate",
         "v27 rejects failed writes and refuses mixed or damaged samples",
+        "v28 separates transferred capacity from posts and misses",
+        "v28 rejects failed writes and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -381,6 +383,7 @@ const nodeSuites = [
         "detile writes keep older shape comparisons and separate actual reductions",
         "upload hold coverage counts savings separately from first occurrences",
         "the recovery arm preserves a ready comparison and requires a successful destination",
+        "the worker comparison preserves local reuse and distinguishes transfers from checks",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -728,6 +731,15 @@ const snapshotChecks = [
 const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
 const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for six paths";
 const peerReads = [
+    ...names("modules::dstorage::inflate_cache::loans::tests", [
+        "workers_respect_the_exact_minimum_and_both_capacity_limits",
+        "offers_exclude_the_owner_other_sizes_and_old_generations",
+        "stale_or_busy_offers_never_wait_or_keep_a_worker_alive",
+        "retained_prefixes_and_near_sizes_stay_with_the_donor",
+        "pressure_before_or_during_transfer_cannot_revive_a_swept_spare",
+        "concurrent_consumers_can_only_move_a_spare_once",
+        "worker_handoff_decodes_only_the_new_prefix_and_obeys_release",
+    ]),
     ...names("modules::dstorage::inflate_cache::tests", [
         "allocation_releases_once_and_retries_once_or_returns_oom",
         "retained_output_survives_the_release_without_a_second_allocation",

@@ -8,6 +8,8 @@ pub(super) enum Mode {
     Entries,
     Spares,
     Both,
+    Workers,
+    Workers64,
     Scratch,
     Combined,
     Records,
@@ -24,12 +26,20 @@ impl Mode {
         }
     }
 
+    pub(super) fn loan_minimum(self) -> Option<usize> {
+        match self {
+            Self::Workers => Some(128 << 10),
+            Self::Workers64 => Some(64 << 10),
+            _ => None,
+        }
+    }
+
     pub(super) fn entries(self) -> bool {
-        matches!(self, Self::Entries | Self::Both | Self::Combined | Self::CombinedRecords)
+        matches!(self, Self::Entries | Self::Both | Self::Workers | Self::Workers64 | Self::Combined | Self::CombinedRecords)
     }
 
     pub(super) fn spares(self) -> bool {
-        matches!(self, Self::Spares | Self::Both | Self::Combined | Self::CombinedRecords)
+        matches!(self, Self::Spares | Self::Both | Self::Workers | Self::Workers64 | Self::Combined | Self::CombinedRecords)
     }
 
     pub(super) fn scratch(self) -> bool {
@@ -42,6 +52,8 @@ fn select(request: Option<&str>, no_mods: Option<&str>, joint: bool) -> Mode {
         (Some("entries"), Some("1"), false) => Mode::Entries,
         (Some("spares"), Some("1"), false) => Mode::Spares,
         (Some("both"), Some("1"), false) => Mode::Both,
+        (Some("workers"), Some("1"), false) => Mode::Workers,
+        (Some("workers64"), Some("1"), false) => Mode::Workers64,
         (Some("scratch"), Some("1"), false) => Mode::Scratch,
         (Some("combined"), Some("1"), false) => Mode::Combined,
         (Some("records"), Some("1"), false) => Mode::Records,
@@ -107,6 +119,7 @@ mod tests {
     fn default_and_joint_modes_are_excluded() {
         for (name, entries, spares, scratch) in [
             ("entries", true, false, false), ("spares", false, true, false), ("both", true, true, false),
+            ("workers", true, true, false), ("workers64", true, true, false),
             ("scratch", false, false, true), ("combined", true, true, true),
             ("records", false, false, false), ("records_large", false, false, false),
             ("combined_records", true, true, true),
