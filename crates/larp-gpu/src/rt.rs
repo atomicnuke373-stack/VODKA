@@ -99,6 +99,8 @@
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod decode_dispatch;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod packed_reads;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod input_writes;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod instance_search;
@@ -365,6 +367,9 @@ fn make_ready() -> Option<Ready> {
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let decode = packed_reads::make(&host.device)?;
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
     let size = pool_bytes();
@@ -10389,7 +10394,7 @@ mod meshlet_bounds_tests {
         let device = crate::device_test::warp().expect("D3D12 WARP device");
         verify_geometry(&device);
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        eprintln!("WARP geometry inputs verified with 93 guarded dispatches including paired triangle copies");
+        eprintln!("WARP geometry inputs verified with 195 guarded dispatches including packed reads and paired triangle copies");
         #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         eprintln!("WARP geometry inputs verified with bounds and output guards");
     }
@@ -10463,7 +10468,7 @@ mod meshlet_bounds_tests {
                 let bias = constants[2] as usize;
                 assert!(stride >= 8);
                 (bias + 32 + lanes * stride, lanes * 12)
-            } else if std::ptr::eq(p, &decode) {
+            } else if srvs == 1 && constants.len() == 5 {
                 // Each lane decodes one pair. The input already contains
                 // sentinel words after the declared stream.
                 (input.len(), lanes * 12)
@@ -10800,7 +10805,8 @@ mod meshlet_bounds_tests {
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         {
             super::triangle_copies::readback(device, &triangles, &mut dispatch);
-            assert_eq!(dispatched, 93);
+            super::packed_reads::readback(device, &decode, &mut dispatch);
+            assert_eq!(dispatched, 195);
         }
         #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         assert_eq!(dispatched, 33);

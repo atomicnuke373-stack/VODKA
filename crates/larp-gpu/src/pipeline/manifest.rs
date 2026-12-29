@@ -228,7 +228,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Runtime allocation, read ownership and recording never change a description.
     "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_INFLATE_REUSE", "LARP_DETILE_GROUP",
-    "LARP_PSO_HOLD_REUSE", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RT_TRIANGLE_COPIES", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
+    "LARP_PSO_HOLD_REUSE", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RT_TRIANGLE_COPIES", "LARP_RT_PACKED_READS", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
     "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS", "LARP_PIPELINE_BLOB_READ",
     "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
@@ -1563,7 +1563,7 @@ mod tests {
         for key in [
             "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS",
             "LARP_PIPELINE_BLOB_READ", "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_INFLATE_REUSE",
-            "LARP_DETILE_GROUP", "LARP_PSO_HOLD_REUSE", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RT_TRIANGLE_COPIES", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
+            "LARP_DETILE_GROUP", "LARP_PSO_HOLD_REUSE", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RT_TRIANGLE_COPIES", "LARP_RT_PACKED_READS", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
         ] {
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
@@ -1573,7 +1573,7 @@ mod tests {
                     "direct", "spill", "adaptive", "compact", "index", "groups", "both", "entries", "spares", "scratch",
                     "tile", "format", "eager", "repeat", "changed", "span", "word",
                     "probe", "timeline", "split", "drain", "combined", "paired", "roots",
-                    "indices", "positions", "dense", "grow", "tail",
+                    "indices", "positions", "dense", "grow", "tail", "blocks", "words",
                 ] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));

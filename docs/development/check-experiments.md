@@ -43,13 +43,14 @@ The first command only prints the plan and works on other platforms. The second 
 | Translator queue | 10 continuation controls and 16 tests in each trial build |
 | Fed snapshot planning | Five continuation controls and 12 tests in each trial build |
 | Triangle copies | Ten tests in each trial build |
+| Packed index reads | Six tests in each trial build |
 | Submission boundaries | 12 continuation controls, 28 trial tests and 29 in diagnostics |
 | Pipeline file reads and queue | 14 continuation controls and 28 tests in each trial build |
 | Disk to RAM storage | The 13 checks included in each streaming suite also run with diagnostics |
 | WARP | Twenty separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1264 Rust test executions including repeated controls, 54 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1276 Rust test executions including repeated controls, 54 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -216,6 +217,7 @@ For the control, leave every switch below unset. For the first combined comparis
 | `LARP_RT_INSTANCE_SEARCH` | `three` | `two`, `wide`, `pivot`, `pivot_pair` |
 | `LARP_RT_INPUT_WRITES` | `span` | `changed`, `word` |
 | `LARP_RT_TRIANGLE_COPIES` | `pairs` | `shared` |
+| `LARP_RT_PACKED_READS` | `blocks` | `words` |
 | `LARP_ROOT_CONSTANT_SCAN` | `both` | `index`, `groups` |
 | `LARP_PSO_HOLD_REUSE` | `combined` | `paired`, `roots`, `repeat`, `eager` |
 | `LARP_INFLATE_REUSE` | `both` | `entries`, `spares`, `scratch`, `combined` and [optional disk hits](frame-experiments.md#moving-a-verified-store-payload-into-ram) with `records`, `records_large` or `combined_records` |

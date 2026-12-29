@@ -344,13 +344,23 @@ Run the separate hardware test with the debug layer enabled on each supported GP
 
 ### Geometry input readback
 
-The explicit WARP check exercises the same internal compute shaders as the GPU geometry test. It runs without the title or a DXR adapter. It checks the original 33 dispatches across index decoding, positions and triangle copies. Each independent trial build also checks 60 triangle dispatches across three programs. Cases include an odd triangle count, padded input, component order, invalid positions, and vertex counts on both sides of 64 and 128. Bytes after each output must retain the original fill pattern.
+The explicit WARP check exercises the same internal compute shaders as the GPU geometry test. It runs without the title or a DXR adapter. It checks the original 33 dispatches across index decoding, positions and triangle copies. Each independent trial build also checks 60 triangle dispatches across three programs and 102 packed index dispatches across three programs. Cases include an odd triangle count, padded input, component order, invalid positions, and vertex counts on both sides of 64 and 128. Bytes after each output must retain the original fill pattern.
 
 ```powershell
 cargo test --locked -p larp-gpu --lib --features compiler-trials rt::meshlet_bounds_tests::warp_checks_geometry_inputs -- --ignored --exact --test-threads=1 --nocapture
 ```
 
-Require one passed test and `WARP geometry inputs verified with 93 guarded dispatches including paired triangle copies`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.
+Require one passed test and `WARP geometry inputs verified with 195 guarded dispatches including packed reads and paired triangle copies`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.
+
+### Packed index reads
+
+Try `LARP_RT_PACKED_READS=blocks` with the same unmodified, native hardware RT trial build. Compare with the switch unset, then try `words`. The pass decodes packed geometry for the same acceleration structure builds. Each invocation still writes six 16-bit indices and pads an odd last triangle with zeros. The experiment changes no group size, buffer reservation, root argument, barrier or draw.
+
+The first variant uses [Load2](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-byteaddressbuffer-load2) for two complete consecutive triangle words. For a single word it retains a scalar load. A pair sharing a block needs one record. The second variant also retains already fetched 32-bit words in the lane, using the absolute halfword offset to choose each value. Invalid block IDs, truncated data and indices equal to or above the vertex count leave only the affected triangle inactive. An invalid vertex on one side can share a word with a valid vertex on the other side. Reuse raw bits before checking each triangle, never the zeroed result.
+
+Compare the time for packed geometry, total acceleration structure work, frame times and their slow tails. Watch for register pressure, divergent branches and cold pass compilation cost. In a model with 32,768 synthetic inputs the original, `blocks` and `words` requested 23,458,700, 20,808,426 and 16,449,367 input dwords respectively. These counts include rejected records and repeat every logical load. The model compared output and guard words with a separate reference and disallowed new read addresses. It excludes compiler optimizations, hardware caches and actual transactions.
+
+Check the log for successful installation. A compilation or pipeline failure falls back to the original program. Run the geometry check above, verify asymmetric invalid neighbours and both corner orders, then repeat with direct and grouped decoding during separate device runs. Inspect silhouettes, reflections, shadows and motion against the same control. The decoder is private to this pass. Translated shaders, the pipeline file format and warm keys are unchanged. Include a separate warm restart.
 
 ### Paired triangle copies
 

@@ -809,6 +809,16 @@ const splitMarker = "WARP split dispatch verified 600 writer and 80 consumer cas
 const clampReadback = "indirect::single::readback::warp_matches_scalar_and_selected_clamps_to_groups_and_cpu";
 const clampMarker = "WARP clamp verified 414 cases on two queues for three paths";
 
+const packedReads = [
+    "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
+    "rt::meshlet_bounds_tests::decode_and_positions_shaders_compile",
+    ...names("rt::packed_reads::tests", [
+        "only_explicit_packed_read_modes_try_a_second_program",
+        "packed_decoder_uses_the_original_bindings_and_group_width",
+        "reference_distinguishes_word_halves_and_invalid_neighbours",
+        "both_packed_programs_compile_for_the_live_decoder_profile",
+    ]),
+];
 const pairChecks = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
     "rt::triangles_shader_tests::triangles_shader_hoists_transform_loads_and_compiles",
@@ -823,7 +833,7 @@ const pairChecks = [
         "partial_position_updates_clear_both_dispatch_words",
     ]),
 ];
-const geometryMarker = "WARP geometry inputs verified with 93 guarded dispatches including paired triangle copies";
+const geometryMarker = "WARP geometry inputs verified with 195 guarded dispatches including packed reads and paired triangle copies";
 const geometryTest = "rt::meshlet_bounds_tests::warp_checks_geometry_inputs";
 const boundaryBase = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
@@ -1040,6 +1050,8 @@ export function plan() {
         suite("Pipeline file read diagnostics", gpu, "compiler-trials,diagnostics", blobReadChecks),
         suite("Streaming store diagnostics", "larp-hle", "diagnostics", recordReads),
         suite("Pipeline queue continuation", gpu, "continuation", writerChecks),
+        suite("Packed index reads", gpu, "compiler-trials", packedReads),
+        suite("Packed index read diagnostics", gpu, "compiler-trials,diagnostics", packedReads),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
