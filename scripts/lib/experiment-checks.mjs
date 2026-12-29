@@ -809,6 +809,30 @@ const splitMarker = "WARP split dispatch verified 600 writer and 80 consumer cas
 const clampReadback = "indirect::single::readback::warp_matches_scalar_and_selected_clamps_to_groups_and_cpu";
 const clampMarker = "WARP clamp verified 414 cases on two queues for three paths";
 
+const refreshControl = [
+    "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
+    ...names("host::lazy_touch_and_submit_tests", [
+        "repeated_list_waits_before_its_first_cpu_fill",
+        "owner_queries_match_individual_scans_on_overlapping_flights",
+        "gathered_steps_match_recorded_order_and_blocking_across_repeated_lists",
+        "coalesce_steps_blocks_overlapping_reads_and_opaque_run_but_allows_disjoint",
+        "exact_reads_remain_blocking_when_an_aliased_refresh_is_planned",
+        "meet_orders_cross_queue_rt_writes_without_serializing_non_rt_work",
+        "declared_writes_dedup_matches_linear_reference",
+    ]),
+];
+const refreshSearch = [
+    ...refreshControl,
+    ...names("host::refresh_search::tests", [
+        "refresh_search_requires_an_independent_trial_and_checks_require_diagnostics",
+        "cold_query_resumes_at_the_first_foreign_row_and_charges_one_lookup",
+        "partition_keeps_disjoint_pieces_excludes_touching_edges_and_preserves_high_bits",
+        "only_a_single_nonzero_owner_can_narrow_the_snapshot",
+        "noncanonical_input_and_a_new_snapshot_cannot_reuse_a_partition",
+        "comparison_requires_the_same_membership_order_and_presence",
+        "mixed_planning_matches_pieces_and_first_failure_through_prefix_activation",
+    ]),
+];
 const packedReads = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
     "rt::meshlet_bounds_tests::decode_and_positions_shaders_compile",
@@ -1052,6 +1076,9 @@ export function plan() {
         suite("Pipeline queue continuation", gpu, "continuation", writerChecks),
         suite("Packed index reads", gpu, "compiler-trials", packedReads),
         suite("Packed index read diagnostics", gpu, "compiler-trials,diagnostics", packedReads),
+        suite("Card refresh continuation", gpu, "continuation", refreshControl),
+        suite("Card refresh searches", gpu, "compiler-trials", refreshSearch),
+        suite("Card refresh diagnostics", gpu, "compiler-trials,diagnostics", refreshSearch),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

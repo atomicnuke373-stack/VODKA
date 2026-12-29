@@ -586,6 +586,15 @@ test("v6 refuses submission errors even outside the last sample", () => {
         }
     }
     assert.equal(read(submission(1) + stats + "mismatch=0" + tail, 1).samples, 1);
+    const refresh = " INFO larp_gpu::host::refresh_search: card refresh searches since startup checked=7 ";
+    for (const count of ["mismatch=1", "mismatch=0 mismatch=1", "mismatch=-1", "mismatch=", "", "mismatch=0x1"]) {
+        const line = refresh + count + " resumed=2 avoided=82 narrowed=3 selected_rows=4\r\n";
+        for (const log of [line + submission(1), submission(1) + line, submission(1) + line + submission(2)]) {
+            assert.throws(() => read(log, 5), e => e instanceof TrialError && e.message === "Submission check failed.");
+        }
+    }
+    assert.equal(read(submission(1) + refresh + "mismatch=0 narrowed=7\n", 1).samples, 1);
+    assert.throws(() => read(submission(1) + "ERROR card refresh search mismatch\n", 1), TrialError);
     assert.throws(() => read(submission(1) + intro + "refresh summary mism", 1), TrialError);
     const store = " DEBUG larp_hle::modules::dstorage::store: dstorage store (on): " +
         "BCPack and plain zlib requests served 1 (0.5 MB), 0.17 GB; checked 11, different ";

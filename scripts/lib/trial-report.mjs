@@ -351,7 +351,8 @@ export function reader() {
                 !/\bchecked \d+, different 0\s*$/.test(raw))) {
             fail("Stored data comparison failed.");
         }
-        if (raw.includes("refresh summaries since startup")) {
+        if (raw.includes("card refresh search mismatch")) fail("Submission check failed.");
+        if (raw.includes("refresh summaries since startup") || raw.includes("card refresh searches since startup")) {
             const counts = raw.split(/\s+/).filter(s => s.startsWith("mismatch="));
             if (counts.length !== 1 || counts[0] !== "mismatch=0") fail("Submission check failed.");
         }

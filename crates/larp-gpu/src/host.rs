@@ -44,6 +44,8 @@ mod return_ranges;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod scan_fence;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod refresh_search;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod heap_groups;
 mod fedscatter;
 #[cfg(feature = "compiler-trials")]
@@ -12441,6 +12443,9 @@ fn plan_card_order(
         let met = items.iter().filter(|t| t.kind == CardKind::Fill && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mut origins = refresh_search::Plan::new(by_copy, items.len());
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let mut origins = CopyOwners::new(by_copy, items.len());
     // (Not the fed heap: the layer puts no copy of its own into it.)
     let usable = |c: &crate::shadow::Shadow, from: usize, len: usize| {
@@ -12590,9 +12595,14 @@ fn plan_card_order(
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !any_written(from, to) || !origins.other(mine, from, to) {
+                if !any_written(from, to) {
                     continue;
                 }
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let rows = origins.refresh_rows(mine, from, to);
+                #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                let rows = origins.other(mine, from, to).then_some(by_copy.as_slice());
+                let Some(rows) = rows else { continue };
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
                     clear = false;
                     continue;
@@ -12606,7 +12616,7 @@ fn plan_card_order(
                     // CPU writes nothing there that the card copy wrote.
                     let mut pieces = Vec::new();
                     let mut sources = Vec::new();
-                    for &(o, a, b) in by_copy.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                    for &(o, a, b) in rows.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
                         let (a, b) = (a.max(from), b.min(to));
                         if o == 0 {
                             return Err("a read-back writes those bytes");
@@ -12648,6 +12658,8 @@ fn plan_card_order(
             _ => clear = false,
         }
     }
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    origins.finish();
     PLANNED.set(plan);
     clear
 }
@@ -23826,6 +23838,8 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             {
                 crate::trial_counts::play();
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                refresh_search::report();
                 crate::copystat::log(report_frames);
                 let reports = ON_REPORT.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 for report in reports {

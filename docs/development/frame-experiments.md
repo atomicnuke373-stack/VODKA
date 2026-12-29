@@ -147,6 +147,16 @@ Charge setup only against rows already skipped on successful single-range scans.
 
 Read the cumulative `refresh summaries since startup` report. Check that `checked` and `indexed` advance and `mismatch` stays zero. `examined` counts rows in the proposed flat and indexed queries, excluding setup and reference scans. Inspect `built` and the elapsed planning time as well. A busy queue, small batches or very few overlapping writes can leave the directory unused. Retest both sparse and heavily aliased batches, including readbacks, duplicate lists, partial overlaps and restart. Use the same visual review as for the original search. Neither the shader cache nor driver pipeline inputs change.
 
+## Finding writers during a card refresh
+
+Use `LARP_CARD_REFRESH_SEARCH` on an independent native Windows hardware RT trial without mods. This is the later command planner. The earlier submission boundary search can stay off for this comparison. Leave the existing decisions about where and when to refresh unchanged.
+
+* `resume` keeps the position of the first foreign write during a flat lookup. The refresh continues there, including that row. It uses the existing owner prefix after the ordinary lookup count.
+* `owner` also narrows an indexed lookup if exactly one nonzero owner overlaps the requested range. Validate that like owners are grouped and their ranges are joined before narrowing. Use binary search to keep every matching row of that owner in its original order. A readback, multiple owners, unsupported ordering or an uncertain window retains the full scan.
+* `check` in diagnostics compares every proposed sequence with the original and uses the original result. In `card refresh searches since startup`, require `checked` to increase with zero `mismatch`. Inspect `resumed` and the rows avoided before the first match, along with `narrowed` and the number of rows selected by those windows. The counts exclude the reference scan and validation cost.
+
+The trial borrows only the current snapshot. The original owner query still checks every accepted piece. The existing address checks, readback exclusions, pending GPU writes, copy order, stale check and CPU wait decisions remain in place. No extra table, GPU allocation or persistent cache is needed. Compare sparse, highly aliased and readback-heavy workloads, including repeated lists and overlap at the last byte. Check planning time, submission stalls and total frame time as well as matched visuals and the separate warm restart. Disallow a win on a mismatch, unexpected queue ordering or a change in required waits.
+
 ## Command-list close queue
 
 [ENG-0004](../engineering/lessons.md#eng-0004--2026-12-16--v077-opt-in-ab-screen) recorded a slower streaming tail and lower mean frame rate with the older asynchronous close experiment. Check activation first. On this revision the recording worker usually closes the list. An asynchronous close needs eligible work parked for submission. A setting alone cannot prove the prior workload used the same path.
