@@ -356,6 +356,8 @@ enum Cuts {
 
 struct Plan {
     cuts: Cuts,
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    additional: usize,
     hosts: Vec<usize>,
     #[cfg(feature = "diagnostics")]
     summaries: Vec<Summary>,
@@ -450,6 +452,8 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         add(CUT_TWICE, 1);
         return Plan {
             cuts: Cuts::Fallback,
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            additional: 0,
             hosts: Vec::new(),
             #[cfg(feature = "diagnostics")]
             summaries: Vec::new(),
@@ -481,11 +485,13 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
     // line and every deferred lock. Never hold the registry across submit.
     let will_copy = || crate::copyback::buffers::will_copy(&textures);
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    let cuts = search::plan(search::requested(), sums, parts(), threshold, will_copy);
+    let (cuts, _additional) = search::planned(search::requested(), sums, parts(), threshold, will_copy);
     #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let cuts = cut_bounds_with(sums, parts(), threshold, will_copy);
     Plan {
         cuts,
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        additional: _additional,
         hosts: counts,
         #[cfg(feature = "diagnostics")]
         summaries: {
@@ -571,6 +577,8 @@ fn cut_bounds_with(
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
     mode: u8,
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    additional: usize,
     #[cfg(feature = "diagnostics")]
     bounds: Vec<usize>,
     #[cfg(feature = "diagnostics")]
@@ -658,6 +666,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             CALL.with(|c| {
                 *c.borrow_mut() = Some(Call {
                     mode: m,
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    additional: 0,
                     #[cfg(feature = "diagnostics")]
                     bounds,
                     #[cfg(feature = "diagnostics")]
@@ -672,6 +682,11 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             });
         } else {
             add(UNMATCHED, 1);
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            {
+                crate::trial_counts::CUT_UNMATCHED.add(1);
+                said("unmatched", format_args!("report list order or count changed"));
+            }
         }
         crate::list::mark_sent(&taken, &order);
         drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
@@ -680,6 +695,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
             mode: m,
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            additional: plan.additional,
             #[cfg(feature = "diagnostics")]
             bounds: bounds.clone(),
             #[cfg(feature = "diagnostics")]
@@ -761,6 +778,8 @@ pub(super) fn blocked() {
             && call.group > 0
         {
             add(LATER_BLOCKED, 1);
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            crate::trial_counts::CUT_WAIT.add(1);
         }
     });
 }
@@ -785,6 +804,8 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         }
         if call.mode == REPORT {
             let groups = call.run_ends.len();
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            crate::trial_counts::CUT_REPORT.add(1);
             add(GROUPS, groups as u64);
             if groups > 1 {
                 add(SPLIT, 1);
@@ -792,6 +813,11 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             }
             if call.prepared.len() != runs || call.run_ends.last() != Some(&runs) {
                 add(UNMATCHED, 1);
+                #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                {
+                    crate::trial_counts::CUT_UNMATCHED.add(1);
+                    said("unmatched", format_args!("prepared list count differs from the report"));
+                }
                 return;
             }
             let advance: u64 = call.run_ends[..groups - 1]
@@ -808,11 +834,15 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             && (g <= before || *fence <= value)
         {
             add(ORDER_BAD, 1);
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            crate::trial_counts::CUT_ORDER.add(1);
             said(
                 "order_violations",
                 format_args!("group {g} sent after group {before} (fence {fence} after {value}) on host queue {queue}"),
             );
         }
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        search::sent(call.bounds.len() - 1, call.additional, call.last_sent, g, *fence);
         call.last_sent = Some((g, *fence));
         call.sends.push(now);
         #[cfg(feature = "diagnostics")]
@@ -844,6 +874,8 @@ fn check_sent(call: &Call, sent: &super::Sent, now: Instant) {
     super::join_copy_ranges(&mut p.by_copy, more);
     if let Some(why) = rest_reason(&p, rest) {
         add(DEP_UNSENT, 1);
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        crate::trial_counts::CUT_DEPENDENCY.add(1);
         said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
     }
     add(PLAN_US, now.elapsed().as_micros() as u64);

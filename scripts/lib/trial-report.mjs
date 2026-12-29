@@ -111,6 +111,21 @@ export const routeNames = Object.freeze([...transferNames,
     ...routes.flatMap(([, work, fallback, observed]) => [...work, ...fallback, ...observed]),
     ...scanPaths.flat(),
 ]);
+const submissions = [
+    ["LARP_RT_TRIANGLE_COPIES",
+        ["TRI_PAIR", "TRI_SHARED"],
+        ["TRI_REFUSED", "TRI_GENERIC"],
+        ["TRI_ORIGINAL", "TRI_INPUTS", "TRI_PAIRS", "TRI_GROUPS_AVOIDED"]],
+    ["LARP_SEND_AS_PREPARED_SEARCH",
+        ["CUT_SKIPPED", "CUT_SENT_EXTRA"],
+        ["CUT_RESTRICTED", "CUT_TAIL", "CUT_VETO"],
+        ["CUT_CHECK", "CUT_REJECTED", "CUT_SELECTED", "CUT_REPORT", "CUT_SENT_BASE", "CUT_WAIT", "CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED", "CUT_VISITED"]],
+];
+const submissionGroups = [...routedGroups, ...submissions];
+export const submissionNames = Object.freeze([...routeNames,
+    ...submissions.flatMap(([, work, fallback, observed]) => [...work, ...fallback, ...observed]),
+]);
+const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
 const mismatches = ["SNAP_MISMATCH", "RETURN_MISMATCH", "SCAN_MISMATCH"];
 // An error can arrive after the last complete sample. Fail closed on
 // a reported comparison failure even if that counter never reached disk.
@@ -123,7 +138,7 @@ const invalidOutput = [
 const versions = new Map([
     ["v1", new Set(names)], ["v2", new Set(allNames)],
     ["v3", new Set(recordingNames)], ["v4", new Set(transferNames)],
-    ["v5", new Set(routeNames)],
+    ["v5", new Set(routeNames)], ["v6", new Set(submissionNames)],
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -200,7 +215,8 @@ function describe(values, fields, extended) {
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === routeNames ? routedGroups : fields === transferNames ? transferGroups :
+    const definitions = fields === submissionNames ? submissionGroups : fields === routeNames ? routedGroups :
+        fields === transferNames ? transferGroups :
         fields === recordingNames ? currentGroups : extended ? expanded : groups;
     for (const [key, active, other, checks = []] of definitions) {
         const hit = active.some(name => values[name] > 0n);
@@ -217,7 +233,8 @@ function describe(values, fields, extended) {
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
     if (!extended) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    const hasTransfers = fields === transferNames || fields === routeNames;
+    const hasRoutes = fields === routeNames || fields === submissionNames;
+    const hasTransfers = fields === transferNames || hasRoutes;
     if (fields === recordingNames || hasTransfers) report.recording = recording(values);
     if (hasTransfers) {
         // Preserve independently sampled totals. Never subtract allocations
@@ -235,7 +252,7 @@ function describe(values, fields, extended) {
             streamedBytes: counts.MERGE_STREAM_BYTES,
         };
     }
-    if (fields === routeNames) {
+    if (hasRoutes) {
         // One recorded command can include null descriptors. Keep the input
         // count separate from route counts, without estimating shader reads.
         report.routes = {
@@ -257,6 +274,23 @@ function describe(values, fields, extended) {
             scan: {
                 linear: counts.SCAN_LINEAR, sorted: counts.SCAN_SORT, input: counts.SCAN_INPUT,
                 output: counts.SCAN_OUTPUT, reference: counts.SCAN_REFERENCE,
+            },
+        };
+    }
+    if (fields === submissionNames) {
+        report.submissions = {
+            triangles: {
+                pairs: counts.TRI_PAIR, shared: counts.TRI_SHARED,
+                refused: counts.TRI_REFUSED, generic: counts.TRI_GENERIC, original: counts.TRI_ORIGINAL,
+                inputs: counts.TRI_INPUTS, packedPairs: counts.TRI_PAIRS, groupsAvoided: counts.TRI_GROUPS_AVOIDED,
+            },
+            boundaries: {
+                skipped: counts.CUT_SKIPPED, extraSent: counts.CUT_SENT_EXTRA, restricted: counts.CUT_RESTRICTED,
+                shortTail: counts.CUT_TAIL, veto: counts.CUT_VETO, checked: counts.CUT_CHECK,
+                rejected: counts.CUT_REJECTED, extraPlanned: counts.CUT_SELECTED, report: counts.CUT_REPORT,
+                ordinarySent: counts.CUT_SENT_BASE, waits: counts.CUT_WAIT, mismatch: counts.CUT_MISMATCH,
+                order: counts.CUT_ORDER, dependency: counts.CUT_DEPENDENCY, unmatched: counts.CUT_UNMATCHED,
+                visited: counts.CUT_VISITED,
             },
         };
     }
@@ -312,6 +346,11 @@ export function reader() {
         if (raw.includes(dropped)) fail("The logger dropped events. Repeat the diagnostic.");
         if (invalidOutput.some(message => raw.includes(message))) fail("Snapshot comparison failed.");
         if (raw.includes("promoted constant upload window mismatch")) fail("Constant upload comparison failed.");
+        if (raw.includes("submission boundary mismatch") ||
+            (raw.includes("send as prepared (LARP_SEND_AS_PREPARED=") &&
+                /\b(?:order_violations|sent_with_unsent_dependency|unmatched)(?:: |=[1-9])/.test(raw))) {
+            fail("Submission check failed.");
+        }
         const at = raw.indexOf(tag);
         if (at === -1 && (!raw.includes(target) || summary(raw, phase, samples, version, seen))) return;
         const prefix = raw.slice(0, at);
@@ -339,8 +378,11 @@ export function reader() {
             }
             current[item[1]] = value;
         }
-        if ((parts[2] === "v4" || parts[2] === "v5") && mismatches.some(key => current[key] !== 0n)) {
+        if ((parts[2] === "v4" || parts[2] === "v5" || parts[2] === "v6") && mismatches.some(key => current[key] !== 0n)) {
             fail("Snapshot comparison failed.");
+        }
+        if (parts[2] === "v6" && invalidSubmissions.some(key => current[key] !== 0n)) {
+            fail("Submission check failed.");
         }
         phase = scope;
         version = parts[2];
@@ -365,7 +407,8 @@ export function reader() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
             const extended = version !== "v1";
-            const fields = version === "v5" ? routeNames : version === "v4" ? transferNames :
+            const fields = version === "v6" ? submissionNames : version === "v5" ? routeNames :
+                version === "v4" ? transferNames :
                 version === "v3" ? recordingNames : extended ? allNames : names;
             const delta = samples < 2 ? null :
                 describe(Object.fromEntries(fields.map(name => [name, last[name] - first[name]])), fields, extended);

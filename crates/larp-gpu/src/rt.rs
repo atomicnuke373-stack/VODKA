@@ -8545,6 +8545,8 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: Vec<(usize,
                 }
                 l.list.Dispatch(groups, 1, 1);
             }
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            triangle_copies::issued(copies.triangle_mode, &constants, groups);
             first += triangles;
         }
         // Move the existing owning reference into the same list slot. It

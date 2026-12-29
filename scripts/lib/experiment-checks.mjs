@@ -273,6 +273,9 @@ const nodeSuites = [
         "v5 keeps routes separate even when samples split a command",
         "v5 rejects mixed versions and broken cumulative counters",
         "a bad constant upload window invalidates the complete diagnostic",
+        "v6 separates proposals from actual adjacent sends and paired commands",
+        "v6 refuses submission errors even outside the last sample",
+        "v6 accepts every valid unsigned field and rejects resets and mixed versions",
         "published Rust field names and the reader agree",
     ]],
     ["experiment-checks", [
@@ -791,6 +794,7 @@ const pairChecks = [
     "rt::triangles_shader_tests::triangles_shader_hoists_transform_loads_and_compiles",
     "rt::position_constants_first_bind_repeats_and_all_change_masks",
     ...names("rt::triangle_copies::tests", [
+        "observed_counts_use_the_installed_pass_and_recorded_groups",
         "only_explicit_triangle_modes_with_a_working_program_can_pair",
         "paired_source_keeps_one_header_and_the_original_fallback",
         "unsupported_layouts_and_zero_sized_inputs_keep_every_original_word",
@@ -820,6 +824,8 @@ const boundaryBase = [
 const boundaryChecks = [
     ...boundaryBase,
     ...names("host::sendprep::search::tests", [
+        "adjacent_sends_must_advance_the_fence_and_cross_a_real_boundary",
+        "the_veto_and_check_never_publish_extra_groups",
         "search_modes_need_eligible_builds_and_exact_values",
         "distant_sync_spends_one_search_and_preserves_the_four_boundary_limit",
         "a_new_write_inside_the_skipped_span_blocks_the_next_cut",

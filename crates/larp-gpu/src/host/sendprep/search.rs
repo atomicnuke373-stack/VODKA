@@ -79,6 +79,9 @@ fn conflict(prefix: &Prefix, rest: &[Summary]) -> Option<(usize, usize)> {
 struct Work {
     rejected: usize,
     bypassed: usize,
+    // Only count rejections within the original four-position window.
+    skipped: usize,
+    fenced: bool,
     additional: usize,
     short_tail: bool,
     restricted: bool,
@@ -131,8 +134,12 @@ fn search(
         if let Some((why, distance)) = blocked {
             note(why, 1);
             next = j + distance + 1;
+            let left = MAX_TRIES.saturating_sub(work.rejected + work.bypassed + 1);
+            work.skipped += distance.min(left);
             work.rejected += 1;
             work.bypassed += distance;
+            work.fenced = work.restricted && work.rejected < MAX_TRIES && next < n
+                && work.rejected + work.bypassed >= MAX_TRIES;
             if work.rejected >= MAX_TRIES
                 || ((!extend || work.restricted) && work.rejected + work.bypassed >= MAX_TRIES)
             {
@@ -187,16 +194,63 @@ fn compatible(control: &Cuts, trial: &Cuts, sums: &[Summary], groups: usize) -> 
     }
 }
 
-pub(super) fn plan(
+// Record only a transition between adjacent groups that both reached
+// the queue in order. A planned group may have no host work or be vetoed.
+#[cfg(any(test, feature = "diagnostics"))]
+fn extra_send(
+    groups: usize, additional: usize, previous: Option<(usize, u64)>, group: usize, fence: u64,
+) -> Option<bool> {
+    let (prior, value) = previous?;
+    if group >= groups || additional >= groups || prior.checked_add(1) != Some(group) || fence <= value {
+        return None;
+    }
+    Some(group >= groups - additional)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn sent(
+    groups: usize, additional: usize, previous: Option<(usize, u64)>, group: usize, fence: u64,
+) {
+    use crate::trial_counts as c;
+    match extra_send(groups, additional, previous, group, fence) {
+        Some(true) => c::CUT_SENT_EXTRA.add(1),
+        Some(false) => c::CUT_SENT_BASE.add(1),
+        None => {}
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn observed(mode: Mode, work: &Work) {
+    use crate::trial_counts as c;
+    if mode == Mode::Check {
+        c::CUT_CHECK.add(1);
+        return;
+    }
+    c::CUT_VISITED.add(1);
+    c::CUT_SKIPPED.add(work.skipped as u64);
+    c::CUT_REJECTED.add(work.rejected as u64);
+    c::CUT_SELECTED.add(work.additional as u64);
+    c::CUT_TAIL.add(u64::from(work.short_tail));
+    c::CUT_RESTRICTED.add(u64::from(work.fenced));
+}
+
+#[cfg(test)]
+fn plan(
     requested: Option<Mode>, sums: &[Summary], groups: usize, threshold: u64, will_copy: impl FnOnce() -> bool,
 ) -> Cuts {
+    planned(requested, sums, groups, threshold, will_copy).0
+}
+
+pub(super) fn planned(
+    requested: Option<Mode>, sums: &[Summary], groups: usize, threshold: u64, will_copy: impl FnOnce() -> bool,
+) -> (Cuts, usize) {
     let Some(mode) = requested else {
-        return cut_bounds_with(sums, groups, threshold, will_copy);
+        return (cut_bounds_with(sums, groups, threshold, will_copy), 0);
     };
     let total = sums.iter().map(|s| s.weight).sum();
     if total < threshold {
         add(super::SMALL, 1);
-        return Cuts::Fallback;
+        return (Cuts::Fallback, 0);
     }
     let mut work = Work::default();
     let cuts = if mode == Mode::Check {
@@ -206,17 +260,26 @@ pub(super) fn plan(
         let skip = search(sums, groups, threshold, total, false, &mut Work::default(), |_, _| {});
         let guarded = search(sums, groups, threshold, total, true, &mut work, |_, _| {});
         if original != skip || !compatible(&original, &guarded, sums, groups) {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::CUT_MISMATCH.add(1);
             super::said("submission boundary mismatch", format_args!("using the original groups"));
         }
         original
     } else {
         search(sums, groups, threshold, total, mode == Mode::Guarded, &mut work, add)
     };
+    #[cfg(feature = "diagnostics")]
+    observed(mode, &work);
     if matches!(cuts, Cuts::Split(_)) && will_copy() {
         add(CUT_READBACK, 1);
-        Cuts::Whole
+        #[cfg(feature = "diagnostics")]
+        if mode != Mode::Check {
+            crate::trial_counts::CUT_VETO.add(1);
+        }
+        (Cuts::Whole, 0)
     } else {
-        cuts
+        let extra = if mode == Mode::Guarded { work.additional } else { 0 };
+        (cuts, extra)
     }
 }
 
@@ -224,6 +287,46 @@ pub(super) fn plan(
 mod tests {
     use super::*;
     use crate::host::sendprep::K_COPY;
+
+    #[test]
+    fn adjacent_sends_must_advance_the_fence_and_cross_a_real_boundary() {
+        let before = Some((0, 5));
+        for (groups, extra, previous, current, fence) in [
+            (2, 1, None, 0, 7), (2, 1, before, 1, 5), (2, 1, before, 0, 6),
+            (3, 2, before, 2, 6), (1, 0, before, 1, 9), (3, 3, before, 1, 9),
+            (3, 2, Some((usize::MAX, 5)), 0, 6),
+        ] {
+            assert_eq!(extra_send(groups, extra, previous, current, fence), None);
+        }
+        for groups in 2..=3 {
+            for extra in 0..groups {
+                let mut counted = 0;
+                for g in 1..groups {
+                    let added = extra_send(groups, extra, Some((g - 1, 2)), g, 5);
+                    assert_eq!(added, Some(g >= groups - extra));
+                    counted += usize::from(added.unwrap());
+                }
+                assert_eq!(counted, extra);
+            }
+        }
+    }
+
+    #[test]
+    fn the_veto_and_check_never_publish_extra_groups() {
+        let mut s = group(24);
+        s[10].run = true;
+        let (_, skip) = proposed(&s, 3, false);
+        assert_eq!(skip.skipped, 3);
+        for mode in [None, Some(Mode::Skip), Some(Mode::Check)] {
+            assert_eq!(planned(mode, &s, 3, 256, || unreachable!()), (Cuts::Fallback, 0));
+        }
+        assert_eq!(planned(Some(Mode::Guarded), &s, 3, 256, || true), (Cuts::Whole, 0));
+        assert_eq!(planned(Some(Mode::Guarded), &s, 3, 256, || false), (Cuts::Split(vec![0, 11, 14, 24]), 2));
+        s[18].restricted = true;
+        let (_, guarded) = proposed(&s, 3, true);
+        assert!(guarded.fenced);
+        assert_eq!(planned(Some(Mode::Guarded), &s, 3, 256, || unreachable!()), (Cuts::Fallback, 0));
+    }
 
     fn group(n: usize) -> Vec<Summary> {
         (0..n).map(|_| Summary { weight: 64, ..Summary::default() }).collect()

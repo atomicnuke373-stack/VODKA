@@ -18,8 +18,13 @@ fn choose(value: Option<&str>) -> Option<Mode> {
     }
 }
 
+fn requested() -> Option<Mode> {
+    static MODE: std::sync::OnceLock<Option<Mode>> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| choose(super::instance_search::trial_value("LARP_RT_TRIANGLE_COPIES").as_deref()))
+}
+
 pub(super) fn make(device: &ID3D12Device) -> Option<(Pass, Option<Mode>)> {
-    let mode = choose(super::instance_search::trial_value("LARP_RT_TRIANGLE_COPIES").as_deref());
+    let mode = requested();
     install(mode, |shader| pass(device, "triangle positions", shader, &TRIANGLES_ROOT))
 }
 
@@ -137,9 +142,69 @@ fn source(base: &str, mode: Mode) -> Option<String> {
     Some([functions, RAW, reuse, ENTRY, header, &pairs, BODY, rest].concat())
 }
 
+#[cfg(any(test, feature = "diagnostics"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Path {
+    Original,
+    Refused,
+    Generic,
+    Paired(Mode, u32, u32),
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+fn classify(selected: bool, installed: Option<Mode>, words: &[u32; 16], groups: u32) -> Path {
+    let Some(mode) = installed else {
+        return if selected { Path::Refused } else { Path::Original };
+    };
+    if words[13] != 1 {
+        return Path::Generic;
+    }
+    let pairs = words[0].saturating_sub((words[9] >> 1) & 1) / 2;
+    let reference = words[0].div_ceil(64).clamp(1, MOST_GROUPS);
+    Path::Paired(mode, pairs, reference.saturating_sub(groups))
+}
+
+// Count only commands that reached the actual recording. A recorded
+// dispatch may never execute. No estimate of memory traffic or hits.
+#[cfg(feature = "diagnostics")]
+pub(super) fn issued(installed: Option<Mode>, words: &[u32; 16], groups: u32) {
+    use crate::trial_counts as c;
+    c::TRI_INPUTS.add(u64::from(words[0]));
+    match classify(requested().is_some(), installed, words, groups) {
+        Path::Original => c::TRI_ORIGINAL.add(1),
+        Path::Refused => c::TRI_REFUSED.add(1),
+        Path::Generic => c::TRI_GENERIC.add(1),
+        Path::Paired(mode, pairs, avoided) => {
+            match mode {
+                Mode::Pairs => c::TRI_PAIR.add(1),
+                Mode::Shared => c::TRI_SHARED.add(1),
+            }
+            c::TRI_PAIRS.add(u64::from(pairs));
+            c::TRI_GROUPS_AVOIDED.add(u64::from(avoided));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_counts_use_the_installed_pass_and_recorded_groups() {
+        for (count, bias, paired) in [
+            (0, 2, None), (128, 2, None), (128, 0, Some((64, 1))), (130, 2, Some((64, 2))),
+            (258, 0, Some((129, 2))), (MOST_GROUPS * 128 + 2, 0, Some((MOST_GROUPS * 64 + 1, 0))),
+        ] {
+            let (groups, base) = packet(count, bias);
+            assert_eq!(classify(false, None, &base, groups), Path::Original);
+            assert_eq!(classify(true, None, &base, groups), Path::Refused);
+            for mode in [Mode::Pairs, Mode::Shared] {
+                let (g, words) = launch(Some(mode), groups, base);
+                let expected = paired.map_or(Path::Generic, |(pairs, saved)| Path::Paired(mode, pairs, saved));
+                assert_eq!(classify(true, Some(mode), &words, g), expected);
+            }
+        }
+    }
 
     fn packet(count: u32, bias: u32) -> (u32, [u32; 16]) {
         let groups = count.div_ceil(64).clamp(1, MOST_GROUPS);

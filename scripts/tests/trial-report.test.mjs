@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -515,16 +515,107 @@ test("a bad constant upload window invalidates the complete diagnostic", () => {
     assert.equal(read(routed(1) + "INFO promoted constant upload window checked\n").samples, 1);
 });
 
+function submission(n, values = {}, phase = "play") {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v6 phase=" + phase + " sample=" + n + " ";
+    return prefix + submissionNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\n";
+}
+
+const rejectedBoundaries = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
+
+test("v6 separates proposals from actual adjacent sends and paired commands", () => {
+    const start = {
+        TRI_INPUTS: 128, TRI_ORIGINAL: 1, CUT_SELECTED: 1, CUT_CHECK: 2,
+        CUT_REPORT: 4, CUT_SENT_BASE: 3, CUT_REJECTED: 1, CUT_WAIT: 8,
+    };
+    const end = {
+        ...start, CUT_SENT_EXTRA: 1, TRI_PAIR: 7, TRI_SHARED: 3, TRI_PAIRS: 17,
+        TRI_GROUPS_AVOIDED: 4, CUT_SKIPPED: 2, TRI_REFUSED: 1, CUT_TAIL: 1,
+        HEAP_SAVED: 4, RT_LOOKUP_PIVOT: 171, RT_POOL_READY: 9,
+    };
+    const first = read(submission(1, start), 1).cumulative;
+    assert.deepEqual(first.work, []);
+    assert.deepEqual(first.observed, ["LARP_RT_TRIANGLE_COPIES", "LARP_SEND_AS_PREPARED_SEARCH"]);
+    assert.equal(first.submissions.boundaries.extraPlanned, "1");
+    assert.equal(first.submissions.boundaries.extraSent, "0");
+    const report = read(submission(1, start) + submission(2, end), 7);
+    assert.equal(report.format, "vodka-trials-v6");
+    assert.equal(report.scored, false);
+    assert.equal(report.hardwareVerified, false);
+    const delta = report.afterFirstSample;
+    for (const key of ["LARP_RT_TRIANGLE_COPIES", "LARP_SEND_AS_PREPARED_SEARCH"]) {
+        assert.ok(delta.work.includes(key) && delta.fallback.includes(key));
+    }
+    assert.equal(delta.submissions.boundaries.extraSent, "1");
+    assert.equal(delta.submissions.boundaries.extraPlanned, "0");
+    assert.equal(delta.submissions.boundaries.skipped, "2");
+    assert.deepEqual(delta.submissions.triangles, {
+        pairs: "7", shared: "3", refused: "1", generic: "0", original: "0",
+        inputs: "0", packedPairs: "17", groupsAvoided: "4",
+    });
+    assert.equal(delta.routes.instances.pivot, "171");
+    assert.equal(delta.transfers.groupsAvoided, "4");
+    assert.equal(delta.recording.cpu.ready, "9");
+    assert.equal(Object.hasOwn(read(routed(1)).cumulative, "submissions"), false);
+});
+
+test("v6 refuses submission errors even outside the last sample", () => {
+    const intro = " WARN larp_gpu::host::sendprep: send as prepared (LARP_SEND_AS_PREPARED=1) ";
+    for (const key of [...rejectedBoundaries, ...invalidCounts]) {
+        assert.throws(() => read(submission(1, { [key]: 1 })), TrialError);
+        assert.throws(() => read(submission(1) + submission(2, { [key]: 1 })), TrialError);
+    }
+    for (const issue of [
+        "submission boundary mismatch: using the original groups", "order_violations: group 2",
+        "sent_with_unsent_dependency: group 1", "unmatched=3", "order_violations=100",
+        "unmatched: report list order or count changed", "unmatched: prepared list count differs from the report",
+        "sent_with_unsent_dependency=1",
+    ]) {
+        const error = intro + issue + "\r\n";
+        for (const line of [error + submission(1), routed(1) + error, submission(1) + error + submission(2)]) {
+            assert.throws(() => read(line, 1), e => e instanceof TrialError && e.message === "Submission check failed.");
+        }
+    }
+    const ok = intro + "unmatched=0 order_violations=0 sent_with_unsent_dependency=0\n";
+    assert.equal(read(submission(1) + ok, 1).samples, 1);
+    assert.throws(() => read(submission(1) + "ERROR promoted constant upload window mismatch\n"), TrialError);
+    assert.throws(() => read(submission(1) + "ERROR snapshot wait range mismatch\n"), TrialError);
+});
+
+test("v6 accepts every valid unsigned field and rejects resets and mixed versions", () => {
+    for (const old of [sample, next, memory, transfer, routed]) {
+        assert.throws(() => read(old(1) + submission(2)), TrialError);
+        assert.throws(() => read(submission(1) + old(2)), TrialError);
+    }
+    const max = (1n << 64n) - 1n;
+    const errors = [...invalidCounts, ...rejectedBoundaries];
+    const fields = Object.fromEntries(submissionNames.map(key => [key, errors.includes(key) ? 0 : max]));
+    const all = read(submission(1, fields, "prepare")).cumulative;
+    assert.equal(all.work.length, 26);
+    assert.deepEqual(all.unseen, []);
+    assert.equal(all.submissions.triangles.pairs, String(max));
+    assert.equal(all.submissions.boundaries.skipped, String(max));
+    assert.equal(submissionNames.length, 169);
+    const log = submission(1);
+    for (const name of submissionNames) {
+        const item = " " + name + "=0";
+        assert.throws(() => read(log.replace(item, "")), TrialError);
+        assert.throws(() => read(log.replace(item, item + item)), TrialError);
+        assert.throws(() => read(log.replace(item, item + "1")), TrialError);
+        assert.throws(() => read(submission(1, { [name]: max + 1n })), TrialError);
+        assert.throws(() => read(submission(1, { [name]: 1 }) + submission(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...routeNames].sort());
-    assert.ok(src.includes('"VODKA trials v5 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...submissionNames].sort());
+    assert.ok(src.includes('"VODKA trials v6 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v5 phase=play sample=1 ";
-    const value = (key, i) => invalidCounts.includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v6 phase=play sample=1 ";
+    const value = (key, i) => [...invalidCounts, ...rejectedBoundaries].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));
