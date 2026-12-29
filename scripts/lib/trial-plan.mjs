@@ -47,6 +47,7 @@ const settings = new Map([
     ["LARP_COMPACT_LOOKUP", ["combined", "buckets", "recent"]],
     ["LARP_MIP_FOOTPRINTS", ["combined", "exact", "layers"]],
     ["LARP_MIP_RECORDS", ["combined", "compact", "reuse", "scan", "bands"]],
+    ["LARP_UPLOAD_HOLDS", ["combined", "refs", "small", "move", "widths"]],
 ]);
 
 export class PlanError extends Error {}
@@ -58,7 +59,7 @@ const logs = "LARP_LOG_TRIAL_COUNTS";
 const placement = "LARP_DIRECT_SLAB_FIT";
 const direct = "LARP_FED_DIRECT";
 const handoff = "LARP_PSO_BIND_HANDOFF";
-const workers = new Set(["LARP_THIN_LARGEST_FIRST", "LARP_CBV_SCRATCH_REUSE", handoff, "LARP_RT_TRANSIENT_POOL", "LARP_BUFFER_HEAP_SEARCH", "LARP_INFLATE_PEERS", "LARP_ROOT_LOOKUP", "LARP_TEXTURE_INFO_REUSE", "LARP_TEXTURE_BUDGET_READS", "LARP_COMPACT_LOOKUP", "LARP_MIP_FOOTPRINTS", "LARP_MIP_RECORDS"]);
+const workers = new Set(["LARP_THIN_LARGEST_FIRST", "LARP_CBV_SCRATCH_REUSE", handoff, "LARP_RT_TRANSIENT_POOL", "LARP_BUFFER_HEAP_SEARCH", "LARP_INFLATE_PEERS", "LARP_ROOT_LOOKUP", "LARP_TEXTURE_INFO_REUSE", "LARP_TEXTURE_BUDGET_READS", "LARP_COMPACT_LOOKUP", "LARP_MIP_FOOTPRINTS", "LARP_MIP_RECORDS", "LARP_UPLOAD_HOLDS"]);
 const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS",
     "VODKA_TEST_SLAB_INDEX", "VODKA_TEST_NATIVE_BANDS", "VODKA_TEST_UPLOAD_SEARCH",
     "LARP_PSO_PREBIND", "LARP_PSO_BIND_TRACE_US", "LARP_THIN_TRACE_MS"];
@@ -188,6 +189,10 @@ function observations(plan, report) {
             seen: expected !== null && recorded.includes(expected),
         });
     }
+    result.uploadHoldWork = {
+        sources: active("UH_SOURCE"), outputs: active("UH_SCRATCH"),
+        transfers: active("UH_MOVE"), widths: active("UH_QUERIES"),
+    };
     result.detileWork = {
         tiled: active("TILED_UPLOADS"), skipped: active("DW_SAME"), partial: active("DW_PARTIAL"),
     };
@@ -249,8 +254,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v25" || report.phase !== "play") {
-        throw new PlanError("Use a v25 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v26" || report.phase !== "play") {
+        throw new PlanError("Use a v26 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

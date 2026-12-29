@@ -248,6 +248,11 @@ const commandGroups = recordGroups.map(def => def[0] !== "LARP_DETILE_GROUP" ? d
 ]);
 export const commandNames = Object.freeze([...recordNames,
     "DW_SAME", "DW_PARTIAL", "DW_FULL", "DW_WORDS", "DW_MISMATCH"]);
+const holdGroups = [...commandGroups, ["LARP_UPLOAD_HOLDS", [
+    "UH_SOURCE", "UH_SCRATCH", "UH_MOVE", "UH_QUERIES",
+], [], ["UH_FIRST", "UH_INLINE", "UH_MISMATCH"]]];
+export const holdNames = Object.freeze([...commandNames,
+    "UH_SOURCE", "UH_SCRATCH", "UH_MOVE", "UH_QUERIES", "UH_FIRST", "UH_INLINE", "UH_MISMATCH"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -291,6 +296,7 @@ const versions = new Map([
     schema(23, footprintNames, footprintGroups),
     schema(24, recordNames, recordGroups),
     schema(25, commandNames, commandGroups),
+    schema(26, holdNames, holdGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -628,6 +634,13 @@ function describe(values, { revision, fields, definitions }) {
             savedWords: counts.DW_WORDS, mismatch: counts.DW_MISMATCH,
         };
     }
+    if (revision >= 26) {
+        report.uploadHolds = {
+            skippedSources: counts.UH_SOURCE, skippedOutputs: counts.UH_SCRATCH,
+            transfers: counts.UH_MOVE, avoidedQueries: counts.UH_QUERIES,
+            first: counts.UH_FIRST, inline: counts.UH_INLINE, mismatch: counts.UH_MISMATCH,
+        };
+    }
     return report;
 }
 
@@ -728,6 +741,9 @@ export function reader() {
         }
         if (valid.has("ZLIB_FAILED") && current.ZLIB_FAILED !== 0n) {
             fail("Late peer destination write failed.");
+        }
+        if (valid.has("UH_MISMATCH") && current.UH_MISMATCH !== 0n) {
+            fail("Upload owner selection failed.");
         }
         if (valid.has("DW_MISMATCH") && current.DW_MISMATCH !== 0n) {
             fail("Detile constant replay failed.");

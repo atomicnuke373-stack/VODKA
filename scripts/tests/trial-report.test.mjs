@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, footprintNames, recordNames, commandNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, footprintNames, recordNames, commandNames, holdNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1696,16 +1696,63 @@ test("v25 rejects a broken constant replay and refuses mixed or damaged samples"
     }
 });
 
+function holdSample(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v26 phase=play sample=" + n + " ";
+    return prefix + holdNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v26 distinguishes upload owners from avoided references and descriptor calls", () => {
+    const key = "LARP_UPLOAD_HOLDS";
+    const first = { UH_FIRST: 9007199254740997n, UH_INLINE: 3 };
+    const r = read(holdSample(1, first) + holdSample(2, {
+        UH_FIRST: first.UH_FIRST + 7n, UH_SOURCE: 2, UH_SCRATCH: 8, UH_INLINE: 14,
+        UH_MOVE: 3, UH_QUERIES: 5, DW_PARTIAL: 2,
+    }));
+    assert.equal(r.format, "vodka-trials-v26");
+    assert.equal(r.scored, false);
+    assert.equal(r.hardwareVerified, false);
+    const d = r.afterFirstSample;
+    assert.ok(d.work.includes(key));
+    assert.equal(d.detileWrites.partial, "2");
+    assert.deepEqual(d.fallback, []);
+    assert.deepEqual(d.uploadHolds, {
+        skippedSources: "2", skippedOutputs: "8", transfers: "3", avoidedQueries: "5",
+        first: "7", inline: "11", mismatch: "0",
+    });
+    assert.deepEqual(read(holdSample(1, first)).cumulative.observed, [key]);
+    assert.deepEqual(read(holdSample(1, { UH_INLINE: 2 })).cumulative.work, []);
+    assert.equal(r.cumulative.uploadHolds.first, String(first.UH_FIRST + 7n));
+    assert.equal(read(commandSample(1)).cumulative.uploadHolds, undefined);
+});
+
+test("v26 rejects an upload owner mismatch and refuses mixed or damaged samples", () => {
+    for (const key of [...rejectedBuilds, "UH_MISMATCH", "DW_MISMATCH", "MR_MISMATCH", "FP_MISMATCH", "CR_MISMATCH", "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"]) {
+        assert.throws(() => read(holdSample(1, { [key]: 1 })), TrialError);
+        assert.throws(() => read(holdSample(1) + holdSample(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [holdSample(1) + commandSample(2), commandSample(1) + holdSample(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of holdNames.slice(commandNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(holdSample(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(holdSample(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(holdSample(1, { [key]: 1 }) + holdSample(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...commandNames].sort());
-    assert.ok(src.includes('"VODKA trials v25 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...holdNames].sort());
+    assert.ok(src.includes('"VODKA trials v26 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v25 phase=play sample=1 ";
-    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "FP_MISMATCH", "MR_MISMATCH", "DW_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v26 phase=play sample=1 ";
+    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "FP_MISMATCH", "MR_MISMATCH", "DW_MISMATCH", "UH_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));

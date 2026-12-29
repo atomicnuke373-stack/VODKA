@@ -1003,3 +1003,24 @@ In the private compiler trials, `LARP_MIP_RECORDS=compact` keeps an independent 
 `reuse` fills the CPU request's temporary list in place. `scan` skips a previously read prefix only if the requested ID is above every ID in it. The earliest duplicate still wins and a missing slice still rejects the request. `bands` checks partial uploads for a consecutive run of slices at each level. Gaps, duplicates, reversed order and unrepresentable levels keep the original lookup.
 
 `combined` enables all four paths. This switch has the same native hardware ray tracing, no-mod and isolation conditions as the footprint trial. There is no change to texture selection, shader identity, the launcher or F10. Compare [record diagnostics](check-experiments.md#interpreting-cpu-readback-records), byte equality, private memory peaks, upload lifetimes, frame times and matched visuals. Include transitions that leave submitted and queued textures in flight. Keep the graphics settings identical.
+
+## Keeping a single reference per upload buffer
+
+Each upload is still recorded, even if other copies share its source. Previously, the host collected one extra owning reference per copy. It kept only the first per buffer until the submission finished. The output of a GPU detile also retains a matching scratch allocation. Each duplicate paid for an extra reference and its release on the CPU.
+
+Use a native Windows `compiler-trials` build without `continuation`, with `LARP_NO_MODS=1`, hardware ray tracing and no joint comparison. Set `LARP_UPLOAD_HOLDS` before launching.
+
+| Value | What changes |
+| --- | --- |
+| Unset or 0 | Keep the original selection after cloning and read each distinct width. |
+| `refs` | Select the first mip source and each first output before cloning, using a hash set. |
+| `small` | Start the same selection with four inline identities. Transfer them all to the set when a fifth distinct buffer arrives. |
+| `move` | Transfer the owned upload buffer directly when consuming a drained texture event. Keep the event with no upload empty. |
+| `widths` | Omit only the local, unused width totals from grouping. |
+| `combined` | Use early inline selection, direct ownership transfer and the reduced queries together. |
+
+Source and scratch output lists remain separate, in first-seen order. Each list lasts one submission. All original operations own their resources throughout recording. A scratch output keeps the first matching allocation alive alongside its resource. An ordinary event hands over its owned reference after recording finishes, including when no footprint was available. A request with no buffer adds no owner. The submission notification, completion tracking, target invalidation and actual release budget are unchanged.
+
+Diagnostics compare each admission against a separate set and keep the control decision. The release step checks the selected identities before passing the list to the existing retirement path. Any discrepancy invalidates the log. The WARP fixture checks distinct resources and ownership transfer, including empty events, repeated keys and a move beyond the inline capacity. It drops the original owners, inspects each retained width and identity, then releases the source list and rechecks the independent output list. It does not measure queue completion.
+
+Compare a single upload, repeated copies in one arena, interleaved arenas, all-distinct uploads and a streaming burst under memory pressure. Include coalesced and separate submissions, partial textures, GPU detile fallback, missing textures and a repeated address on a later submission. Measure CPU command recording and retirement, queue waits, frame-time tails, host allocation peaks and device memory separately. Fewer references or queries alone cannot establish lower VRAM use or faster gameplay. Require matched frames, motion, a clean debug layer and a separate warm restart. This change leaves the shaders, preparation inputs and pipeline keys unchanged. A new executable can still affect the startup manifest.

@@ -355,6 +355,8 @@ const nodeSuites = [
         "v24 rejects a readback record mismatch and refuses mixed or damaged samples",
         "v25 separates command reuse from texture group shape",
         "v25 rejects a broken constant replay and refuses mixed or damaged samples",
+        "v26 distinguishes upload owners from avoided references and descriptor calls",
+        "v26 rejects an upload owner mismatch and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -375,6 +377,7 @@ const nodeSuites = [
         "mip coverage distinguishes layer reuse from exact worker hits",
         "readback coverage requires a compact record or an active search or reuse path",
         "detile writes keep older shape comparisons and separate actual reductions",
+        "upload hold coverage counts savings separately from first occurrences",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -923,6 +926,41 @@ const detileTrial = [
 ];
 const detileWarp = "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte";
 const detileMarker = "detile parity warp=true cases=198 writes=396";
+
+const uploadHoldBase = [
+    ...names("host::mip_texture_tests", [
+        "async_upload_only_skips_wait_for_complete_private_batches",
+        "combined_copy_source_needs_neither_move_nor_restore",
+        "mip_slots_survive_failed_resolutions_and_index_growth",
+    ]),
+    ...names("host::mips_retire_batch_tests", [
+        "deduplicates_upload_buffers_and_counts_unique_bytes_once",
+    ]),
+    ...names("host::retirement_tests", [
+        "deferred_drops_in_order_on_the_caller_with_recording_unlocked",
+        "card_holds_return_storage_after_unlock",
+        "groups_hold_retired_shadows_until_submission_unlocks",
+    ]),
+    ...names("host::target_views_and_card_before_tests", [
+        "retirement_only_invalidates_target_capable_resources",
+        "raw_targets_are_invalidated_before_reaper_startup_or_fallback",
+    ]),
+];
+const uploadHoldTrial = [
+    ...uploadHoldBase,
+    ...names("host::upload_holds::tests", [
+        "each_switch_has_a_matched_control",
+        "the_first_spill_preserves_zero_all_bits_and_old_duplicates",
+        "a_later_submission_can_reuse_the_same_address",
+        "source_and_output_owners_are_independent_until_their_last_drop",
+        "no_reference_or_width_is_requested_for_an_empty_bank",
+        "grouping_preserves_first_order_and_limits_clone_and_width_calls",
+        "ordinary_drain_omits_only_the_unused_width_read",
+        "mixed_sources_match_original_order_for_every_table_size",
+    ]),
+];
+const uploadHoldWarp = "host::upload_holds::tests::warp_owns_first_upload_and_scratch_references_after_sources_drop";
+const uploadHoldMarker = "WARP verified 174 upload and output reference pairs";
 
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
@@ -1608,6 +1646,11 @@ export function plan() {
         suite("Detile constants", gpu, "compiler-trials", detileTrial),
         suite("Detile constant diagnostics", gpu, "compiler-trials,diagnostics", detileTrial),
         suite("Texture upload diagnostics", gpu, "compiler-trials,diagnostics", [detileWarp], detileMarker),
+        suite("Upload ownership control", gpu, "continuation", uploadHoldBase),
+        suite("Upload ownership", gpu, "compiler-trials", uploadHoldTrial),
+        suite("Upload ownership diagnostics", gpu, "compiler-trials,diagnostics", uploadHoldTrial),
+        suite("Upload ownership WARP", gpu, "compiler-trials", [uploadHoldWarp], uploadHoldMarker),
+        suite("Upload ownership WARP diagnostics", gpu, "compiler-trials,diagnostics", [uploadHoldWarp], uploadHoldMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

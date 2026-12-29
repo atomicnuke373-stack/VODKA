@@ -47,6 +47,8 @@ mod scan_fence;
 mod refresh_search;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod heap_groups;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod upload_holds;
 mod fedscatter;
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod twins27;
@@ -15532,9 +15534,13 @@ impl Host {
         }
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
-        retire_unique_upload_buffers(
-            drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
-        );
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let transfer = upload_holds::mode().transfer;
+        retire_unique_upload_buffers(drained.uploads.into_iter().filter_map(|upload| {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if transfer { return upload.into_buffer(); }
+            upload.buffer()
+        }));
         crate::descriptor::remake_batch(&drained.mirrors, crate::descriptor::host::By::Drain, false);
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
         crate::descriptor::remake_batch(&drained.remakes, crate::descriptor::host::By::Drain, true);
@@ -15609,8 +15615,13 @@ impl Host {
         let mut seen: Vec<Seen> = Vec::new();
         let mut seen_idx: FastMap<usize, usize> = FastMap::default();
         let mut shows = Vec::new();
-        let mut buffers = Vec::new();
-        let mut gpu_holds = Vec::new();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let (mut buffers, mut gpu_holds) = {
+            let mode = upload_holds::mode();
+            (upload_holds::Batch::new(mode, false), upload_holds::Batch::new(mode, true))
+        };
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let (mut buffers, mut gpu_holds) = (Vec::new(), Vec::new());
         // Pre-resolve every op's texture index once in O(1) so wave-batched
         // barriers can run without re-hashing or re-allocating.
         #[derive(Clone, Copy)]
@@ -15625,14 +15636,27 @@ impl Host {
             match op {
                 Op::Upload { into, buffer, copies } => {
                     complete &= !copies.is_empty();
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    buffers.push_with(buffer.as_raw() as usize, || buffer.clone());
+                    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
                     buffers.push(buffer.clone());
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::Upload { op_idx, into: i });
                     }
                 }
                 Op::GpuUpload { into, prepared, subresource } => {
-                    buffers.push(prepared.raw.clone());
-                    gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    {
+                        buffers.push_with(prepared.raw.as_raw() as usize, || prepared.raw.clone());
+                        gpu_holds.push_with(prepared.output.as_raw() as usize, || {
+                            (prepared.output.clone(), prepared.scratch_hold())
+                        });
+                    }
+                    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                    {
+                        buffers.push(prepared.raw.clone());
+                        gpu_holds.push((prepared.output.clone(), prepared.scratch_hold()));
+                    }
                     if let Some(i) = find(&mut seen, &mut seen_idx, into) {
                         resolved.push(ResolvedOp::GpuUpload { prepared, subresource: *subresource, into: i });
                     }
@@ -15826,10 +15850,20 @@ impl Host {
         keep_small(number, (lease, list), Vec::new());
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let width = |b: &ID3D12Resource| usize::try_from(retired_desc(b).Width).unwrap_or(usize::MAX);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        for buffer in buffers.finish(|b| b.as_raw() as usize, width) {
+            retire(buffer);
+        }
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         retire_unique_upload_buffers(buffers);
         // The GPU detiles' scratch outputs, each arena once: the hold beside
         // each buffer keeps its arena alive until this
         // submission has finished, as the upload buffers above.
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let gpu_holds = gpu_holds.finish(|(b, _)| b.as_raw() as usize, |(b, _)| width(b));
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         let (gpu_holds, _gpu_bytes) = dedup_buffers_by_key(
             gpu_holds,
             |(buffer, _)| buffer.as_raw() as usize,
@@ -28201,12 +28235,18 @@ fn dedup_buffers_by_key<T>(
 /// one retirement each counts each unique buffer's width once. `retire`
 /// itself is unchanged (larpcity/larp#5399).
 fn retire_unique_upload_buffers(buffers: impl IntoIterator<Item = ID3D12Resource>) {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mode = upload_holds::mode();
     let (unique, _bytes) = dedup_buffers_by_key(
         buffers,
         |b| b.as_raw() as usize,
         |b| {
-            // SAFETY: live D3D12 buffer resource.
-            usize::try_from(unsafe { b.GetDesc() }.Width).unwrap_or(usize::MAX)
+            let read = || usize::try_from(retired_desc(b).Width).unwrap_or(usize::MAX);
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let bytes = mode.width(read);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let bytes = read();
+            bytes
         },
     );
     for buffer in unique {

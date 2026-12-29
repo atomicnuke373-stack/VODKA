@@ -140,6 +140,7 @@ counters! {
     FP_EXACT, FP_LAYER, FP_DRIVER, FP_BYPASS, FP_CHECKED, FP_UPLOAD, FP_READ, FP_MISMATCH,
     MR_DENSE, MR_LISTED, MR_REUSE, MR_ADVANCE, MR_BANDS, MR_FULL, MR_BYTES, MR_SKIPPED, MR_MISMATCH,
     DW_SAME, DW_PARTIAL, DW_FULL, DW_WORDS, DW_MISMATCH,
+    UH_SOURCE, UH_SCRATCH, UH_MOVE, UH_QUERIES, UH_FIRST, UH_INLINE, UH_MISMATCH,
 }
 
 #[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
@@ -191,7 +192,7 @@ pub(crate) fn split(parts: u32, grouped: bool) {
 }
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v25 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v26 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -249,7 +250,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v25 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v26 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -264,7 +265,7 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v25 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v26 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
     }
@@ -318,7 +319,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 382);
+        assert_eq!(names.len(), 389);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }
