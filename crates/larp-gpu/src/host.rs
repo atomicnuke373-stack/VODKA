@@ -41,6 +41,8 @@ pub(crate) use tight_hashes::committed_buffer_bytes;
 mod vblanks;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod return_ranges;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod heap_groups;
 mod fedscatter;
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod twins27;
@@ -9541,6 +9543,8 @@ impl Drop for IdleScatter {
 }
 
 struct HeapScatter {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    grouping: heap_groups::Mode,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
     bufs: Mutex<Vec<ScatterBuf>>,
@@ -9586,38 +9590,53 @@ fn copy_fallback_waits_once_for_unfinished_graphics_scatter() {
     assert_eq!(waited.load(Ordering::Relaxed), 9);
 }
 
+fn make_heap_scatter(
+    device: &ID3D12Device,
+    source: &str,
+) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
+    use windows::core::s;
+    let bytes = compile(source, s!("main"), s!("cs_5_1"))?;
+    let root = root_signature_from_params(
+        device,
+        &[
+            root_param_constants(0, 2),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ],
+    )?;
+    // SAFETY: compiled bytecode and root signature live through the call.
+    unsafe {
+        let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: bytes.as_ptr().cast(),
+                BytecodeLength: bytes.len(),
+            },
+            ..Default::default()
+        })?;
+        Ok((root, pso))
+    }
+}
+
 impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
         let made = (|| -> windows::core::Result<Self> {
-            use windows::core::s;
-            let bytes = compile(HEAP_SCATTER_HLSL, s!("main"), s!("cs_5_1"))?;
-            let root = root_signature_from_params(
-                &host.device,
-                &[
-                    root_param_constants(0, 2),
-                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
-                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
-                    root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
-                ],
-            )?;
-            // SAFETY: compiled bytecode and root signature live through the call.
-            unsafe {
-                let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: bytes.as_ptr().cast(),
-                        BytecodeLength: bytes.len(),
-                    },
-                    ..Default::default()
-                })?;
-                Ok(Self {
-                    root,
-                    pso,
-                    bufs: Mutex::new(Vec::new()),
-                    sent_graphics_fence: AtomicU64::new(0),
-                    waited: AtomicU64::new(0),
-                })
-            }
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let ((root, pso), grouping) = heap_groups::build(heap_groups::mode(), |source| {
+                make_heap_scatter(&host.device, source)
+            })?;
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let (root, pso) = make_heap_scatter(&host.device, HEAP_SCATTER_HLSL)?;
+            Ok(Self {
+                root,
+                pso,
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                grouping,
+                bufs: Mutex::new(Vec::new()),
+                sent_graphics_fence: AtomicU64::new(0),
+                waited: AtomicU64::new(0),
+            })
         })();
         match made {
             Ok(s) => {
@@ -14828,8 +14847,7 @@ impl Host {
             sent_copies += 1;
             sent_bytes += len;
         });
-        let groups = scratch.active_groups();
-        let entries_len: usize = groups.iter().map(|group| group.entries.len()).sum();
+        let entries_len: usize = scratch.active_groups().iter().map(|group| group.entries.len()).sum();
         if entries_len > MAX_SCATTER_ENTRIES {
             return false;
         }
@@ -14862,11 +14880,25 @@ impl Host {
                     list.SetComputeRootShaderResourceView(1, entries_va);
                     list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
                     let mut entry = 0;
-                    for group in groups {
+                    let active = scratch.sources.len();
+                    for group in &mut scratch.groups[..active] {
                         let source = copies[group.source_index].from;
-                        let entries = &group.entries;
+                        let entries = &mut group.entries;
                         let end = entry + entries.len();
                         let (base, count) = checked_scatter_range(entry, end).expect("validated scatter entry count");
+                        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                        if scatter.grouping != heap_groups::Mode::Original {
+                            list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
+                            heap_groups::pages(entries, base, scatter.grouping, |dispatch, page| {
+                                // Since all overlaps were resolved before grouping, the
+                                // entry order within one page of this source can vary.
+                                std::ptr::copy_nonoverlapping(page.as_ptr(), data.cast::<ScatterEntry>().add(entry), page.len());
+                                dispatch.record(&list);
+                                entry += page.len();
+                            });
+                            debug_assert_eq!(entry, end);
+                            continue;
+                        }
                         std::ptr::copy_nonoverlapping(entries.as_ptr(), data.cast::<ScatterEntry>().add(entry), entries.len());
                         list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
                         let mut dispatched = 0;

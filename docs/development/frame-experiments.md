@@ -578,3 +578,23 @@ Run the same scene with the switch unset, then `fenced`, `check`, then `slots`. 
 A job can contain many parts. Each part covers at most 1 MiB, touching up to 17 pieces with an unaligned start. The mask reserves an invalid value so an unpublished result cannot silently look unchanged. Only the returned list is compacted. The checks never re-read the live data to simulate a second instant. The comparison width, bytes, ordering, worker count, snapshots and GPU work are unchanged. No cache invalidation is needed.
 
 Run the [focused suite](check-experiments.md) including empty, unaligned and many small views. Start with all three snapshot checks. Inspect open ranges, copy-back races and changed bytes. Compare scan time and pool waits for both submission and relay threads, dense versus sparse changes, small jobs and peak CPU memory. Slots retain the job descriptions through result assembly and use four bytes per part plus the job index list. Reduced locking does not reduce the volume of data compared. Keep checking separate frame times and visual output.
+
+## Grouping small graphics heap uploads
+
+The fed heap receives CPU writes before the game can read them. The copy planner keeps only the last write to each destination byte. With the existing `LARP_HEAP_SCATTER=1` path, aligned copies go to a compute shader on the graphics queue, grouped by source. Every 16-byte entry contains two offsets, a length in words and a spare word. One shader group of 64 threads handles one entry, even if it has only three words.
+
+With `compiler-trials`, no `continuation`, no joint profile and `LARP_NO_MODS=1`, compare `LARP_HEAP_SCATTER_GROUP` *only after measuring the original scatter path*. Setting the group option alone does not enable scatter.
+
+| Choice | Scheduling |
+| --- | --- |
+| Unset | Existing one-word shader |
+| `vector` | Longer copies use up to four words per lane, with scalar tails |
+| `uniform` | Also let up to 16 copies share a group, limited by the longest entry on each page |
+| `mixed` | Allow different widths within a page. The spare word indexes each group's first entry and width |
+| `bucket` | Group similar sizes within the same source page before selecting widths |
+
+Each page retains the [65,535 group limit](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-dispatch). The mixed index needs at least a one-eighth reduction in groups over a uniform schedule. Skip sorting when the best possible packing falls short. Long entries use a full group. Only final disjoint spans can change order. Unaligned copies retain the original byte path. All source buffers, destinations, alias barriers, upload table size, resource lifetimes, queue waits and dispatch counts stay the same. [Vector loads](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-byteaddressbuffer-load4) and [stores](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-rwbyteaddressbuffer-store4) need word alignment. The last one to three words never use an out-of-bounds vector.
+
+The helper compiles at runtime with the existing shader compiler. Failed compilation or pipeline creation selects the ordinary shader with its ordinary constants. If that fails, the existing copy queue fallback remains. The trial needs no additional runtime and keeps the same title shader cache and preparation keys. Warm helper pipeline creation separately.
+
+Run [focused checks](check-experiments.md). Run the isolated `scatter_mixed_writes_reach_raw_and_element_alias_in_both_send_modes` test on native devices with the D3D12 debug layer and heap scatter enabled. Compare the default copy queue, original scatter, then each grouping choice. Keep the scatter setting and gap policy fixed for shader comparisons. Record the active shader, CPU planning cost, groups, upload bytes, queue time, waits, frame tails and separate matched visuals. A smaller group count can lose to extra indexing or sorting. Treat fallback and inactive paths as separate results.

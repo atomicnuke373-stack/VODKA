@@ -335,6 +335,32 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const heapBase = [
+    "pipeline::manifest::tests::runtime_changes_reuse_entries_but_description_inputs_do_not",
+    "host::copy_fallback_waits_once_for_unfinished_graphics_scatter",
+    ...names("host::copy_stream::tests", [
+        "direct_uploads_fold_only_matching_adjacent_ranges",
+        "interleaved_uploads_need_disjoint_preordered_destinations",
+    ]),
+    ...names("host::scatter_range_tests", [
+        "scatter_partition_separates_aligned_and_unaligned_disjointly",
+        "scatter_falls_back_only_on_non_heap_or_4gb_overflow",
+        "scatter_range_accepts_in_bounds_and_rejects_32bit_byte_overflow",
+    ]),
+];
+const heapChecks = [
+    ...heapBase,
+    ...names("host::heap_groups::tests", [
+        "only_explicit_unmodified_heap_trials_select_a_new_layout",
+        "failure_keeps_the_original_shader_and_constants_paired",
+        "pages_cover_the_full_table_at_both_dispatch_limits",
+        "mixed_lengths_keep_all_entries_and_long_copies_get_their_own_group",
+        "alternating_large_and_tiny_uploads_benefit_from_buckets",
+    ]),
+];
+const heapReadback = "host::heap_groups::readback::warp_compares_guarded_heap_uploads_on_a_graphics_list";
+const heapMarker = "WARP heap scatter verified 65943 entries and guards for five paths";
+
 const scanBase = [
     ...names("host::lazy_touch_and_submit_tests", [
         "gathered_steps_match_recorded_order_and_blocking_across_repeated_lists",
@@ -772,6 +798,11 @@ export function plan() {
         suite("Comparison pool control", gpu, "continuation", scanBase),
         suite("Comparison pool", gpu, "compiler-trials", scanChecks),
         suite("Comparison pool diagnostics", gpu, "compiler-trials,diagnostics", scanChecks),
+        suite("Heap group control", gpu, "continuation", heapBase),
+        suite("Heap group scheduling", gpu, "compiler-trials", heapChecks),
+        suite("Heap group diagnostics", gpu, "compiler-trials,diagnostics", heapChecks),
+        suite("Heap upload readback", gpu, "compiler-trials", [heapReadback], heapMarker),
+        suite("Heap upload diagnostic readback", gpu, "compiler-trials,diagnostics", [heapReadback], heapMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
