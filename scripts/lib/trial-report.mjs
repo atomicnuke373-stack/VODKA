@@ -311,6 +311,7 @@ export function reader() {
         if (raw.length > maximum || raw.includes("\0")) fail("Invalid diagnostic line.");
         if (raw.includes(dropped)) fail("The logger dropped events. Repeat the diagnostic.");
         if (invalidOutput.some(message => raw.includes(message))) fail("Snapshot comparison failed.");
+        if (raw.includes("promoted constant upload window mismatch")) fail("Constant upload comparison failed.");
         const at = raw.indexOf(tag);
         if (at === -1 && (!raw.includes(target) || summary(raw, phase, samples, version, seen))) return;
         const prefix = raw.slice(0, at);

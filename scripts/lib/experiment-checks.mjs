@@ -268,6 +268,7 @@ const nodeSuites = [
         "v5 separates recorded dispatches from preparation and fallback",
         "v5 keeps routes separate even when samples split a command",
         "v5 rejects mixed versions and broken cumulative counters",
+        "a bad constant upload window invalidates the complete diagnostic",
         "published Rust field names and the reader agree",
     ]],
     ["experiment-checks", [
@@ -722,6 +723,13 @@ const cbvChecks = [
         "every_stale_entry_rechecks_cpu_ownership_and_uploads",
         "redirected_transient_or_card_data_is_never_admitted",
         "single_scan_and_legacy_cache_agree_across_epochs_and_appends",
+    ]),
+    ...names("draw::cbv_reuse::blocks::tests", [
+        "ordered_search_preserves_adjacent_gaps_and_both_ends_of_the_address_space",
+        "mixed_blocks_keep_the_first_hit_and_the_nearest_following_start",
+        "cached_hits_clip_earlier_overlaps_and_empty_gaps_expire_on_insert",
+        "missed_append_cannot_reactivate_a_partial_index",
+        "list_clear_discards_the_previous_upload_and_gap",
     ]),
 ];
 

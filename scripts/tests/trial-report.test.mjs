@@ -504,6 +504,17 @@ test("v5 rejects mixed versions and broken cumulative counters", () => {
     }
 });
 
+test("a bad constant upload window invalidates the complete diagnostic", () => {
+    const error = "ERROR promoted constant upload window mismatch private placeholder\r\n";
+    for (const first of [sample, next, memory, transfer, routed]) {
+        for (const log of [error + first(1), first(1) + error, first(1) + error + first(2)]) {
+            assert.throws(() => read(log, 1), e => e instanceof TrialError &&
+                e.message === "Constant upload comparison failed.");
+        }
+    }
+    assert.equal(read(routed(1) + "INFO promoted constant upload window checked\n").samples, 1);
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);

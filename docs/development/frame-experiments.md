@@ -171,6 +171,24 @@ Require the diagnostic message `promoted constant upload search used` with the e
 
 Compare local with the unset control and checked with the original enabled mode before comparing repeat. Revisit high-speed streaming on the same adapter and check p99, p99.9, hitches per minute, local and shared memory, repeated draws, transforms and lighting in motion. No cache or shader format change is required. Keep all new modes opt-in pending comparable timing and visual results.
 
+### Reuse exact address windows
+
+The CPU can look through the same blocks again for nearby constants. A per-list window remembers either an exact region of the first matching block or a gap ending just before the next allocation. It contains no resource, GPU address, pointer to the storage, copied data or decision to reuse a fill. Independent trial builds add up to 64 bytes of state per list. The window needs no heap allocation.
+
+| `LARP_CBV_SCRATCH_REUSE` | Matched control | Admission rule |
+| --- | --- | --- |
+| `window_local` | `local` | Only current-epoch reuse |
+| `window` | `checked` | Recheck a previous deferred CPU fill |
+| `window_repeat` | `repeat` | First require repeat demand |
+
+All three variants leave the current-epoch cache first. For a later search, test the requested extent each time, even for an address inside a remembered gap. Overlapping blocks clip the window to bytes with the same first hit. An append can invalidate a gap. A missed append disables the summary until reset. A cut keeps the original blocks and invalidates their copies as before. A list reset clears the summary.
+
+With at least eight blocks in disjoint ascending or descending order, use the first block's known bounds and then inspect indices 1, 3, 7 and so on before halving the remaining interval. Arbitrary order or overlap uses an ordered walk of the original vector. The earlier midpoint-first model made 12,100 of 399,360 simulated lookups visit more entries than the linear walk. Growing the search from the front and reusing windows removed those extra visits on the same requests.
+
+A larger model used 1,597,440 requests across 12,480 synthetic lists, including partial overlaps, shuffled allocations, gaps, repeated addresses and addresses just outside a block. It visited 19,534,328 vector entries compared with 69,083,230 in the linear search. The longest irregular walk still visited 512 entries. The model excludes metadata work on 1,023,360 appends, comparison and branch cost, and the existing cache lookup. A separate 64-bit model checked 2,593,080 requests including wrapping ends. These are operation counts. Timing and actual allocation order need measurement.
+
+Run diagnostics on the full group with the selected window enabled. Require `promoted constant upload window checked`. The diagnostic checks the proposal against the original single search for every covered lookup. On a mismatch it returns the reference answer and disables the window for that recording. Reject the entire session, even if the error follows the final sample. Confirm the intended admission policy separately. Compare the matched pair in a build without diagnostics, holding every other experiment fixed. Check p99, streaming, stalls on the first constant, rendered geometry and motion on both hardware families. No shader, replacement, cache key or default setting changes.
+
 ## CPU cost of changing root constants
 
 The draw path keeps words for each root parameter separately for graphics and compute. The control searches an append-only vector and finds the exact first and last changed words. Keep the same root validity checks, full writes after a size or signature change, single contiguous write for a partial update and no command on exact equality.

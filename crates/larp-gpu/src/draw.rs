@@ -1030,6 +1030,8 @@ pub(crate) struct State {
     upload_blocks: Vec<UploadBlock>,
     #[cfg(feature = "compiler-trials")]
     upload_search: upload_search::Search,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    cbv_window: cbv_reuse::Window,
     /// The host lists the recording was continued on (cuts at waits).
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
@@ -8679,6 +8681,8 @@ impl State {
             upload_blocks,
             #[cfg(feature = "compiler-trials")]
             upload_search,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            cbv_window,
             part,
             scratch,
             memo,
@@ -8803,6 +8807,10 @@ impl State {
         *mesh_drained = (0, 0);
         *tables_gone = false;
         upload_blocks.reuse();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        {
+            *cbv_window = Default::default();
+        }
         #[cfg(feature = "compiler-trials")]
         {
             *upload_search = Default::default();
@@ -8969,6 +8977,8 @@ impl State {
             upload_blocks: _,
             #[cfg(feature = "compiler-trials")]
             upload_search: _,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            cbv_window: _,
             part: _,
             scratch: _,
             memo: _,
@@ -9115,6 +9125,10 @@ impl State {
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
             self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if self.flags.cbv_policy.has_window() {
+                self.cbv_window.append(self.upload_blocks.len(), at, len);
+            }
             #[cfg(feature = "compiler-trials")]
             {
                 self.upload_search
@@ -14473,7 +14487,8 @@ impl State {
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         let searched = if self.flags.cbv_policy != cbv_reuse::Mode::Original {
             let result = cbv_reuse::lookup(
-                self.flags.cbv_policy, &mut self.cbv_gpu_cache, self.cbv_epoch, &self.upload_blocks, range,
+                self.flags.cbv_policy, &mut self.cbv_gpu_cache, self.cbv_epoch,
+                &self.upload_blocks, &mut self.cbv_window, range,
                 || Self::cbv_region_clear(range) && current_cpu(),
             );
             match result {
@@ -21824,13 +21839,13 @@ mod tests {
         assert_ne!(first, 0);
         assert_eq!(state.cbv_gpu_cache[&(address, 16)].gpu, first);
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        let classify_first = matches!(state.flags.cbv_policy, cbv_reuse::Mode::Original | cbv_reuse::Mode::Checked);
+        let classify_first = matches!(state.flags.cbv_policy.policy(), cbv_reuse::Mode::Original | cbv_reuse::Mode::Checked);
         #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         let classify_first = true;
         assert_eq!(state.cbv_gpu_cache[&(address, 16)].fill, classify_first.then_some(CbvFill::Title));
         let reuse = State::cbv_scratch_reuse_enabled();
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        let reuse = reuse || state.flags.cbv_policy == cbv_reuse::Mode::Checked;
+        let reuse = reuse || state.flags.cbv_policy.policy() == cbv_reuse::Mode::Checked;
         list.bump_indirect_epoch();
         state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
         let second = state.promoted_cbv_gpu(&list, false, 0, 0).unwrap();
@@ -21840,7 +21855,7 @@ mod tests {
             assert_ne!(second, first);
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        if state.flags.cbv_policy == cbv_reuse::Mode::Repeat {
+        if state.flags.cbv_policy.policy() == cbv_reuse::Mode::Repeat {
             // Epoch one was unclassified. Epoch two admits a fresh CPU
             // fill. Only a third clean epoch can demonstrate actual reuse.
             assert_eq!(state.cbv_gpu_cache[&(address, 16)].fill, Some(CbvFill::Title));

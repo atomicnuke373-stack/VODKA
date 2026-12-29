@@ -28,7 +28,7 @@ The first command only prints the plan and works on other platforms. The second 
 | Decoder upload space | Four range, reservation and refusal tests in each trial build |
 | Decoder overflow hints | Seven collision, prefix, address and fallback tests in each trial build |
 | Recording CPU storage | Seven reuse, oversized batch, failure and worker isolation tests in each trial build |
-| Promoted constants | 14 continuation controls and 21 tests in each trial build |
+| Promoted constants | 14 continuation controls and 26 tests in each trial build |
 | Command-list closes | 10 continuation controls and 18 tests in each trial build |
 | Returning slots | 9 continuation controls and 15 tests in each trial build |
 | Slab sizes | 11 continuation controls and 30 tests in each trial build |
@@ -45,7 +45,7 @@ The first command only prints the plan and works on other platforms. The second 
 | WARP | Nineteen separate runs with their exact completion messages, including both builds of the clamp, split, instance, resource ownership, heap upload, fed snapshot and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1035 Rust test executions including repeated controls, 48 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1045 Rust test executions including repeated controls, 49 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -119,7 +119,7 @@ The `transfers` section keeps the recorded and avoided groups, encoding counts, 
 
 ### Distinguish scratch demand from actual allocation
 
-Versions 3 and 4 have a `recording` section. Keep the rendering groups separate. Ordinary list activity alone does not show that any RT trial ran. Supply the same diagnostic settings to the unmodified comparison and each experiment. A pool request or an argument reservation alone is an observation. Replayed hints count as activity. Hint refusals, untracked overflow work and oversized CPU bypasses count as fallback, even when other commands succeeded.
+Versions 3 through 5 have a `recording` section. Keep the rendering groups separate. Ordinary list activity alone does not show that any RT trial ran. Supply the same diagnostic settings to the unmodified comparison and each experiment. A pool request or an argument reservation alone is an observation. Replayed hints count as activity. Hint refusals, untracked overflow work and oversized CPU bypasses count as fallback, even when other commands succeeded.
 
 | Section | How to read it |
 | --- | --- |
@@ -172,7 +172,7 @@ Keep slot reuse enabled for [reuse of equal-sized buffers](buffer-experiments.md
 
 For the [command-list close queue](frame-experiments.md#command-list-close-queue) compare ordinary recording, deferred inline, original asynchronous and the repaired schedules with all other factors held fixed. Confirm a nonzero number of actual asynchronous closes before attributing a result to worker scheduling. Keep both existing switches unset in the initial group.
 
-Repeat the same group with the [promoted constant experiment](frame-experiments.md#promoted-constant-fills). Keep its existing switch unset in the initial group and compare `local`, `1`, `checked` and `repeat` separately. The original cross-epoch trial regressed in the streaming screen. None of these variants changes a release default.
+Repeat the same group with the [promoted constant experiment](frame-experiments.md#promoted-constant-fills). Keep its existing switch unset in the initial group and compare the local, checked and repeat baselines with [their respective address windows](frame-experiments.md#reuse-exact-address-windows). Include the original enabled mode as a separate control. Reject any reported mismatch even after the last complete sample. The original cross-epoch trial regressed in the streaming screen. None of these variants changes a release default.
 
 Build one private `compiler-trials` binary without `continuation` and record its digest. Use exactly this binary for both arms with isolated saves and settings. Start each arm in a fresh process on the same adapter. For both arms use hardware RT, all original shadows and graphics, native 3440 × 1440, no mods, no upscaling and no frame generation. Verify the internal render resolution and output mode. Use `LARP_RT=hardware` and `LARP_NO_MODS=1` in both arms. Leave joint, packing, tracing, counter collection and observation switches unset.
 

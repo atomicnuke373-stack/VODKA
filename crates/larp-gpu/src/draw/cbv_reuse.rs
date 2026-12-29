@@ -7,12 +7,33 @@ use super::{CachedCbv, CbvFill, PromotedSource, UploadBlock};
 use crate::host::{FastMap, FillDisposition};
 use std::sync::OnceLock;
 
+mod blocks;
+pub(super) use blocks::Window;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Mode {
     Original,
     Local,
     Checked,
     Repeat,
+    Window,
+    WindowLocal,
+    WindowRepeat,
+}
+
+impl Mode {
+    pub(super) fn policy(self) -> Self {
+        match self {
+            Self::Window => Self::Checked,
+            Self::WindowLocal => Self::Local,
+            Self::WindowRepeat => Self::Repeat,
+            mode => mode,
+        }
+    }
+
+    pub(super) fn has_window(self) -> bool {
+        self != self.policy()
+    }
 }
 
 fn select(value: &str, native: bool, unmodified: bool, mixed: bool) -> Mode {
@@ -20,6 +41,9 @@ fn select(value: &str, native: bool, unmodified: bool, mixed: bool) -> Mode {
         ("local", true, true, false) => Mode::Local,
         ("checked", true, true, false) => Mode::Checked,
         ("repeat", true, true, false) => Mode::Repeat,
+        ("window", true, true, false) => Mode::Window,
+        ("window_local", true, true, false) => Mode::WindowLocal,
+        ("window_repeat", true, true, false) => Mode::WindowRepeat,
         _ => Mode::Original,
     }
 }
@@ -28,7 +52,7 @@ pub(super) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let Ok(value) = std::env::var("LARP_CBV_SCRATCH_REUSE") else { return Mode::Original };
-        if !matches!(value.as_str(), "local" | "checked" | "repeat") {
+        if !matches!(value.as_str(), "local" | "checked" | "repeat" | "window" | "window_local" | "window_repeat") {
             return Mode::Original;
         }
         let mixed = crate::joint::active()
@@ -69,7 +93,7 @@ pub(super) enum Decision {
 #[inline]
 pub(super) fn lookup(
     mode: Mode, cache: &mut FastMap<(u64, u32), CachedCbv>, epoch: u64, blocks: &[UploadBlock],
-    range: (u64, u32), current_cpu: impl FnOnce() -> bool,
+    window: &mut Window, range: (u64, u32), current_cpu: impl FnOnce() -> bool,
 ) -> Decision {
     debug_assert_ne!(mode, Mode::Original);
     let old = cache.get_mut(&range);
@@ -80,8 +104,13 @@ pub(super) fn lookup(
     }
     // Repeat needs a first stale miss before a fresh fill can qualify.
     // Never retroactively promote the first unclassified allocation.
-    let track = mode == Mode::Checked || (mode == Mode::Repeat && old.is_some());
-    let (block, clear) = inspect(blocks, range, track);
+    let policy = mode.policy();
+    let track = policy == Mode::Checked || (policy == Mode::Repeat && old.is_some());
+    let (block, clear) = if mode.has_window() {
+        window.find(blocks, range, track)
+    } else {
+        inspect(blocks, range, track)
+    };
     #[cfg(feature = "diagnostics")]
     {
         static FIRST: std::sync::Once = std::sync::Once::new();
@@ -123,13 +152,16 @@ mod tests {
 
     #[test]
     fn keep_original_switches_and_independent_guards() {
-        for (value, mode) in [("local", Mode::Local), ("checked", Mode::Checked), ("repeat", Mode::Repeat)] {
+        for (value, mode) in [
+            ("local", Mode::Local), ("checked", Mode::Checked), ("repeat", Mode::Repeat),
+            ("window", Mode::Window), ("window_local", Mode::WindowLocal), ("window_repeat", Mode::WindowRepeat),
+        ] {
             assert_eq!(select(value, true, true, false), mode);
             assert_eq!(select(value, false, true, false), Mode::Original);
             assert_eq!(select(value, true, false, false), Mode::Original);
             assert_eq!(select(value, true, true, true), Mode::Original);
         }
-        for value in ["", "1", "0", " 1", "1 ", "Checked", "repeat ", "auto"] {
+        for value in ["", "1", "0", " 1", "1 ", "Checked", "repeat ", "auto", "window ", "WINDOW", "window_checked"] {
             assert_eq!(select(value, true, true, false), Mode::Original);
         }
     }
@@ -171,23 +203,24 @@ mod tests {
         use Decision::*;
         let key = (0x1004, 64);
         let mut cache = FastMap::default();
-        for mode in [Mode::Local, Mode::Checked, Mode::Repeat] {
+        for mode in [Mode::Local, Mode::Checked, Mode::Repeat, Mode::WindowLocal, Mode::Window, Mode::WindowRepeat] {
+            let mut window = Window::default();
             cache.clear();
-            let initial = lookup(mode, &mut cache, 0, &[], key, || panic!());
-            assert_eq!(initial, Miss(None, mode == Mode::Checked));
+            let initial = lookup(mode, &mut cache, 0, &[], &mut window, key, || panic!());
+            assert_eq!(initial, Miss(None, mode.policy() == Mode::Checked));
             cache.insert(key, CachedCbv { gpu: 256, epoch: 0, fill: None });
-            assert_eq!(lookup(mode, &mut cache, 0, &[], key, || panic!()), Hit(256));
-            let first = lookup(mode, &mut cache, 1, &[], key, || panic!());
-            assert_eq!(first, Miss(None, mode != Mode::Local));
+            assert_eq!(lookup(mode, &mut cache, 0, &[], &mut window, key, || panic!()), Hit(256));
+            let first = lookup(mode, &mut cache, 1, &[], &mut window, key, || panic!());
+            assert_eq!(first, Miss(None, mode.policy() != Mode::Local));
             assert!(cache.is_empty());
             let fill = admit(first == Miss(None, true), PromotedSource::Cpu, FillDisposition::DeferredOriginal, || true);
             cache.insert(key, CachedCbv { gpu: 512, epoch: 1, fill });
-            let next = lookup(mode, &mut cache, 2, &[], key, || true);
-            if mode == Mode::Local {
+            let next = lookup(mode, &mut cache, 2, &[], &mut window, key, || true);
+            if mode.policy() == Mode::Local {
                 assert_eq!(next, Miss(None, false));
             } else {
                 assert_eq!(next, Hit(512));
-                assert_eq!(lookup(mode, &mut cache, 2, &[], key, || panic!()), Hit(512));
+                assert_eq!(lookup(mode, &mut cache, 2, &[], &mut window, key, || panic!()), Hit(512));
             }
         }
     }
@@ -195,17 +228,19 @@ mod tests {
     #[test]
     fn every_stale_entry_rechecks_cpu_ownership_and_uploads() {
         let key = (0x1000, 16);
-        for mode in [Mode::Repeat, Mode::Checked] {
+        for mode in [Mode::Repeat, Mode::Checked, Mode::Window, Mode::WindowRepeat] {
             for fill in [None, Some(CbvFill::Fed), Some(CbvFill::Title)] {
                 let mut cache = FastMap::default();
                 let prior = CachedCbv { gpu: 256, epoch: 0, fill };
                 cache.insert(key, prior);
                 let mut checked = false;
-                assert_eq!(lookup(mode, &mut cache, 1, &[], key, || { checked = true; false }), Decision::Miss(None, true));
+                let mut window = Window::default();
+                assert_eq!(lookup(mode, &mut cache, 1, &[], &mut window, key, || { checked = true; false }), Decision::Miss(None, true));
                 assert_eq!(checked, fill == Some(CbvFill::Title));
                 assert!(cache.is_empty());
                 cache.insert(key, prior);
-                let decision = lookup(mode, &mut cache, 1, &[block(0x100f, 2)], key, || panic!());
+                window.append(1, 0x100f, 2);
+                let decision = lookup(mode, &mut cache, 1, &[block(0x100f, 2)], &mut window, key, || panic!());
                 assert_eq!(decision, Decision::Miss(None, false));
                 assert!(cache.is_empty());
             }
@@ -230,32 +265,35 @@ mod tests {
     #[test]
     fn single_scan_and_legacy_cache_agree_across_epochs_and_appends() {
         use super::super::State;
-        for mode in [Mode::Local, Mode::Checked] {
+        for mode in [Mode::Local, Mode::Checked, Mode::WindowLocal, Mode::Window] {
             let mut control = State::default();
             let mut trial = FastMap::default();
+            control.flags.cbv_policy = mode;
             let mut reused = 0;
             let mut original = 0;
             let mut uploads = 0;
             for n in 0..4096u64 {
                 if n % 128 == 0 {
                     trial.clear();
-                    control.upload_blocks.clear();
+                    control.clear();
+                    control.flags.cbv_policy = mode;
                 }
                 let address = 0x80000 + (n * 7 % 31) * 256;
                 let range = (address, 32);
                 let epoch = n / 7;
                 control.prepare_cbv_cache((1, n / 128), epoch, 1);
                 if n % 11 == 2 {
-                    control.upload_blocks.push(block(address + 31, 2));
+                    control.upload_block(address + 31, 2);
                 }
                 if n % 13 == 5 {
-                    control.upload_blocks.push(block(address - 4, 64));
+                    control.upload_block(address - 4, 64);
                 }
                 let valid = n % 17 != 0;
-                let answer = control.cached_cbv_with(range, CbvFill::Title, mode == Mode::Checked, || valid);
-                let result = lookup(mode, &mut trial, epoch, &control.upload_blocks, range, || {
-                    State::cbv_region_clear(range) && valid
-                });
+                let answer = control.cached_cbv_with(range, CbvFill::Title, mode.policy() == Mode::Checked, || valid);
+                let result = lookup(mode, &mut trial, epoch,
+                    &control.upload_blocks, &mut control.cbv_window, range, || {
+                        State::cbv_region_clear(range) && valid
+                    });
                 if let Some(gpu) = answer {
                     assert_eq!(result, Decision::Hit(gpu));
                     reused += 1;
@@ -274,12 +312,12 @@ mod tests {
                     None
                 };
                 let candidate = admit(clear, source, disposition, || State::cbv_region_clear(range));
-                assert_eq!(candidate, if mode == Mode::Checked { fill } else { None });
+                assert_eq!(candidate, if mode.policy() == Mode::Checked { fill } else { None });
                 let gpu = 256 * (1 + n);
                 control.cache_cbv(range, gpu, fill);
                 trial.insert(range, CachedCbv { gpu, epoch, fill: candidate });
             }
-            assert_eq!(reused != 0, mode == Mode::Checked);
+            assert_eq!(reused != 0, mode.policy() == Mode::Checked);
             assert!(original > 0 && uploads > 0);
         }
     }
