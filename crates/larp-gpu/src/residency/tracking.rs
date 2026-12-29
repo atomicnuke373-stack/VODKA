@@ -422,4 +422,156 @@ mod tests {
         let expected: Vec<_> = (0..2048).filter(|id| id % 7 != 3).collect();
         assert_eq!(retired, expected);
     }
+
+    #[test]
+    #[ignore = "isolated WARP paging fence and queue test"]
+    fn warp_observes_successive_texture_waits_on_two_queues() {
+        use std::mem::ManuallyDrop;
+        use std::time::{Duration, Instant};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        // Use private CPU-signalled fences instead of depending on the
+        // paging driver's speed. No texture data is read by the device.
+        struct Release([ID3D12Fence; 2]);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                for (fence, value) in self.0.iter().zip([7, 5]) {
+                    // SAFETY: this test is the only signaller. Let pending
+                    // queue operations finish even on an assertion failure.
+                    unsafe {
+                        if fence.GetCompletedValue() < value {
+                            let _ = fence.Signal(value);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn reached(mark: &ID3D12Fence, value: u64) {
+            let start = Instant::now();
+            loop {
+                // SAFETY: this private fence has a single signalling queue.
+                let observed = unsafe { mark.GetCompletedValue() };
+                if observed == value {
+                    break;
+                }
+                assert!(observed < value, "premature queue progress or removal");
+                assert!(start.elapsed() < Duration::from_secs(30), "queue progress timeout");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let device = crate::device_test::warp().expect("D3D12 WARP device");
+        let fence = || {
+            // SAFETY: fresh, unsignalled fence on this device.
+            unsafe { device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.expect("fence")
+        };
+        let queue = |kind| -> ID3D12CommandQueue {
+            // SAFETY: queue and fences use the same device.
+            unsafe {
+                device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: kind, ..Default::default()
+                })
+            }.expect("test queue")
+        };
+        let texture = || {
+            let mut result: Option<ID3D12Resource> = None;
+            // SAFETY: ordinary resident texture. Only its live identity is used.
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                        Flags: D3D12_RESOURCE_FLAG_NONE,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COMMON, None, &mut result,
+                ).expect("texture creation");
+            }
+            result.expect("private texture")
+        };
+        let textures = [texture(), texture(), texture(), texture(), texture()];
+        let queues = [queue(D3D12_COMMAND_LIST_TYPE_DIRECT), queue(D3D12_COMMAND_LIST_TYPE_COPY)];
+        let keys = queues.each_ref().map(|q| q.as_raw() as usize);
+        assert_ne!(keys[0], keys[1]);
+        let trial = Trial {
+            policy: select("split", true, true, false).unwrap(),
+            writers: (0..LANES).map(|_| Writer {
+                fence: fence(), issued: Mutex::new(0), used: Once::new(), removed: AtomicBool::new(false),
+            }).collect(),
+        };
+        let mut state = State::new();
+        let mut retired = Vec::new();
+        let mut fallback = Vec::new();
+        let target = |state: &State, i: usize| {
+            trial.target(state, textures[i].as_raw() as usize)
+                .map(|(f, v)| (f.as_raw() as usize, v))
+        };
+        let a = &trial.writers[0].fence;
+        let b = &trial.writers[1].fence;
+        let marks = [fence(), fence()];
+        // A failed test keeps every outstanding queue reference pinned
+        // until this isolated test process exits. Release opens both gates.
+        let pins = ManuallyDrop::new((device.clone(), queues.clone(), marks.clone(), a.clone(), b.clone()));
+        let release = Release([a.clone(), b.clone()]);
+        for (i, lane, value) in [(0, 0, 1), (1, 1, 2), (2, 0, 3), (3, 1, 5)] {
+            state.journals[lane].publish(textures[i].clone(), value);
+        }
+        let waits = || crate::residency::async_counts()[3];
+        let initial = waits();
+        // SAFETY: only queue waits and signals are submitted. No resource
+        // access or command allocator reuse. Each fence has one producer.
+        unsafe {
+            for (i, q) in queues.iter().enumerate() {
+                q.Signal(&marks[i], 1).expect("start marker");
+                for _ in 0..2 {
+                    trial.gate(&mut state, q, keys[i], &mut fallback);
+                }
+                q.Signal(&marks[i], 2).expect("first marker");
+            }
+            assert!(fallback.is_empty());
+            assert_eq!(waits() - initial, 4);
+            state.journals[0].publish(textures[4].clone(), 7);
+            for (i, q) in queues.iter().enumerate() {
+                trial.gate(&mut state, q, keys[i], &mut fallback);
+                q.Signal(&marks[i], 3).expect("final marker");
+            }
+            assert!(fallback.is_empty());
+            assert_eq!(waits() - initial, 6);
+            assert_eq!(target(&state, 0), Some((a.as_raw() as usize, 1)));
+            assert_eq!(target(&state, 3), Some((b.as_raw() as usize, 5)));
+            a.Signal(1).expect("first texture");
+            b.Signal(2).expect("second texture");
+            trial.prune(&mut state, &mut retired);
+            assert_eq!((state.count(), retired.len()), (3, 2));
+            assert!(target(&state, 0).is_none() && target(&state, 1).is_none());
+            assert_eq!(target(&state, 2), Some((a.as_raw() as usize, 3)));
+            for m in &marks { reached(m, 1) }
+
+            b.Signal(5).expect("second stream complete");
+            trial.prune(&mut state, &mut retired);
+            assert_eq!((state.count(), retired.len()), (2, 3));
+            assert!(target(&state, 3).is_none());
+            for m in &marks { assert_eq!(m.GetCompletedValue(), 1) }
+            a.Signal(3).expect("original first stream complete");
+            for m in &marks { reached(m, 2) }
+            trial.prune(&mut state, &mut retired);
+            assert_eq!((state.count(), retired.len()), (1, 4));
+            assert_eq!(target(&state, 4), Some((a.as_raw() as usize, 7)));
+            a.Signal(7).expect("later texture");
+            for m in &marks { reached(m, 3) }
+            trial.prune(&mut state, &mut retired);
+            assert_eq!((state.count(), retired.len()), (0, 5));
+            assert!(textures.iter().all(|t| retired.iter().filter(|r| r.as_raw() == t.as_raw()).count() == 1));
+            device.GetDeviceRemovedReason().expect("device status after queue waits");
+        }
+        drop(release);
+        drop(ManuallyDrop::into_inner(pins));
+        eprintln!("WARP texture paging verified on two queues with six waits");
+    }
 }

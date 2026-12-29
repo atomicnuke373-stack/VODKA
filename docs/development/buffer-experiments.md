@@ -96,3 +96,15 @@ Use a native Windows `compiler-trials` build without continuation, with `LARP_NO
 A queue needs the newest outstanding value from each stream. A descriptor writer waits for its specific resource. Every successful publication clears the previous tail's queue coverage. Failed waits keep a live fallback fence and remain retryable. Failed residency submissions use resident creation. Device removal is a failed test. No code depends on completion order between streams.
 
 In separate diagnostic runs, confirm the requested policy, available writer count and at least one actual use for each claimed stream. Probe recovery has its own first-use event. Include a serial burst, parallel loading, sparse uploads, descriptor replacement, scene transitions and forced queue failures on isolated test devices. Inspect command ordering and resource lifetime with the debug layer. Compare residency CPU wait time, inclusive gate time, submitted waits and peak pending textures. Do not add CPU wait time to inclusive gate time. Check system and video memory separately because releasing a hold does not prove the underlying texture was freed. Repeat with unchanged visuals on physical adapters. No new shader or pipeline cache identity is required.
+
+### Check queue order on WARP
+
+The combined command runs this test alone. To repeat just this check, use the same Windows worker.
+
+```powershell
+cargo test --locked --jobs 2 -p larp-gpu --lib --features compiler-trials -- --exact --ignored --no-capture --test-threads=1 residency::tracking::tests::warp_observes_successive_texture_waits_on_two_queues
+```
+
+Expect one passing test and the exact message `WARP texture paging verified on two queues with six waits`. The test uses five resident texture identities and two private fences. It sets completion values on the CPU to control when each part of an upload would finish. It checks the actual queue waits, repeated submissions, descriptor targets, retirement counts and three progress markers on each of the direct and copy queues. A second batch adds a new dependency on just one stream. An unexpected CPU fallback, missing marker, device removal or timeout fails the test.
+
+The software test exercises the queue and bookkeeping code. Real paging latency, the driver's handling of `EnqueueMakeResident`, pressure on an 8 GB card, rendered output and gameplay performance still need separate measurements.

@@ -189,6 +189,8 @@ const nodeSuites = [
 ];
 
 const warp = [
+    ["Texture waits", "residency::tracking::tests::warp_observes_successive_texture_waits_on_two_queues",
+        "WARP texture paging verified on two queues with six waits"],
     ["Texture uploads", "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte",
         "detile parity warp=true cases=66 writes=132"],
     ["Geometry bounds", "rt::meshlet_bounds_tests::warp_checks_geometry_inputs",
