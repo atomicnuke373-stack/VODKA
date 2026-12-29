@@ -9593,13 +9593,14 @@ fn copy_fallback_waits_once_for_unfinished_graphics_scatter() {
 fn make_heap_scatter(
     device: &ID3D12Device,
     source: &str,
+    words: u32,
 ) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
     use windows::core::s;
     let bytes = compile(source, s!("main"), s!("cs_5_1"))?;
     let root = root_signature_from_params(
         device,
         &[
-            root_param_constants(0, 2),
+            root_param_constants(0, words),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
             root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -9623,11 +9624,11 @@ impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
         let made = (|| -> windows::core::Result<Self> {
             #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-            let ((root, pso), grouping) = heap_groups::build(heap_groups::mode(), |source| {
-                make_heap_scatter(&host.device, source)
+            let ((root, pso), grouping) = heap_groups::build(heap_groups::mode(), |source, words| {
+                make_heap_scatter(&host.device, source, words)
             })?;
             #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
-            let (root, pso) = make_heap_scatter(&host.device, HEAP_SCATTER_HLSL)?;
+            let (root, pso) = make_heap_scatter(&host.device, HEAP_SCATTER_HLSL, 2)?;
             Ok(Self {
                 root,
                 pso,

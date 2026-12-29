@@ -1,12 +1,14 @@
 //! Schedule disjoint, already resolved fed heap uploads. The original
 //! entry table has a spare fourth word. Mixed pages use it for a compact
 //! group-to-entry index. Split pages instead carry two widths and the
-//! length of the first run in the two existing root constants.
+//! length of the first run in the two existing root constants. Bands
+//! encodes the ends of five runs with two extra constants.
 
 use super::{HEAP_SCATTER_HLSL, ScatterEntry};
 use std::sync::OnceLock;
 use windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList;
 
+mod fill;
 #[cfg(test)]
 mod readback;
 
@@ -14,6 +16,10 @@ const SOURCE: &str = r#"
 cbuffer Params : register(b0) {
     uint base_entry;
     uint layout_info;
+#ifdef FIVE_WIDTHS
+    uint limits_lo;
+    uint limits_hi;
+#endif
 };
 ByteAddressBuffer entries : register(t0);
 ByteAddressBuffer src : register(t1);
@@ -22,7 +28,26 @@ RWByteAddressBuffer dst : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint count = layout_info & 65535u;
-#ifdef TWO_WIDTHS
+#ifdef FIVE_WIDTHS
+    uint first_entry = base_entry;
+    uint shift = layout_info >> 16u;
+    uint first = group.x << shift;
+    [branch] if (shift == 7u) {
+        // Each boundary doubles the number of entries in later groups.
+        // Count the extra entries contributed by groups before this one.
+        uint g = group.x;
+        uint a = limits_lo & 65535u;
+        uint b = limits_lo >> 16u;
+        uint c = limits_hi & 65535u;
+        uint d = limits_hi >> 16u;
+        first = g + (g - min(g, a)) + ((g - min(g, b)) << 1u)
+                + ((g - min(g, c)) << 2u) + ((g - min(g, d)) << 3u);
+        shift = (g >= a ? 1u : 0u) + (g >= b ? 1u : 0u)
+                + (g >= c ? 1u : 0u) + (g >= d ? 1u : 0u);
+    }
+    uint local = first + (thread >> (6u - shift));
+    if (local >= count) return;
+#elif defined(TWO_WIDTHS)
     uint first_entry = base_entry & 268435455u;
     uint tag = base_entry >> 28u;
     uint prefix_len = layout_info >> 16u;
@@ -52,6 +77,10 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint3 e = entries.Load3((first_entry + local) * 16u);
     uint lanes = 64u >> shift;
     uint lane = thread & (lanes - 1u);
+#ifdef TEST_GROUP_MAP
+    // Only the two readback probes reserve a word after each entry.
+    if (lane == 0u) dst.Store(e.y + e.z * 4u, (group.x << 3u) | shift);
+#endif
     // For a short copy, use one word per active lane.
     [branch] if (e.z <= lanes) {
         [branch] if (lane < e.z) {
@@ -86,6 +115,14 @@ pub(super) enum Mode {
     Mixed,
     Bucket,
     Split,
+    Fill,
+    Bands,
+}
+
+impl Mode {
+    fn root_words(self) -> u32 {
+        if self == Self::Bands { 4 } else { 2 }
+    }
 }
 
 fn select(value: &str, no_mods: bool, joint: bool) -> Mode {
@@ -98,6 +135,8 @@ fn select(value: &str, no_mods: bool, joint: bool) -> Mode {
         "mixed" => Mode::Mixed,
         "bucket" => Mode::Bucket,
         "split" => Mode::Split,
+        "fill" => Mode::Fill,
+        "bands" => Mode::Bands,
         _ => Mode::Original,
     }
 }
@@ -118,27 +157,33 @@ pub(super) fn mode() -> Mode {
 
 /// Keep the source and the CPU table format paired on any compile,
 /// root signature or pipeline creation failure.
-pub(super) fn build<T, E>(mode: Mode, mut make: impl FnMut(&str) -> Result<T, E>) -> Result<(T, Mode), E> {
+pub(super) fn build<T, E>(
+    mode: Mode,
+    mut make: impl FnMut(&str, u32) -> Result<T, E>,
+) -> Result<(T, Mode), E> {
     if mode != Mode::Original {
-        let split;
-        let source = if mode == Mode::Split {
-            split = format!("#define TWO_WIDTHS 1\n{SOURCE}");
-            split.as_str()
-        } else {
-            SOURCE
+        let specialized;
+        let source = match mode {
+            Mode::Split | Mode::Bands => {
+                let flag = if mode == Mode::Split { "TWO_WIDTHS" } else { "FIVE_WIDTHS" };
+                specialized = format!("#define {flag} 1\n{SOURCE}");
+                specialized.as_str()
+            }
+            _ => SOURCE,
         };
-        if let Ok(shader) = make(source) {
+        if let Ok(shader) = make(source, mode.root_words()) {
             tracing::info!(?mode, "heap scatter group trial ready");
             return Ok((shader, mode));
         }
         tracing::warn!("heap scatter group trial unavailable, using original shader");
     }
-    make(HEAP_SCATTER_HLSL).map(|shader| (shader, Mode::Original))
+    make(HEAP_SCATTER_HLSL, Mode::Original.root_words()).map(|shader| (shader, Mode::Original))
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Dispatch {
-    constants: [u32; 2],
+    constants: [u32; 4],
+    words: u32,
     groups: u32,
 }
 
@@ -147,10 +192,10 @@ impl Dispatch {
     /// The matching pipeline, root signature and three buffer views are
     /// bound. The page has been uploaded at this dispatch's table offset.
     pub(super) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
-        // SAFETY: two 32-bit constants on the original root. Page limits
-        // both the entry count and the group count to 65,535.
+        // SAFETY: two or four 32-bit constants as declared at pipeline
+        // creation. Both counts on this page are at most 65,535.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, 2, self.constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, self.words, self.constants.as_ptr().cast(), 0);
             list.Dispatch(self.groups, 1, 1);
         }
     }
@@ -221,15 +266,19 @@ fn layout(page: &mut [ScatterEntry], mode: Mode) -> (u32, u32) {
 const BASE_MASK: u32 = 0x0fff_ffff;
 const _: () = assert!(super::MAX_SCATTER_ENTRIES <= BASE_MASK as usize);
 
-fn split_page(page: &mut [ScatterEntry], base: u32) -> ([u32; 2], u32) {
-    debug_assert!(!page.is_empty() && page.len() <= PAGE && base <= BASE_MASK);
+fn histogram(page: &[ScatterEntry]) -> ([u32; 5], u32) {
     let mut counts = [0u32; 5];
-    for e in page.iter() {
+    for e in page {
         counts[width(e.len_dw) as usize] += 1;
     }
-
-    let n = page.len() as u32;
     let low = counts.iter().position(|&count| count != 0).unwrap() as u32;
+    (counts, low)
+}
+
+fn split_page(page: &mut [ScatterEntry], base: u32) -> ([u32; 2], u32) {
+    debug_assert!(!page.is_empty() && page.len() <= PAGE && base <= BASE_MASK);
+    let (counts, low) = histogram(page);
+    let n = page.len() as u32;
     let uniform = n.div_ceil(1 << low);
     // For a single width, put all entries in the back except at width
     // 16, which is only encodable in the front. Neither side may straddle
@@ -281,7 +330,13 @@ pub(super) fn pages(
     let mut first = base;
     for page in entries.chunks_mut(PAGE) {
         let len = page.len() as u32;
-        let (constants, groups) = if mode == Mode::Original {
+        if matches!(mode, Mode::Fill | Mode::Bands) {
+            let job = fill::plan(page, first, mode);
+            emit(job, page);
+            first += len;
+            continue;
+        }
+        let ([offset, layout], groups) = if mode == Mode::Original {
             // The old shader expects the exclusive end, not a length.
             ([first, end], len)
         } else if mode == Mode::Split {
@@ -290,7 +345,8 @@ pub(super) fn pages(
             let (shift, groups) = layout(page, mode);
             ([first, len | (shift << 16)], groups)
         };
-        emit(Dispatch { constants, groups }, page);
+        let constants = [offset, layout, 0, 0];
+        emit(Dispatch { constants, groups, words: mode.root_words() }, page);
         first += len;
     }
 }
@@ -309,6 +365,7 @@ mod tests {
         for (name, mode) in [
             ("vector", Mode::Vector), ("uniform", Mode::Uniform),
             ("mixed", Mode::Mixed), ("bucket", Mode::Bucket), ("split", Mode::Split),
+            ("fill", Mode::Fill), ("bands", Mode::Bands),
         ] {
             assert_eq!(select(name, true, false), mode);
             assert_eq!(select(name, true, true), Mode::Original);
@@ -320,17 +377,19 @@ mod tests {
     #[test]
     fn failure_keeps_the_original_shader_and_constants_paired() {
         let mut attempts = Vec::new();
-        let made = build(Mode::Bucket, |source| {
+        let made = build(Mode::Bucket, |source, words| {
+            assert_eq!(words, 2);
             attempts.push(source == SOURCE);
             if source == SOURCE { Err(1) } else { Ok(7) }
         });
         assert_eq!(made, Ok((7, Mode::Original)));
         assert_eq!(attempts, [true, false]);
-        assert_eq!(build::<u8, _>(Mode::Mixed, |_| Err(2)), Err(2));
-        let made = build(Mode::Original, |source| Ok::<_, ()>(source == HEAP_SCATTER_HLSL));
+        assert_eq!(build::<u8, _>(Mode::Mixed, |_, _| Err(2)), Err(2));
+        let made = build(Mode::Original, |source, words| Ok::<_, ()>(source == HEAP_SCATTER_HLSL && words == 2));
         assert_eq!(made, Ok((true, Mode::Original)));
         let mut tried_split = false;
-        let made = build(Mode::Split, |source| {
+        let made = build(Mode::Split, |source, words| {
+            assert_eq!(words, 2);
             if source.starts_with("#define TWO_WIDTHS 1\n") {
                 tried_split = true;
                 Err(())
@@ -349,7 +408,11 @@ mod tests {
         let mut groups = 0;
         let mut seen = vec![false; entries.len()];
         pages(&mut entries, base, mode, |job, page| {
-            let [first, layout] = job.constants;
+            let [first, layout, lo, hi] = job.constants;
+            assert_eq!(job.words, if mode == Mode::Bands { 4 } else { 2 });
+            if mode != Mode::Bands {
+                assert_eq!((lo, hi), (0, 0));
+            }
             let offset = if mode == Mode::Split { first & BASE_MASK } else { first };
             assert_eq!(offset, base + next as u32);
             assert!((1..=PAGE as u32).contains(&job.groups));
@@ -373,6 +436,21 @@ mod tests {
                     }
                 } else if mode == Mode::Original {
                     (g, 0, len)
+                } else if mode == Mode::Bands && layout >> 16 == MIXED {
+                    let limits = [lo & 65535, lo >> 16, hi & 65535, hi >> 16, job.groups];
+                    assert!(limits.is_sorted());
+                    let mut start = 0;
+                    let mut prev = 0;
+                    let mut shift = 0;
+                    for stop in limits {
+                        if g < stop {
+                            break;
+                        }
+                        start += (stop - prev) << shift;
+                        prev = stop;
+                        shift += 1;
+                    }
+                    (start + ((g - prev) << shift), shift, len)
                 } else if layout >> 16 == MIXED {
                     let code = page[g as usize]._pad;
                     (code >> 3, code & 7, len)
@@ -405,7 +483,7 @@ mod tests {
     fn pages_cover_the_full_table_at_both_dispatch_limits() {
         for n in [0, 1, 16, PAGE - 1, PAGE, PAGE + 1, PAGE * 2 + 1] {
             let lengths: Vec<_> = (0..n).map(|i| if i % 101 == 0 { 6 } else { 1 }).collect();
-            for mode in [Mode::Original, Mode::Vector, Mode::Uniform, Mode::Mixed, Mode::Bucket, Mode::Split] {
+            for mode in [Mode::Original, Mode::Vector, Mode::Uniform, Mode::Mixed, Mode::Bucket, Mode::Split, Mode::Fill, Mode::Bands] {
                 let groups = verify(&lengths, mode);
                 assert!(groups <= n as u32);
             }
@@ -422,8 +500,12 @@ mod tests {
             }).collect();
             let uniform = verify(&lengths, Mode::Uniform);
             assert!(verify(&lengths, Mode::Mixed) <= uniform);
-            assert!(verify(&lengths, Mode::Bucket) <= uniform);
-            assert!(verify(&lengths, Mode::Split) <= uniform);
+            let bucket = verify(&lengths, Mode::Bucket);
+            let split = verify(&lengths, Mode::Split);
+            assert!(bucket <= uniform && split <= uniform);
+            let fill = verify(&lengths, Mode::Fill);
+            assert!(fill <= bucket.min(split));
+            assert_eq!(verify(&lengths, Mode::Bands), fill);
         }
     }
 
@@ -452,6 +534,62 @@ mod tests {
         assert_eq!(layout, u32::MAX);
         assert_eq!(groups, 4096);
         assert_eq!(verify(&[4096, 3], Mode::Split), 2);
+    }
+
+    #[test]
+    fn filling_small_slots_matches_a_longest_first_reference_in_either_encoding() {
+        fn check(lengths: &[u32]) {
+            let mut sorted = lengths.to_vec();
+            sorted.sort_unstable_by(|a, b| b.cmp(a));
+            let mut first = 0usize;
+            let mut expected = 0u32;
+            while first < sorted.len() {
+                first += 1 << width(sorted[first]);
+                expected += 1;
+            }
+            let uniform = verify(lengths, Mode::Uniform);
+            if expected * 8 > uniform * 7 {
+                expected = uniform;
+            }
+            for mode in [Mode::Fill, Mode::Bands] {
+                assert_eq!(verify(lengths, mode), expected);
+            }
+        }
+        for code in 1..3125usize {
+            let mut lengths = Vec::new();
+            for (i, size) in [257u32, 128, 64, 32, 16].into_iter().enumerate() {
+                let count = [0, 1, 3, 8, 19][code / 5usize.pow(i as u32) % 5];
+                lengths.extend(std::iter::repeat_n(size, count));
+            }
+            check(&lengths);
+            lengths.reverse();
+            check(&lengths);
+        }
+        let mut lengths = vec![3; PAGE];
+        lengths[..35_001].fill(513);
+        check(&lengths);
+        lengths.reverse();
+        check(&lengths);
+    }
+
+    #[test]
+    fn bands_fallback_recreates_the_original_two_word_root() {
+        let mut roots = Vec::new();
+        let made = build(Mode::Bands, |source, words| {
+            roots.push(words);
+            if words == 4 {
+                assert!(source.starts_with("#define FIVE_WIDTHS 1\n"));
+                Err(())
+            } else {
+                Ok(source == HEAP_SCATTER_HLSL)
+            }
+        });
+        assert_eq!(roots, [4, 2]);
+        assert_eq!(made, Ok((true, Mode::Original)));
+        for mode in [Mode::Fill, Mode::Bands] {
+            let made = build(mode, |_, words| Ok::<_, ()>(words));
+            assert_eq!(made, Ok((mode.root_words(), mode)));
+        }
     }
 
     #[test]

@@ -7,8 +7,8 @@ use crate::device_test::{submit, warp, warp_heap_buffer};
 use crate::host::transition;
 use windows::Win32::Graphics::Direct3D12::*;
 
-const MODES: [Mode; 6] = [
-    Mode::Original, Mode::Vector, Mode::Uniform, Mode::Mixed, Mode::Bucket, Mode::Split,
+const MODES: [Mode; 8] = [
+    Mode::Original, Mode::Vector, Mode::Uniform, Mode::Mixed, Mode::Bucket, Mode::Split, Mode::Fill, Mode::Bands,
 ];
 const POISON: u32 = 0xcdcd_cdcd;
 
@@ -25,6 +25,44 @@ fn inputs() -> Vec<Vec<u32>> {
         (0..256).map(|i| if i % 33 == 0 { 191 } else { 9 }).collect(),
         vec![1, 2, 3, 4, 5, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 4095, 4096],
     ]
+}
+
+// Sort only in the test. Compute a straightforward reference in descending
+// copy length and map each group back to the submitted table. Probe arms
+// use one reserved word per entry to report the group and active width.
+fn expect_schedule(page: &[ScatterEntry], job: Dispatch, expected: &mut [u32]) {
+    let mut ordered: Vec<_> = page.iter().map(|e| e.len_dw).collect();
+    ordered.sort_unstable_by(|a, b| b.cmp(a));
+    let width = |words| match words {
+        0..=16 => 4u32,
+        17..=32 => 3,
+        33..=64 => 2,
+        65..=128 => 1,
+        _ => 0,
+    };
+    let low = width(ordered[0]);
+    let mut runs = Vec::new();
+    let mut at = 0;
+    while at < ordered.len() {
+        let shift = width(ordered[at]);
+        runs.push(shift);
+        at += 1 << shift;
+    }
+    let uniform = page.len().div_ceil(1 << low);
+    if runs.len() * 8 > uniform * 7 {
+        runs = vec![low; uniform];
+    }
+    assert_eq!(runs.len(), job.groups as usize);
+    let mut left = page.iter();
+    for (group, shift) in runs.into_iter().enumerate() {
+        for e in left.by_ref().take(1 << shift) {
+            assert!(width(e.len_dw) >= shift);
+            let word = (e.dst_off / 4 + e.len_dw) as usize;
+            assert_eq!(expected[word], POISON);
+            expected[word] = ((group as u32) << 3) | shift;
+        }
+    }
+    assert!(left.next().is_none());
 }
 
 fn verify(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) {
@@ -47,16 +85,32 @@ fn verify(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) {
     assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), 65_943);
     expected.resize(expected.len().next_multiple_of(64), POISON);
     let mut upload = vec![0u32; 16];
-    let arms = MODES.map(|mode| {
-        let ((root, pso), used) = build(mode, |source| make_heap_scatter(device, source)).expect("compile upload shader");
+    // Verify all ordinary outputs, then independently check scheduling.
+    // A shader can still copy the correct bytes with too few active lanes.
+    let cases: Vec<_> = MODES.into_iter().map(|m| (m, false))
+        .chain([(Mode::Fill, true), (Mode::Bands, true)]).collect();
+    let mut wanted = Vec::with_capacity(cases.len() * expected.len());
+    let arms: Vec<_> = cases.iter().map(|&(mode, probe)| {
+        let mut region = expected.clone();
+        let ((root, pso), used) = build(mode, |source, words| {
+            if probe {
+                make_heap_scatter(device, &format!("#define TEST_GROUP_MAP 1\n{source}"), words)
+            } else {
+                make_heap_scatter(device, source, words)
+            }
+        }).expect("compile upload shader");
         assert_eq!(used, mode, "unexpected shader fallback");
         let mut jobs = Vec::new();
         for mut entries in batches.iter().cloned() {
             let base = (upload.len() / 4) as u32;
             pages(&mut entries, base, mode, |job, page| {
+                assert_eq!(job.words, mode.root_words());
                 let first = job.constants[0];
                 let offset = if mode == Mode::Split { first & super::BASE_MASK } else { first };
                 assert_eq!(offset as usize * 4, upload.len());
+                if probe {
+                    expect_schedule(page, job, &mut region);
+                }
                 for e in page {
                     upload.extend([e.src_off, e.dst_off, e.len_dw, e._pad]);
                 }
@@ -64,15 +118,23 @@ fn verify(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) {
             });
         }
         assert_eq!(jobs.len(), 5);
-        if matches!(mode, Mode::Mixed | Mode::Bucket) {
+        if matches!(mode, Mode::Mixed | Mode::Bucket | Mode::Fill | Mode::Bands) {
             assert!(jobs.iter().any(|job| job.constants[1] >> 16 == super::MIXED));
         }
         if mode == Mode::Split {
             assert_eq!(jobs[2].constants[1] >> 16, 64);
             assert_eq!(jobs[2].groups, 68);
         }
+        if mode == Mode::Bands {
+            assert_eq!(jobs[2].groups, 68);
+            assert_eq!(jobs[2].constants[2..], [64 | (64 << 16); 2]);
+        }
+        // The next mode uses the same source ranges. A one-entry shift
+        // must hit a guard, never the next mode's identical first record.
+        upload.extend([0, 0, 1, 0]);
+        wanted.extend(region);
         Arm { root, pso, jobs }
-    });
+    }).collect();
     upload.resize(upload.len().next_multiple_of(64), 0);
     let source = (upload.len() * 4) as u64;
     upload.extend(data);
@@ -123,8 +185,8 @@ fn verify(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) {
         let actual = std::slice::from_raw_parts(ptr.cast::<u32>(), bytes as usize / 4);
         let wrong = actual.iter().enumerate().find_map(|(i, &got)| {
             let word = i % expected.len();
-            let want = expected[word];
-            (got != want).then_some((MODES[i / expected.len()], word, got, want))
+            let want = wanted[i];
+            (got != want).then_some((cases[i / expected.len()], word, got, want))
         });
         back.Unmap(0, None);
         assert_eq!(wrong, None, "heap upload data or guards changed on {kind:?}");
@@ -136,5 +198,5 @@ fn verify(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) {
 fn warp_compares_guarded_heap_uploads_on_a_graphics_list() {
     let device = warp().expect("WARP adapter");
     verify(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
-    eprintln!("WARP heap scatter verified 65943 entries and guards for six paths");
+    eprintln!("WARP heap scatter verified 65943 entries and guards for eight paths plus two schedule probes");
 }

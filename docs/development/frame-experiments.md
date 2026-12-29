@@ -593,8 +593,17 @@ With `compiler-trials`, no `continuation`, no joint profile and `LARP_NO_MODS=1`
 | `mixed` | Allow different widths within a page. The spare word indexes each group's first entry and width |
 | `bucket` | Group similar sizes within the same source page before selecting widths |
 | `split` | Divide the page into at most two runs and encode the split in existing constants |
+| `fill` | Fill spare capacity with shorter copies and reuse the mixed shader |
+| `bands` | Send the same five group boundaries directly, with the last one implied |
 
 The `split` trial addresses the extra table read in `mixed` and the sort in `bucket`. It counts five size classes and tries four cut points. If splitting saves at least one eighth of the groups, it exchanges misplaced entries between two runs. Otherwise it uses one width. A table of 16-byte entries indexed by 32-bit byte addresses needs at most 28 bits for an entry index. The other four bits hold two widths. The length and cut point use 16 bits each in the second root constant. The shader stops the last group of the first run at the cut point. This avoids overlapping the second run. A page with many different sizes may still need more groups than `bucket`. Compare both on the same input, including CPU preparation and GPU time.
+
+The `fill` and `bands` trials first reserve room for the longest copies. If the last group of each size class has space, a shorter copy can occupy it. The CPU uses the resulting five ranges to swap only entries that are too long for their assigned group. It keeps the uniform layout when savings are below one eighth. Both schedules share this planner and keep the same dispatch count. Compare them on exactly the same page sizes.
+
+* `fill` writes one index into the existing table per packed group and uses the mixed shader.
+* `bands` passes four 16-bit group boundaries in two additional [root constants](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-constants-directly-in-the-root-signature). The helper's root signature grows from eight to ten [32-bit words](https://learn.microsoft.com/en-us/windows/win32/direct3d12/root-signature-limits). The shader calculates the entry offset directly. Extra integer instructions and the larger root can cost more than the saved lookup.
+
+The software device check covers the eight normal paths with protected gaps. It also records two separate probes that write each entry's group and width into a reserved word. Compare against a reference that orders copies by length. A correct payload alone cannot detect a redundant loop that still writes the right data.
 
 Each page retains the [65,535 group limit](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-dispatch). The mixed index needs at least a one-eighth reduction in groups over a uniform schedule. Skip sorting when the best possible packing falls short. Long entries use a full group. Only final disjoint spans can change order. Unaligned copies retain the original byte path. All source buffers, destinations, alias barriers, upload table size, resource lifetimes, queue waits and dispatch counts stay the same. [Vector loads](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-byteaddressbuffer-load4) and [stores](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-rwbyteaddressbuffer-store4) need word alignment. The last one to three words never use an out-of-bounds vector.
 
