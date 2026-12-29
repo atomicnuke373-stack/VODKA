@@ -19,20 +19,27 @@ pub(super) enum Mode {
     Window,
     WindowLocal,
     WindowRepeat,
+    Index,
+    IndexLocal,
+    IndexRepeat,
 }
 
 impl Mode {
     pub(super) fn policy(self) -> Self {
         match self {
-            Self::Window => Self::Checked,
-            Self::WindowLocal => Self::Local,
-            Self::WindowRepeat => Self::Repeat,
+            Self::Window | Self::Index => Self::Checked,
+            Self::WindowLocal | Self::IndexLocal => Self::Local,
+            Self::WindowRepeat | Self::IndexRepeat => Self::Repeat,
             mode => mode,
         }
     }
 
     pub(super) fn has_window(self) -> bool {
         self != self.policy()
+    }
+
+    fn indexed(self) -> bool {
+        matches!(self, Self::Index | Self::IndexLocal | Self::IndexRepeat)
     }
 }
 
@@ -44,6 +51,9 @@ fn select(value: &str, native: bool, unmodified: bool, mixed: bool) -> Mode {
         ("window", true, true, false) => Mode::Window,
         ("window_local", true, true, false) => Mode::WindowLocal,
         ("window_repeat", true, true, false) => Mode::WindowRepeat,
+        ("index", true, true, false) => Mode::Index,
+        ("index_local", true, true, false) => Mode::IndexLocal,
+        ("index_repeat", true, true, false) => Mode::IndexRepeat,
         _ => Mode::Original,
     }
 }
@@ -52,7 +62,7 @@ pub(super) fn mode() -> Mode {
     static MODE: OnceLock<Mode> = OnceLock::new();
     *MODE.get_or_init(|| {
         let Ok(value) = std::env::var("LARP_CBV_SCRATCH_REUSE") else { return Mode::Original };
-        if !matches!(value.as_str(), "local" | "checked" | "repeat" | "window" | "window_local" | "window_repeat") {
+        if select(&value, true, true, false) == Mode::Original {
             return Mode::Original;
         }
         let mixed = crate::joint::active()
@@ -107,7 +117,7 @@ pub(super) fn lookup(
     let policy = mode.policy();
     let track = policy == Mode::Checked || (policy == Mode::Repeat && old.is_some());
     let (block, clear) = if mode.has_window() {
-        window.find(blocks, range, track)
+        window.find(blocks, range, track, mode.indexed())
     } else {
         inspect(blocks, range, track)
     };
@@ -155,8 +165,11 @@ mod tests {
         for (value, mode) in [
             ("local", Mode::Local), ("checked", Mode::Checked), ("repeat", Mode::Repeat),
             ("window", Mode::Window), ("window_local", Mode::WindowLocal), ("window_repeat", Mode::WindowRepeat),
+            ("index", Mode::Index), ("index_local", Mode::IndexLocal), ("index_repeat", Mode::IndexRepeat),
         ] {
             assert_eq!(select(value, true, true, false), mode);
+            assert_eq!(mode.indexed(), value.starts_with("index"));
+            assert_eq!(mode.has_window(), value.starts_with("index") || value.starts_with("window"));
             assert_eq!(select(value, false, true, false), Mode::Original);
             assert_eq!(select(value, true, false, false), Mode::Original);
             assert_eq!(select(value, true, true, true), Mode::Original);
@@ -203,7 +216,10 @@ mod tests {
         use Decision::*;
         let key = (0x1004, 64);
         let mut cache = FastMap::default();
-        for mode in [Mode::Local, Mode::Checked, Mode::Repeat, Mode::WindowLocal, Mode::Window, Mode::WindowRepeat] {
+        for mode in [
+            Mode::Local, Mode::Checked, Mode::Repeat, Mode::WindowLocal, Mode::Window, Mode::WindowRepeat,
+            Mode::Index, Mode::IndexLocal, Mode::IndexRepeat,
+        ] {
             let mut window = Window::default();
             cache.clear();
             let initial = lookup(mode, &mut cache, 0, &[], &mut window, key, || panic!());
@@ -228,7 +244,7 @@ mod tests {
     #[test]
     fn every_stale_entry_rechecks_cpu_ownership_and_uploads() {
         let key = (0x1000, 16);
-        for mode in [Mode::Repeat, Mode::Checked, Mode::Window, Mode::WindowRepeat] {
+        for mode in [Mode::Repeat, Mode::Checked, Mode::Window, Mode::WindowRepeat, Mode::Index, Mode::IndexRepeat] {
             for fill in [None, Some(CbvFill::Fed), Some(CbvFill::Title)] {
                 let mut cache = FastMap::default();
                 let prior = CachedCbv { gpu: 256, epoch: 0, fill };
@@ -265,7 +281,7 @@ mod tests {
     #[test]
     fn single_scan_and_legacy_cache_agree_across_epochs_and_appends() {
         use super::super::State;
-        for mode in [Mode::Local, Mode::Checked, Mode::WindowLocal, Mode::Window] {
+        for mode in [Mode::Local, Mode::Checked, Mode::WindowLocal, Mode::Window, Mode::IndexLocal, Mode::Index] {
             let mut control = State::default();
             let mut trial = FastMap::default();
             control.flags.cbv_policy = mode;

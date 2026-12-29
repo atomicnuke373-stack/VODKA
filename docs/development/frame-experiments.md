@@ -1,6 +1,6 @@
 # Frame experiments
 
-See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all twelve development settings.
+See the [combined Windows checks and hardware comparison](check-experiments.md) for the current group of settings and their common control.
 
 These switches are for a Windows development build. Leave them unset in controls. Change one factor for diagnosis, then compare the complete group against the same unchanged control. Never use a diagnostic trace as a scored run.
 
@@ -173,7 +173,7 @@ Compare local with the unset control and checked with the original enabled mode 
 
 ### Reuse exact address windows
 
-The CPU can look through the same blocks again for nearby constants. A per-list window remembers either an exact region of the first matching block or a gap ending just before the next allocation. It contains no resource, GPU address, pointer to the storage, copied data or decision to reuse a fill. Independent trial builds add up to 64 bytes of state per list. The window needs no heap allocation.
+The CPU can look through the same blocks again for nearby constants. A per-list window remembers either an exact region of the first matching block or a gap ending just before the next allocation. It contains no resource, GPU address, pointer to the storage, copied data or decision to reuse a fill. Independent trial builds reserve up to 120 bytes of inline state per list, including the optional index. The window alone needs no heap allocation.
 
 | `LARP_CBV_SCRATCH_REUSE` | Matched control | Admission rule |
 | --- | --- | --- |
@@ -188,6 +188,20 @@ With at least eight blocks in disjoint ascending or descending order, use the fi
 A larger model used 1,597,440 requests across 12,480 synthetic lists, including partial overlaps, shuffled allocations, gaps, repeated addresses and addresses just outside a block. It visited 19,534,328 vector entries compared with 69,083,230 in the linear search. The longest irregular walk still visited 512 entries. The model excludes metadata work on 1,023,360 appends, comparison and branch cost, and the existing cache lookup. A separate 64-bit model checked 2,593,080 requests including wrapping ends. These are operation counts. Timing and actual allocation order need measurement.
 
 Run diagnostics on the full group with the selected window enabled. Require `promoted constant upload window checked`. The diagnostic checks the proposal against the original single search for every covered lookup. On a mismatch it returns the reference answer and disables the window for that recording. Reject the entire session, even if the error follows the final sample. Confirm the intended admission policy separately. Compare the matched pair in a build without diagnostics, holding every other experiment fixed. Check p99, streaming, stalls on the first constant, rendered geometry and motion on both hardware families. No shader, replacement, cache key or default setting changes.
+
+### Index long irregular lists
+
+Compare `index_local`, `index` and `index_repeat` with `window_local`, `window` and `window_repeat` respectively. They use the same `LARP_CBV_SCRATCH_REUSE` switch, guards and fill decisions. The index is specific to this recording. It never changes block order in the list, stores a copy of the contents or retains a GPU resource.
+
+Only the irregular walk needs more help. After four deep hits, remember up to eight positive windows. An earlier allocation can clip a hit. Later allocations cannot change which earlier block came first. Never retain a gap in the extra slots. After 18 walks reach at least the 64th block of the unindexed suffix, let the next qualifying query sort one group of 64 keys. Grow by at most one more group per lookup, only after another full group was reached. The thresholds bound setup and are provisional.
+
+Search groups in original order and intersect the windows they return. The ends inside each group are cumulative maxima. On a possible overlap inspect that group in its original order. A failed reservation or unsupported length stops further growth and preserves earlier complete groups. Search every remaining block as before. The requested storage is at most 32 KiB of keys and 192 bytes of recent hits per active list, plus the inline state and allocator overhead. Reset releases both arrays.
+
+An immediate sort could spend most of its work on a recording that was about to end. A second simulation that used a threshold still paid setup on short bursts. A stress comparison then tested 1,344 synthetic lists up to 4,096 blocks long with repeated addresses, disordered allocation, changing lengths, gaps and overlaps. For the lookups left to the irregular walk, the window alone visited 44,267,857 entries. Incremental groups visited 21,751,627. Adding recent hits reduced those visits to 16,709,408 plus 282,689 recent-slot inspections. It also copied 260,992 keys, checked 256,914 neighbours and made 1,195,312 sort comparisons in the model. The runtime sort can differ. A separate 64-bit model compared 408,434 requests, including 248 simulated refusals and 113 oversized cases.
+
+The longest cold search can still inspect every block. A separate set of 1,568 lists concentrated on requests around the admission threshold. On 27 lists the new search visits plus copied keys alone exceeded the original visit count. Check short recording bursts, CPU memory, per-list close time and slow frames before interpreting any average. These counts exclude allocation cost and cannot predict CPU time or FPS.
+
+Require `promoted constant upload index searched` or `promoted constant upload recent hit` in a separate diagnostic run to identify which path was used. Continue to reject any window mismatch. Check all three paired controls, including cuts and reset, before comparing the combined settings. No changes to shader programs or disk caches.
 
 ## CPU cost of changing root constants
 

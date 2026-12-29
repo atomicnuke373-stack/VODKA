@@ -731,6 +731,16 @@ const cbvChecks = [
         "missed_append_cannot_reactivate_a_partial_index",
         "list_clear_discards_the_previous_upload_and_gap",
     ]),
+    ...names("draw::cbv_reuse::blocks::index::tests", [
+        "cold_lists_do_no_index_work_and_one_request_adds_at_most_one_group",
+        "nested_and_cross_group_overlaps_preserve_the_clipped_first_hit",
+        "refusal_keeps_prepared_groups_and_checks_the_whole_suffix",
+        "an_unrepresentable_size_discards_only_the_partial_group",
+        "search_across_a_live_prefix_preserves_appends_and_reset",
+        "the_index_caps_capacity_without_dropping_the_remaining_blocks",
+        "recent_hints_only_retain_clipped_deep_hits_and_survive_appends",
+        "indexed_ranges_match_each_original_group_during_incremental_growth",
+    ]),
 ];
 
 const decoderStorage = [

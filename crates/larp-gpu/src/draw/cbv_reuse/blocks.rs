@@ -4,6 +4,8 @@
 
 use super::{UploadBlock, inspect};
 
+mod index;
+
 const EMPTY: usize = usize::MAX;
 const ORDERED_AT: usize = 8;
 
@@ -58,6 +60,7 @@ pub(in crate::draw) struct Window {
     cut: u64,
     order: Order,
     previous: Span,
+    index: index::Index,
 }
 
 impl Window {
@@ -101,12 +104,12 @@ impl Window {
 
     #[inline]
     pub(super) fn find(
-        &mut self, blocks: &[UploadBlock], range: (u64, u32), track: bool,
+        &mut self, blocks: &[UploadBlock], range: (u64, u32), track: bool, indexed: bool,
     ) -> (Option<usize>, bool) {
         if blocks.is_empty() || self.count != blocks.len() {
             return inspect(blocks, range, track);
         }
-        let span = self.cover(blocks, range.0);
+        let span = self.cover(blocks, range.0, indexed);
         let result = span.answer(range, track);
         #[cfg(feature = "diagnostics")]
         {
@@ -123,7 +126,7 @@ impl Window {
     }
 
     #[inline]
-    fn cover(&mut self, blocks: &[UploadBlock], at: u64) -> Span {
+    fn cover(&mut self, blocks: &[UploadBlock], at: u64, indexed: bool) -> Span {
         if at < self.low {
             return Span::gap(0, self.low - 1);
         }
@@ -135,6 +138,8 @@ impl Window {
         }
         let span = if self.order != Order::Mixed && blocks.len() >= ORDERED_AT {
             self.ordered(blocks, at)
+        } else if indexed && blocks.len() >= index::GROUP {
+            self.index.search(blocks, at)
         } else {
             overlap(blocks, at)
         };
@@ -217,21 +222,21 @@ mod tests {
 
     fn same(w: &mut Window, blocks: &[UploadBlock], at: u64) {
         // Check the proposal itself before the diagnostic fallback.
-        let span = w.cover(blocks, at);
+        let span = w.cover(blocks, at, false);
         assert!(span.low <= at && at <= span.high);
         for size in [0, 1, 3, 8, u32::MAX] {
             for track in [false, true] {
                 let range = (at, size);
                 let expected = inspect(blocks, range, track);
                 assert_eq!(span.answer(range, track), expected);
-                assert_eq!(w.find(blocks, range, track), expected);
+                assert_eq!(w.find(blocks, range, track, false), expected);
             }
         }
     }
 
     #[test]
     fn ordered_search_preserves_adjacent_gaps_and_both_ends_of_the_address_space() {
-        assert!(std::mem::size_of::<Window>() <= 64);
+        assert!(std::mem::size_of::<Window>() <= 120);
         for descending in [false, true] {
             for n in [2, 7, 8, 9, 11, 16, 31, 32, 33, 129, 256] {
                 let mut blocks = Vec::new();
@@ -277,14 +282,14 @@ mod tests {
         let mut w = Window::default();
         add(&mut w, &mut blocks, 20, 10);
         add(&mut w, &mut blocks, 60, 10);
-        let gap = w.cover(&blocks, 33);
+        let gap = w.cover(&blocks, 33, false);
         assert_eq!(gap, Span::gap(30, 59));
-        assert_eq!(w.find(&blocks, (33, 27), true), (None, true));
-        assert_eq!(w.find(&blocks, (33, 28), true), (None, false));
+        assert_eq!(w.find(&blocks, (33, 27), true, false), (None, true));
+        assert_eq!(w.find(&blocks, (33, 28), true, false), (None, false));
         add(&mut w, &mut blocks, 40, 2);
-        assert_eq!(w.find(&blocks, (33, 8), true), (None, false));
+        assert_eq!(w.find(&blocks, (33, 8), true, false), (None, false));
         add(&mut w, &mut blocks, 0, 100);
-        assert_eq!(w.cover(&blocks, 32), Span { low: 30, high: 39, index: 3 });
+        assert_eq!(w.cover(&blocks, 32, false), Span { low: 30, high: 39, index: 3 });
         for at in [40, 29, 39, 0, 100, 49, 68, 22] {
             same(&mut w, &blocks, at);
         }
@@ -296,12 +301,12 @@ mod tests {
         let mut w = Window::default();
         add(&mut w, &mut blocks, 100, 8);
         blocks.push(UploadBlock { start: 2, len: 9, copy: None });
-        assert_eq!(w.find(&blocks, (2, 2), true), (Some(1), false));
+        assert_eq!(w.find(&blocks, (2, 2), true, false), (Some(1), false));
         add(&mut w, &mut blocks, 200, 4);
         assert_eq!(w.count, usize::MAX);
         add(&mut w, &mut blocks, 300, 4);
         assert_eq!(w.count, usize::MAX);
-        assert_eq!(w.find(&blocks, (0, 3), true), (None, false));
+        assert_eq!(w.find(&blocks, (0, 3), true, false), (None, false));
         let mut w = Window::default();
         w.append(1, 0, 0);
         assert_eq!(w.count, usize::MAX);
