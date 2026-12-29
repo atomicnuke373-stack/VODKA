@@ -186,3 +186,56 @@ test("reject misleading guard records and mixed timing inputs", () => {
         assert.equal(JSON.stringify([...map]), first);
     }
 });
+
+test("spread timing keeps actual API time separate even under a long wait", () => {
+    const totals = new Map();
+    const logged = [
+        traced("none", 0, 0, a, 610), traced("ready", 1, 65536, a, 550),
+        traced("busy_first", 730, 65536, a, 10), traced("busy_done", 880, 65536, a, 8),
+    ];
+    for (const entry of logged) assert.equal(addTiming(totals, entry), true);
+    const summary = totals.get("graphics.first");
+    assert.equal(summary.guard.stripes, 65536);
+    assert.equal(summary.guard.acquisitionUs, 1611);
+    assert.equal(summary.guard.busyFirstUs, 730);
+    assert.equal(summary.guard.busyDoneUs, 880);
+    assert.equal(summary.apiUs, 1178);
+    assert.equal(summary.slowApi, 2);
+    assert.equal(summary.slowOuterOnly, 2);
+    assert.equal(parseBind(logged[2]), null);
+    assert.equal(parseBind(logged[3]), null);
+    assert.equal(JSON.stringify(summary).includes(a), false);
+    for (const invalid of [65535, 65537, 0, 32768]) {
+        assert.throws(() => addTiming(new Map(), traced("ready", 10, invalid)));
+    }
+});
+
+test("exclude mixed guard settings before filtering and across training walks", () => {
+    const fast = traced("ready", 3, 65536, a, 20, 30);
+    for (const slots of [64, 4096]) {
+        const slow = traced("ready", 3, slots, a, 620);
+        for (const collect of [addBind, addTiming]) {
+            for (const [left, right] of [[slow, fast], [fast, slow]]) {
+                const groups = new Map();
+                collect(groups, left);
+                const original = JSON.stringify([...groups]);
+                assert.throws(() => collect(groups, right));
+                assert.equal(JSON.stringify([...groups]), original);
+            }
+        }
+    }
+    const walk = (id, input) => {
+        const totals = new Map();
+        assert.equal(addBind(totals, input), true);
+        return { id, totals };
+    };
+    const original = walk("a", traced("ready", 1, 64, a, 600));
+    const spread = walk("b", traced("busy_first", 80, 65536, a, 600));
+    const unknown = walk("c", traced("none", 0, 0, a, 610));
+    const second = walk("d", traced("ready", 0, 65536, a, 720));
+    assert.equal(selectKeys([spread, second]).value, "keys:" + a);
+    assert.throws(() => selectKeys([spread, unknown, original]));
+    assert.throws(() => selectKeys([unknown, original, spread]));
+    assert.throws(() => selectKeys([spread, walk("e", line(a, 777))]));
+    assert.throws(() => selectKeys([walk("f", line(a, 650)), walk("g", line(a, 700) + " api_us=611")]));
+});

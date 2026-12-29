@@ -330,7 +330,7 @@ Run `cargo test --locked -p larp-gpu --lib --features compiler-trials draw::pipe
 
 ## First use of unrelated pipelines
 
-The first `SetPipelineState` on a host object needs protection against simultaneous use by different workers. The normal 64 locks also make unrelated objects wait when their addresses select the same lock. This trial subdivides each of the 64 original buckets into 64 smaller buckets. A second address calculation retains bit 3 and uses a different multiplier. The table has 4,096 mutexes per process in the trial build. It needs no per-object allocation. Two addresses that previously landed in different buckets still use different locks.
+The first `SetPipelineState` on a host object needs protection against simultaneous use by different workers. The normal 64 locks also make unrelated objects wait when their addresses select the same lock. This trial subdivides each of the 64 original buckets into 64 smaller buckets. A second address calculation retains bit 3 and uses a different multiplier. The `wide` mode uses 4,096 mutexes per process. It needs no per-object allocation. Two addresses that previously landed in different buckets still use different locks.
 
 Use `LARP_PSO_BIND_HANDOFF=wide` only with the native Windows `compiler-trials` build, hardware RT and mods disabled. Disable other joint trial modes. Leave the first-bind lock enabled. Compare with `1` for the same publication policy on 64 locks and `0` for the original queue policy. Keep the override present between arms and use a fresh process each time. These choices have the same warm manifest identity. An ordinary launch without the override is a separate reference. Keep startup preparation fixed across the comparison.
 
@@ -342,15 +342,33 @@ The first attempt took twelve high bits from the existing address mix. That left
 
 Run the [focused checks](check-experiments.md) and compare cold and warm runs with [the slow bind procedure](continuation-map.md). Keep trace collection separate from scoring. Check device removal, crashes, nonmatching draws and unexpected memory growth on each adapter. A reduction in unrelated waits cannot improve a scene dominated by repeated calls to already bound objects. No shader, cache file, drawing order or quality setting changes in this experiment.
 
+### Split persistent address collisions
+
+Use `LARP_PSO_BIND_HANDOFF=spread` with the same prerequisites and the first-use lock enabled. The first 4,096 lock positions remain the `wide` control. The next four bits from the second address calculation choose one of sixteen pages. Positions for the same old lane are 4,096 mutexes apart. Taking the new position modulo 4,096 always recovers the original lane. There is no new lookup table of active objects, wait protocol or unlock operation. A loader or worker resolving the same address gets the same lock throughout the process.
+
+A separate model with a short-lived registry of active addresses eliminated unrelated waits on the initial cases. It required registration, cleanup, capacity handling and a second acquisition. The fixed split keeps the existing publication flag and guard. A different single address calculation without the original lane constraint could introduce new collisions. Keep these costs and alternatives in mind when comparing a larger table with the existing guard.
+
+A fresh model used 32,768 bursts per case. Each burst used 2 to 48 simultaneous workers. An unrelated wait here means the first request for one address found the lock in use by another address. A faster burst means the last simulated call finished earlier than with `wide`. The model gives both arms identical service costs. It omits lock overhead, cache-line traffic, scheduling and driver behavior.
+
+| Synthetic case | Requests | Unrelated waits with wide | With spread | Faster bursts |
+| --- | ---: | ---: | ---: | ---: |
+| Mixed spacing | 604,308 | 117 | 6 | 16 |
+| Repetitive stride | 609,888 | 34,224 | 0 | 2,275 |
+| Scattered addresses | 593,892 | 1,307 | 88 | 112 |
+| Random stride | 609,888 | 1,168 | 36 | 112 |
+| Fixed page strides | 609,888 | 0 | 0 | 0 |
+
+Even eliminating most unrelated waits can leave nearly every burst unchanged. The experimental build reserves a total of 65,536 mutexes for both expanded modes, in addition to the 64 control locks. The increase over the previous trial build is 61,440 times the target's mutex size. Check CPU working set and cache pressure. The regular continuation build excludes the table. No GPU storage, shader bytecode, pipeline descriptions or persisted cache identifiers change. Use the same setting presence throughout the compared runs.
+
 ### Separate lock acquisition from driver work
 
-Use the unscored trace described in [slow pipeline switches](continuation-map.md). Compare `LARP_PSO_BIND_HANDOFF=1` and `wide` in separate processes with `LARP_PSO_BIND_TRACE_US=500`. Keep prebinding and every other choice fixed. Run `node scripts/pipeline-stalls.mjs --timing session.log` on each completed private log. Disable tracing on both sides before scoring.
+Use the unscored trace described in [slow pipeline switches](continuation-map.md). Compare `LARP_PSO_BIND_HANDOFF=1`, `wide` and `spread` in separate processes with `LARP_PSO_BIND_TRACE_US=500`. Keep prebinding and every other choice fixed. Run `node scripts/pipeline-stalls.mjs --timing session.log` on each completed private log. Disable tracing on both sides before scoring.
 
 For a slow call the outer interval contains lock acquisition, driver time and other work. The new `guard` section separates these intervals without adding them twice. It counts only reported calls, so it cannot show all locks or all contention. Each worker can overlap other workers.
 
 | Field | Interpretation |
 | --- | --- |
-| `stripes` | 64 or 4,096 when a recorded call used the guard. Zero means this group has no observed lock attempt. |
+| `stripes` | 64, 4,096 or 65,536 when a recorded call used the guard. Zero means this group has no observed lock attempt. |
 | `none` | No lock attempt. A completed first use and a disabled guard can both produce this result. Keep the guard enabled. |
 | `ready` | The lock was available to the first probe. |
 | `busy_done` | The first probe found the lock busy. The exact object's first bind was complete when this worker obtained it. |
@@ -358,7 +376,7 @@ For a slow call the outer interval contains lock acquisition, driver time and ot
 | `acquisitionUs` | Total elapsed microseconds from the probe through acquisition, including scheduling. `busyFirstUs` and `busyDoneUs` are subsets. |
 | `otherUs` | Total elapsed time excluding both acquisition and the driver call, including rounding. |
 
-Use the earlier `apiUs` field for driver cost. The offline warm-up selector continues to exclude concurrent first binds and uses only the measured API cost when present. A long wait with a short call supplies no reason to warm that pipeline. A legacy timing log has no guard breakdown. Do not combine different formats or policies. The trace probe itself changes the length of the critical section. Check release and debug-layer behavior independently.
+Use the earlier `apiUs` field for driver cost. The offline warm-up selector continues to exclude concurrent first binds and uses only the measured API cost when present. A long wait with a short call supplies no reason to warm that pipeline. A legacy timing log has no guard breakdown. The reader checks for mixed formats and observed lock counts before filtering. Training also compares them across sessions. Records without a lock attempt cannot establish the lock count, so check the process setting independently. The trace probe itself changes the length of the critical section. Check release and debug-layer behavior independently.
 
 ## Ray-tracing preparation inputs
 

@@ -29,7 +29,7 @@ function readWait(row, line, elapsed, api) {
         throw new Error("Unexpected first-bind observation source.");
     }
     const us = duration(row.guard_us), slots = duration(row.guard_slots);
-    if (us > elapsed - api || (row.guard === "none" ? slots !== 0 || us !== 0 : slots !== 64 && slots !== 4096)) {
+    if (us > elapsed - api || (row.guard === "none" ? slots !== 0 || us !== 0 : slots !== 64 && slots !== 4096 && slots !== 65536)) {
         throw new Error("Inconsistent first-bind observation.");
     }
     return { state: row.guard, us, slots };
@@ -84,8 +84,31 @@ function event(line, training) {
     return { key: row.blob, kind: row.kind, bind: row.bind, elapsed, api, primed, variant, wait };
 }
 
+// Keep only the trace format and observed lock count per log. A record
+// below the reporting threshold can still prove that two runs were mixed.
+const policies = new WeakMap();
+
+function combine(prior, observed) {
+    if (!prior) return observed;
+    if (!observed) return prior;
+    if (prior.format !== observed.format ||
+        (prior.slots && observed.slots && prior.slots !== observed.slots)) {
+        throw new Error("Use a single trace format and lock configuration.");
+    }
+    return prior.slots ? prior : observed;
+}
+
+function observe(totals, sample) {
+    const format = sample.wait ? "guard" : sample.api === null ? "elapsed" : "api";
+    const observed = { format, slots: sample.wait?.slots ?? 0 };
+    policies.set(totals, combine(policies.get(totals), observed));
+}
+
 export function parseBind(line) {
-    const sample = event(line, true);
+    return candidate(event(line, true));
+}
+
+function candidate(sample) {
     if (!sample || sample.variant || sample.kind !== "graphics" || sample.bind === "concurrent_first") return null;
     const us = sample.api ?? sample.elapsed;
     return us < MIN_US ? null : { key: sample.key, us };
@@ -98,15 +121,8 @@ export function addTiming(groups, line) {
     const sample = event(line, false);
     if (!sample) return false;
     if (sample.api === null) throw new Error("Timing reports require api_us on every bind.");
+    observe(groups, sample);
     if (sample.elapsed < MIN_US) return false;
-    // A run has one trace format and one process-wide cold lock policy.
-    // Every group may begin with unlocked repeat calls.
-    for (const prior of groups.values()) {
-        if (Boolean(prior.guard) !== Boolean(sample.wait) ||
-            (prior.guard?.stripes && sample.wait?.slots && prior.guard.stripes !== sample.wait.slots)) {
-            throw new Error("Use a single trace format and lock configuration.");
-        }
-    }
     const label = sample.kind + "." + (sample.variant ? "variant" : sample.bind);
     const group = groups.get(label) ?? {
         calls: 0, prewarmed: 0, slowApi: 0, slowOuterOnly: 0,
@@ -126,7 +142,9 @@ export function addTiming(groups, line) {
 }
 
 export function addBind(totals, line) {
-    const sample = parseBind(line);
+    const eventRow = event(line, true);
+    if (eventRow) observe(totals, eventRow);
+    const sample = candidate(eventRow);
     if (!sample) return false;
     const total = (totals.get(sample.key) ?? 0) + sample.us;
     if (!Number.isSafeInteger(total)) throw new Error("Per-run duration is too large.");
@@ -143,10 +161,12 @@ export function selectKeys(runs, limit = 128) {
         throw new Error("Use two to sixteen different control logs.");
     }
     const seen = new Map();
+    let policy;
     for (const { id, totals } of runs) {
         if (typeof id !== "string" || !id || !(totals instanceof Map) || !totals.size) {
             throw new Error("A control log contains no eligible stalls.");
         }
+        policy = combine(policy, policies.get(totals));
         for (const [key, value] of totals) {
             if (typeof key !== "string" || !blob.test(key) || !Number.isSafeInteger(value) || value < MIN_US) {
                 throw new Error("Invalid per-run total.");

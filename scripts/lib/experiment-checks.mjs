@@ -127,6 +127,8 @@ const firstUseTrial = [
         "explicit_wide_only_and_ordinary_control_identity",
         "subdividing_never_combines_previously_independent_addresses",
         "collision_and_same_object_wait_for_publication",
+        "spread_splits_existing_lanes_without_merging_distinct_locks",
+        "spread_keeps_the_same_object_protected_while_an_old_collision_can_bind",
     ]),
 ];
 
@@ -235,6 +237,8 @@ const nodeSuites = [
         "a variant is reported separately and never trains the base description",
         "separate acquisition from the API and other elapsed work",
         "reject misleading guard records and mixed timing inputs",
+        "spread timing keeps actual API time separate even under a long wait",
+        "exclude mixed guard settings before filtering and across training walks",
     ]],
     ["presentmon", [
         "two metric formats and exact QPC deltas keep all application intervals",

@@ -1596,6 +1596,7 @@ mod tests {
         assert_eq!(control, identity("LARP_PSO_BIND_HANDOFF", "1"));
         assert_eq!(control, identity("larp_pso_bind_handoff", "1"));
         assert_eq!(control, identity("LARP_PSO_BIND_HANDOFF", "wide"));
+        assert_eq!(control, identity("LARP_PSO_BIND_HANDOFF", "spread"));
         assert_ne!(control, identity("LARP_PSO_BIND_HANDOFF_EXTRA", "1"));
         assert_ne!(identity("LARP_SHADER_REPLACE", "one"), identity("LARP_SHADER_REPLACE", "two"));
     }
