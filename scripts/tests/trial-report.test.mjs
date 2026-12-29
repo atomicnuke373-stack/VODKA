@@ -566,15 +566,27 @@ test("v6 refuses submission errors even outside the last sample", () => {
     }
     for (const issue of [
         "submission boundary mismatch: using the original groups", "order_violations: group 2",
+        "refresh summary mismatch: using the original dependencies",
         "sent_with_unsent_dependency: group 1", "unmatched=3", "order_violations=100",
         "unmatched: report list order or count changed", "unmatched: prepared list count differs from the report",
         "sent_with_unsent_dependency=1",
     ]) {
         const error = intro + issue + "\r\n";
-        for (const line of [error + submission(1), routed(1) + error, submission(1) + error + submission(2)]) {
+        for (const line of [error + submission(1), routed(1) + error, submission(1) + error,
+            submission(1) + error + submission(2)]) {
             assert.throws(() => read(line, 1), e => e instanceof TrialError && e.message === "Submission check failed.");
         }
     }
+    const stats = " INFO larp_gpu::host::sendprep::regions: refresh summaries since startup checked=21 ";
+    const tail = " flat=10 indexed=6 examined=713 built=1\r\n";
+    for (const count of ["mismatch=7", "mismatch=0 mismatch=1", "mismatch=-1", "mismatch=", "", "mismatch=0x1"]) {
+        const line = stats + count + tail;
+        for (const log of [line + submission(1), submission(1) + line, submission(1) + line + submission(2)]) {
+            assert.throws(() => read(log, 1), e => e instanceof TrialError && e.message === "Submission check failed.");
+        }
+    }
+    assert.equal(read(submission(1) + stats + "mismatch=0" + tail, 1).samples, 1);
+    assert.throws(() => read(submission(1) + intro + "refresh summary mism", 1), TrialError);
     const ok = intro + "unmatched=0 order_violations=0 sent_with_unsent_dependency=0\n";
     assert.equal(read(submission(1) + ok, 1).samples, 1);
     assert.throws(() => read(submission(1) + "ERROR promoted constant upload window mismatch\n"), TrialError);

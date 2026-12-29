@@ -827,12 +827,21 @@ const boundaryChecks = [
         "adjacent_sends_must_advance_the_fence_and_cross_a_real_boundary",
         "the_veto_and_check_never_publish_extra_groups",
         "search_modes_need_eligible_builds_and_exact_values",
+        "summary_lookup_preserves_the_selected_boundary_policy",
         "distant_sync_spends_one_search_and_preserves_the_four_boundary_limit",
         "a_new_write_inside_the_skipped_span_blocks_the_next_cut",
         "refresh_excludes_only_its_own_copy_and_observes_half_open_intervals",
         "short_tails_and_untracked_sources_keep_the_original_boundary_set",
         "readback_is_queried_once_after_the_selected_plan_and_can_veto_every_split",
         "mixed_dependencies_keep_the_control_and_every_added_boundary_is_closed",
+    ]),
+    ...names("host::sendprep::regions::tests", [
+        "controls_and_small_batches_never_build",
+        "only_a_skipped_second_pass_on_a_single_region_earns_credit",
+        "linked_rows_preserve_owner_order_clipping_and_readbacks",
+        "invalid_directory_falls_back_once_without_losing_writes",
+        "dense_regions_use_flat_order_and_sparse_neighbors_still_use_links",
+        "extreme_addresses_and_unordered_owners_keep_the_exact_output",
     ]),
 ];
 const blobReadChecks = [
@@ -983,7 +992,10 @@ export function plan() {
         suite("Geometry readback diagnostics", gpu, "compiler-trials,diagnostics", [geometryTest], geometryMarker),
         suite("Submission boundaries control", gpu, "continuation", boundaryBase),
         suite("Submission boundaries", gpu, "compiler-trials", boundaryChecks),
-        suite("Submission boundary diagnostics", gpu, "compiler-trials,diagnostics", boundaryChecks),
+        suite("Submission boundary diagnostics", gpu, "compiler-trials,diagnostics", [
+            ...boundaryChecks,
+            "host::sendprep::regions::tests::comparison_keeps_original_writes_on_a_corrupted_link",
+        ]),
         suite("Pipeline file reads", gpu, "compiler-trials", blobReadChecks),
         suite("Pipeline file read diagnostics", gpu, "compiler-trials,diagnostics", blobReadChecks),
     );

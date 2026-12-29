@@ -43,12 +43,12 @@ The first command only prints the plan and works on other platforms. The second 
 | Translator queue | 10 continuation controls and 16 tests in each trial build |
 | Fed snapshot planning | Five continuation controls and 12 tests in each trial build |
 | Triangle copies | Ten tests in each trial build |
-| Submission boundaries | 12 continuation controls and 21 tests in each trial build |
+| Submission boundaries | 12 continuation controls, 28 trial tests and 29 in diagnostics |
 | Pipeline file reads | 15 tests in each trial build |
 | WARP | Twenty separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1170 Rust test executions including repeated controls, 54 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1185 Rust test executions including repeated controls, 54 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -208,7 +208,7 @@ For the control, leave every switch below unset. For the first combined comparis
 | `LARP_HEAP_SCATTER_GROUP` | `mixed` | `vector`, `uniform`, `bucket`, `split`, `fill`, `bands` with scatter on |
 | `LARP_SNAPSHOT_MERGE` | `combined` | `lazy`, `bounded`, `stream` and separate `check` with protected scans |
 | `LARP_SNAPSHOT_SCAN` | `slots` | `fenced` control and separate `check` |
-| `LARP_SEND_AS_PREPARED_SEARCH` | `skip` | `guarded` and separate `check` in diagnostics |
+| `LARP_SEND_AS_PREPARED_SEARCH` | `skip` | Compare `linear`, `regions`, `guarded` and `regions_guarded`. Use `check` or `regions_check` in diagnostics. |
 | `LARP_SNAPSHOT_RETURN` | `combined` | `borrow`, `join`, `stream` and separate `check` |
 | `LARP_SNAPSHOT_RANGES` | `bounds` | `inline` and separate `check` |
 | `LARP_RT_INSTANCE_TABLE` | `guarded` | `adaptive`, `combined`, `recent`, `arrays` |

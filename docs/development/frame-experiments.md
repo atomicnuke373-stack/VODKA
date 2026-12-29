@@ -126,12 +126,26 @@ Set `LARP_SEND_AS_PREPARED_SEARCH` in an independent native Windows trial with h
 | `skip` | Count each proven rejection against the same four positions. Require the original group boundaries. |
 | `guarded` | Reuse saved attempts to look farther. Allow at most four actual rejections. Recheck every additional candidate against the entire prefix. |
 | `check` | In diagnostics compare both searches against the original. Send the original groups. |
+| `linear` | Use one scan per refresh with the `skip` policy. |
+| `regions` | Add a bounded directory for repeated single-region queries with `skip`. |
+| `regions_guarded` | Use the same directory with `guarded`. |
+| `regions_check` | In diagnostics check refresh summaries and both boundary searches. Send the original groups. |
 
 A setup sync or unknown write must stay in the first group. A later list that reads the prefix's writes or overwrites a prefix read remains a blocker until it joins the prefix. Per-copy ranges retain their owners. Only skip through the list causing the conflict. Fold all intervening reads and writes before the next test. Preserve the same-copy refresh exception, duplicate list refusal, ordering locks and texture readback veto. The final readback check runs once for a proposed split. A veto still sends the entire batch under the planning lock.
 
 Keep the original four-position budget if any list has an outstanding close-time fill, a readback object or recorded GPU write ranges. An additional split requires both the new group and the remaining suffix to contain at least one eighth of total preparation weight and one quarter of the minimum batch weight. These weights estimate preparation demand. They cannot predict GPU duration.
 
 Compare two and three groups separately. Start with checking and reporting. Compare [planned boundaries and adjacent sends](check-experiments.md#confirm-paired-copies-and-queue-submissions) in diagnostics. Confirm the number of actual early sends and the distribution of planning time, later waits, queue idle intervals, total submissions, average frame time and slow frames. The reported lead before the last send is an upper bound on overlap. Reject any order violation, dependency warning, unmatched list, submission boundary mismatch, late readback or changed frame. Inspect exposure, particles and streaming during motion. Repeat a warm start separately. This trial changes runtime scheduling only. It leaves shader translation, replacements and PSO keys intact.
+
+### Reducing repeated scans before submission
+
+When a refresh overlaps a write from a different GPU copy, the original summary scans the write list to find a conflict and again to list the overlapping writes. The single pass continues from the first match. It keeps each overlap clipped to the refresh in the original owner order. An exact read still records only a read. Readbacks remain foreign writes.
+
+For the optional directory, each row belongs to one joined address range in the same flight snapshot. Reverse insertion preserves the original enumeration. Only a refresh touching a single joined range can take its chain of owners. Use the flat scan on dense ranges, multi-range queries, inconsistent input or allocation failure. The directory needs at least 96 rows and eight ranges, at most 65,536 of each. Storage requests are at most 768 KiB before allocator overhead and expire before choosing the cuts.
+
+Charge setup only against rows already skipped on successful single-range scans. Use separate runs of `skip`, `linear` and `regions` to distinguish the single pass from the directory. Compare `regions_guarded` to `guarded` separately. In diagnostics `regions_check` compares the exact ordered writes and title writes, sends the original dependencies and uses the original cut decision. A mismatch increments `CUT_MISMATCH` and disqualifies the run.
+
+Read the cumulative `refresh summaries since startup` report. Check that `checked` and `indexed` advance and `mismatch` stays zero. `examined` counts rows in the proposed flat and indexed queries, excluding setup and reference scans. Inspect `built` and the elapsed planning time as well. A busy queue, small batches or very few overlapping writes can leave the directory unused. Retest both sparse and heavily aliased batches, including readbacks, duplicate lists, partial overlaps and restart. Use the same visual review as for the original search. Neither the shader cache nor driver pipeline inputs change.
 
 ## Command-list close queue
 

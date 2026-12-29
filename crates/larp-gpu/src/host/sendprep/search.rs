@@ -14,6 +14,22 @@ pub(super) enum Mode {
     Skip,
     Guarded,
     Check,
+    Linear,
+    Regions,
+    RegionsGuarded,
+    RegionsCheck,
+}
+
+impl Mode {
+    // Accelerate only the summary. Keep the selected boundary policy.
+    fn boundaries(self) -> Self {
+        match self {
+            Self::Linear | Self::Regions => Self::Skip,
+            Self::RegionsGuarded => Self::Guarded,
+            Self::RegionsCheck => Self::Check,
+            other => other,
+        }
+    }
 }
 
 fn select(raw: Option<&str>, diagnostics: bool, permitted: impl FnOnce() -> bool) -> Option<Mode> {
@@ -21,6 +37,10 @@ fn select(raw: Option<&str>, diagnostics: bool, permitted: impl FnOnce() -> bool
         "skip" => Mode::Skip,
         "guarded" => Mode::Guarded,
         "check" if diagnostics => Mode::Check,
+        "linear" => Mode::Linear,
+        "regions" => Mode::Regions,
+        "regions_guarded" => Mode::RegionsGuarded,
+        "regions_check" if diagnostics => Mode::RegionsCheck,
         _ => return None,
     };
     permitted().then_some(choice)
@@ -244,7 +264,7 @@ fn plan(
 pub(super) fn planned(
     requested: Option<Mode>, sums: &[Summary], groups: usize, threshold: u64, will_copy: impl FnOnce() -> bool,
 ) -> (Cuts, usize) {
-    let Some(mode) = requested else {
+    let Some(mode) = requested.map(Mode::boundaries) else {
         return (cut_bounds_with(sums, groups, threshold, will_copy), 0);
     };
     let total = sums.iter().map(|s| s.weight).sum();
@@ -347,6 +367,29 @@ mod tests {
         for (raw, mode) in [("skip", Mode::Skip), ("guarded", Mode::Guarded), ("check", Mode::Check)] {
             assert_eq!(select(Some(raw), true, || true), Some(mode));
             assert_eq!(select(Some(raw), true, || false), None);
+        }
+    }
+
+    #[test]
+    fn summary_lookup_preserves_the_selected_boundary_policy() {
+        let mut s = group(24);
+        s[10].run = true;
+        for (raw, mode, base) in [
+            ("linear", Mode::Linear, Mode::Skip),
+            ("regions", Mode::Regions, Mode::Skip),
+            ("regions_guarded", Mode::RegionsGuarded, Mode::Guarded),
+            ("regions_check", Mode::RegionsCheck, Mode::Check),
+        ] {
+            assert_eq!(select(Some(raw), true, || false), None);
+            assert_eq!(select(Some(raw), true, || true), Some(mode));
+            assert_eq!(select(Some(raw), false, || true), (base != Mode::Check).then_some(mode));
+            assert_eq!(mode.boundaries(), base);
+            for veto in [false, true] {
+                assert_eq!(planned(Some(mode), &s, 3, 256, || veto), planned(Some(base), &s, 3, 256, || veto));
+            }
+        }
+        for bad in ["Regions", "regions ", "region", "REGIONS_GUARDED", "regions_check"] {
+            assert_eq!(select(Some(bad), false, || unreachable!()), None);
         }
     }
 

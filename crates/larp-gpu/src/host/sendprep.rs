@@ -16,6 +16,8 @@
 //! queue signals by default. Zero restores depth-independent planning.
 
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod regions;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod search;
 
 use std::cell::RefCell;
@@ -212,7 +214,21 @@ struct Summary {
 /// Resource keys only, collected across all title lists in the call.
 type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 
-/// The summary of `hosts` (one title list's host lists). With `line` (the
+// A refresh may update a GPU-visible copy ahead of every list in
+// the group. Keep every clipped foreign write, including owner zero.
+fn refresh_on_line(
+    s: &mut Summary, written: &[(usize, usize)], by: &[(usize, usize, usize)],
+    mine: usize, from: usize, to: usize,
+) {
+    if super::touches_other(written, by, mine, from, to) {
+        s.title_writes.push((from, to));
+        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+            s.writes.push((o, a.max(from), b.min(to)));
+        }
+    }
+}
+
+/// The summary of `hosts` (one title list's host lists). With `refresh` (the
 /// flights' writes in the air, joined, and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
@@ -220,7 +236,7 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 fn summarize(
     s: &mut Summary,
     hosts: &[crate::list::Borrowed],
-    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+    refresh: &mut impl FnMut(&mut Summary, usize, usize, usize),
     textures: &mut TextureWrites,
 ) {
     use super::Step;
@@ -253,16 +269,8 @@ fn summarize(
                     let (from, to) = (*address, *address + *len);
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
                     s.reads.push((mine, from, to, K_REFRESH));
-                    if matches!(step, Step::Refresh(..))
-                        && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
-                    {
-                        // This may update a GPU-visible copy during
-                        // preparation, ahead of every list in the group.
-                        s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
-                            s.writes.push((o, a.max(from), b.min(to)));
-                        }
+                    if matches!(step, Step::Refresh(..)) {
+                        refresh(s, mine, from, to);
                     }
                 }
                 Step::GpuWrite(copy, address, len) => {
@@ -475,17 +483,34 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         summaries.resize_with(lists.len(), Summary::default);
     }
     let sums = &mut summaries[..lists.len()];
-    for ((&list, hosts), summary) in lists.iter().zip(hosts).zip(sums.iter_mut()) {
-        summarize(summary, &hosts, Some((written, by_copy)), &mut textures);
-        // Keep setup syncs in the first group because they order the whole
-        // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let requested = search::requested();
+    {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut trial = regions::Trial::new(requested, written, by_copy);
+        let mut refresh = |s: &mut Summary, mine, from, to| {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if let Some(lookup) = &mut trial {
+                return lookup.append(s, mine, from, to);
+            }
+            refresh_on_line(s, written, by_copy, mine, from, to);
+        };
+        for ((&list, hosts), summary) in lists.iter().zip(hosts).zip(sums.iter_mut()) {
+            summarize(summary, &hosts, &mut refresh, &mut textures);
+            // Keep setup syncs in the first group because they order the whole
+            // submission behind earlier work on the other queue.
+            summary.run |= crate::list::has_setup_sync(list);
+        }
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        if let Some(lookup) = trial {
+            lookup.finish();
+        }
     }
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
     let will_copy = || crate::copyback::buffers::will_copy(&textures);
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    let (cuts, _additional) = search::planned(search::requested(), sums, parts(), threshold, will_copy);
+    let (cuts, _additional) = search::planned(requested, sums, parts(), threshold, will_copy);
     #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let cuts = cut_bounds_with(sums, parts(), threshold, will_copy);
     Plan {
@@ -904,6 +929,8 @@ fn line_due() {
 }
 
 fn say(d: &[u64; N], frames: f64, when: &str) {
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    regions::report();
     let per = |n: u64| n as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };

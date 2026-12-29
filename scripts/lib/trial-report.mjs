@@ -346,7 +346,11 @@ export function reader() {
         if (raw.includes(dropped)) fail("The logger dropped events. Repeat the diagnostic.");
         if (invalidOutput.some(message => raw.includes(message))) fail("Snapshot comparison failed.");
         if (raw.includes("promoted constant upload window mismatch")) fail("Constant upload comparison failed.");
-        if (raw.includes("submission boundary mismatch") ||
+        if (raw.includes("refresh summaries since startup")) {
+            const counts = raw.split(/\s+/).filter(s => s.startsWith("mismatch="));
+            if (counts.length !== 1 || counts[0] !== "mismatch=0") fail("Submission check failed.");
+        }
+        if (raw.includes("submission boundary mismatch") || raw.includes("refresh summary mismatch") ||
             (raw.includes("send as prepared (LARP_SEND_AS_PREPARED=") &&
                 /\b(?:order_violations|sent_with_unsent_dependency|unmatched)(?:: |=[1-9])/.test(raw))) {
             fail("Submission check failed.");
