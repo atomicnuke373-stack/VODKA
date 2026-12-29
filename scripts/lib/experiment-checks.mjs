@@ -335,6 +335,31 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const scanBase = [
+    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    ...names("shadow::wide_pool_tests", [
+        "wide_for_each_handles_empty_single_and_large_batches",
+        "wide_for_each_supports_concurrent_callers_without_losing_items",
+    ]),
+    ...names("shadow::wide_chunk_tests", [
+        "wide_executes_empty_single_chunked_and_concurrent_batches",
+        "wide_handles_zero_and_one_job_batches",
+        "wide_stress_many_workers_tiny_batches_execute_once",
+        "wide_panic_runs_same_chunk_siblings_and_wakes_submitter",
+    ]),
+];
+const scanChecks = [
+    ...scanBase,
+    ...names("shadow::scan_results::tests", [
+        "scan_modes_require_no_mods_and_exclude_joint_runs",
+        "every_mask_including_the_seventeenth_bit_keeps_partial_edges",
+        "reverse_publication_retains_scan_order_and_empty_rows",
+        "an_unpublished_slot_cannot_mean_no_changes",
+        "unaligned_and_empty_scans_use_the_same_bytes_on_the_worker_pool",
+        "many_tiny_scans_and_empty_gaps_share_jobs_without_sharing_masks",
+    ]),
+];
+
 const returnBase = [
     "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
     ...names("host::lazy_touch_and_submit_tests", [
@@ -738,6 +763,9 @@ export function plan() {
         suite("GPU write return control", gpu, "continuation", returnBase),
         suite("GPU write return", gpu, "compiler-trials", returnChecks),
         suite("GPU write return diagnostics", gpu, "compiler-trials,diagnostics", returnChecks),
+        suite("Comparison pool control", gpu, "continuation", scanBase),
+        suite("Comparison pool", gpu, "compiler-trials", scanChecks),
+        suite("Comparison pool diagnostics", gpu, "compiler-trials,diagnostics", scanChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

@@ -56,6 +56,8 @@ use crate::host::{HostList, host};
 mod objdirect;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod snapshot_ranges;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod scan_results;
 
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod object_probe;
@@ -1833,22 +1835,14 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
     find_pieces(scans)
 }
 
-/// For each of `scans` (where a copy's bytes are, where its snapshot's
-/// are, the title address the copy starts at, offsets from and to): the
-/// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
-/// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
-/// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
-/// work of about [`WIDE_JOB`] bytes that hold whole pieces.
-fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
-    // What a job finds: (which scan, its place among that scan's jobs, the
-    // pieces).
-    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
-    // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
-    let mut groups: Vec<Vec<Part>> = Vec::new();
-    let mut group: Vec<Part> = Vec::new();
+// (mapped data, snapshot, title base, first offset, end, scan, part number).
+type ScanPart = (usize, usize, usize, usize, usize, usize, usize);
+type ScanFound = Vec<(usize, usize, Vec<(usize, usize)>)>;
+
+fn piece_groups(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<ScanPart>> {
+    let mut groups: Vec<Vec<ScanPart>> = Vec::new();
+    let mut group: Vec<ScanPart> = Vec::new();
     let mut bytes = 0;
-    let count = scans.len();
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
         while at < to {
@@ -1874,41 +1868,79 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     if !group.is_empty() {
         groups.push(group);
     }
-    let found: Arc<Mutex<Found>> = Arc::default();
-    let found_work = found.clone();
-    wide_for_each(groups, move |group| {
-        let mut mine: Found = Vec::with_capacity(group.len());
-        for (data, before, start, from, to, which, place) in group {
-            let mut pieces = Vec::new();
-            let mut at = from;
-            while at < to {
-                let n = (PIECE - (start + at) % PIECE).min(to - at);
-                // SAFETY: inside the copy's mapping and its snapshot
-                // (which holds the copy's bytes at the copy's offsets);
-                // nothing writes either while a submission's results
-                // are compared.
-                let (now, old) = unsafe {
-                    (
-                        std::slice::from_raw_parts((data + at) as *const u8, n),
-                        std::slice::from_raw_parts((before + at) as *const u8, n),
-                    )
-                };
-                if now != old {
-                    pieces.push((at, n));
-                }
-                at += n;
-            }
-            mine.push((which, place, pieces));
+    groups
+}
+
+/// Read each compared piece once. Both result collectors use these exact
+/// decisions, including the check path when a later submission is in flight.
+#[inline]
+fn visit_differences(
+    (data, before, start, from, to, _, _): ScanPart,
+    mut changed: impl FnMut(usize, usize, usize),
+) {
+    let mut at = from;
+    let mut index = 0;
+    while at < to {
+        let n = (PIECE - (start + at) % PIECE).min(to - at);
+        // SAFETY: inside the copy's mapping and its snapshot
+        // (which holds the copy's bytes at the copy's offsets);
+        // nothing writes either while a submission's results
+        // are compared.
+        let (now, old) = unsafe {
+            (
+                std::slice::from_raw_parts((data + at) as *const u8, n),
+                std::slice::from_raw_parts((before + at) as *const u8, n),
+            )
+        };
+        if now != old {
+            changed(index, at, n);
         }
-        found_work.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
-    });
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+        at += n;
+        index += 1;
+    }
+}
+
+fn found_in_order(mut found: ScanFound, count: usize) -> Vec<Vec<(usize, usize)>> {
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
     for (which, _, pieces) in found {
         out[which].extend(pieces);
     }
     out
+}
+
+fn original_pieces(groups: Vec<Vec<ScanPart>>, count: usize) -> Vec<Vec<(usize, usize)>> {
+    let found: Arc<Mutex<ScanFound>> = Arc::default();
+    let found_work = found.clone();
+    wide_for_each(groups, move |group| {
+        let mut mine = ScanFound::with_capacity(group.len());
+        for part in group {
+            let mut pieces = Vec::new();
+            visit_differences(part, |_, at, n| pieces.push((at, n)));
+            mine.push((part.5, part.6, pieces));
+        }
+        found_work.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+    });
+    let found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+    found_in_order(found, count)
+}
+
+/// For each of `scans` (where a copy's bytes are, where its snapshot's
+/// are, the title address the copy starts at, offsets from and to): the
+/// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
+/// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
+/// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
+/// work of about [`WIDE_JOB`] bytes that hold whole pieces.
+fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+    let count = scans.len();
+    let groups = piece_groups(scans);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    match scan_results::mode() {
+        scan_results::Mode::Slots => return scan_results::ordered::<false>(groups, count),
+        scan_results::Mode::Check => return scan_results::ordered::<true>(groups, count),
+        scan_results::Mode::Original => {}
+    }
+    original_pieces(groups, count)
 }
 
 /// Since the last frame-rate line, of the shader-written ranges looked for

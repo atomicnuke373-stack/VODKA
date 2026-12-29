@@ -555,3 +555,17 @@ In a no-mods trial with no joint profile, compare `LARP_SNAPSHOT_RETURN` under t
 | `check` | Check borrowed owners, both span rules and the streamed variant against the originals. Always perform the original operations |
 
 Start with [focused checks](check-experiments.md). Run both snapshot checks together before timing. Test interleaved views that collapse to a single span, empty spans, late bridges between spans and disjoint reverse streams. A failed streaming attempt adds work before sorting. Inspect comparisons, changed bytes, open ranges, duplicate releases, card-only coverage, held snapshots, later flights and gaps. Reject any new race or mismatch. Compare return and submission time separately with single-flight, mixed and saturated workloads. Preserve the same buffers, fences, completion order, driver inputs and cache identity. Savings in temporary CPU lists alone cannot establish frame rate or available video memory.
+
+## Collecting CPU comparisons in scan order
+
+For CPU-side comparisons, the existing worker pool compares each 64 KiB piece with a snapshot. Each job appends its results under a shared mutex. Sorting then restores scan order. With `compiler-trials`, without `continuation`, in no-mods mode with no joint profile, compare these `LARP_SNAPSHOT_SCAN` settings.
+
+| Value | Result collector |
+| --- | --- |
+| Unset | Original append and sort |
+| `slots` | Keep one 32-bit mask per part. Publish it at an assigned index and expand changed pieces in the original scan order. Direct output for a single job |
+| `check` | Feed both collectors from the same comparisons. Log disagreements and use the original result |
+
+A job can contain many parts. Each part covers at most 1 MiB, touching up to 17 pieces with an unaligned start. The mask reserves an invalid value so an unpublished result cannot silently look unchanged. Only the returned list is compacted. The checks never re-read the live data to simulate a second instant. The comparison width, bytes, ordering, worker count, snapshots and GPU work are unchanged. No cache invalidation is needed.
+
+Run the [focused suite](check-experiments.md) including empty, unaligned and many small views. Start with all three snapshot checks. Inspect open ranges, copy-back races and changed bytes. Compare scan time and pool waits for both submission and relay threads, dense versus sparse changes, small jobs and peak CPU memory. Slots retain the job descriptions through result assembly and use four bytes per part plus the job index list. Reduced locking does not reduce the volume of data compared. Keep checking separate frame times and visual output.
