@@ -2327,11 +2327,10 @@ impl std::ops::Deref for SourceBytes<'_> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = inflate_cache::required_scratch(|| Scratch::intermediate(request.intermediate_size as usize))
-            .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"))?;
-        let n = inflate(&source, &mut packed)
-            .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
-        packed.truncate(n);
+        let packed = Scratch::decoded(&source, request.intermediate_size as usize).map_err(|error| match error {
+            scratch::DecodeError::Storage => fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"),
+            scratch::DecodeError::Stream(hr) => fail_with_read(request, hr, "zlib before BCPack", Some(source.len())),
+        })?;
         return Ok(SourceBytes::Buffered(packed));
     }
     Ok(source)

@@ -184,6 +184,20 @@ const trials = [
 ];
 
 const hle = [
+    ...names("modules::dstorage::scratch::tests", [
+        "simultaneous_stages_expose_only_their_prefix_and_reuse_initialized_bytes",
+        "defer_only_an_empty_allocation_and_preserve_the_warm_prefix",
+        "short_stream_hides_padding_and_keeps_the_pool_high_water_mark",
+        "failed_checksum_returns_no_private_prefix_or_uninitialized_tail",
+        "empty_and_unallocatable_targets_keep_distinct_errors",
+        "short_decode_after_three_conflicts_still_transfers_storage_to_reads",
+        "missing_worker_decoder_keeps_fallback_bytes_private",
+        "third_conflict_replaces_the_idle_pair_and_reuses_the_initialized_prefix",
+        "reuse_outliers_failed_reserve_and_nested_borrows_interrupt_conflicts",
+        "streak_requires_the_same_slot_and_rounded_size",
+        "a_large_idle_intermediate_becomes_the_read_buffer",
+        "two_stages_share_one_retention_limit_and_outliers_leave_warm_storage_intact",
+    ]),
     ...names("modules::dstorage::inflate_cache::reuse::tests", [
         "default_and_joint_modes_are_excluded",
         "search_keeps_order_and_the_first_smallest_fit",
@@ -192,6 +206,14 @@ const hle = [
     ]),
     ...names("modules::dstorage::inflate_cache::tests", [
         "spare_buffers_fit_closely_and_stay_within_one_workers_bound",
+        "fresh_output_and_bcpack_intermediate_keep_private_prefixes",
+        "combined_cache_and_scratch_leave_fallback_codec_intact",
+        "shorter_verified_reread_cannot_publish_the_failed_decoders_tail",
+        "only_verified_bytes_become_visible_in_reserved_output",
+        "zlib_before_bcpack_exposes_only_the_inflated_bytes_on_reuse",
+        "adaptive_required_scratch_releases_once_and_retries_before_failing",
+        "allocation_releases_once_and_retries_once_or_returns_oom",
+        "padded_short_stream_publishes_only_the_returned_prefix",
         "pressure_releases_cache_ownership_but_keeps_active_copies",
         "concurrent_misses_cannot_double_charge_or_override_a_value",
         "repeated_decode_matches_bytes_and_never_reuses_a_mutated_memory_source",

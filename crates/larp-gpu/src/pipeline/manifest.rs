@@ -1569,7 +1569,7 @@ mod tests {
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
                 for value in [
                     "0", "1", "rank", "bound", "join", "rescue", "observe", "borrow", "native",
-                    "direct", "spill", "adaptive", "compact", "index", "groups", "both", "entries", "spares",
+                    "direct", "spill", "adaptive", "compact", "index", "groups", "both", "entries", "spares", "scratch",
                     "tile", "format", "eager", "repeat", "changed", "span", "word",
                     "probe", "timeline", "split", "drain", "combined", "paired", "roots",
                     "indices", "positions", "dense", "grow", "tail",

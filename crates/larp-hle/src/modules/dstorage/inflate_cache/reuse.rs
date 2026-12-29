@@ -1,5 +1,5 @@
 //! Keep the same shard limits, second chances and exact buffer ordering.
-//! Compare bookkeeping only. No scheduling, source reads or codec changes.
+//! Compare bookkeeping and cold output initialization. Keep codec and reads unchanged.
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8,15 +8,21 @@ pub(super) enum Mode {
     Entries,
     Spares,
     Both,
+    Scratch,
+    Combined,
 }
 
 impl Mode {
     pub(super) fn entries(self) -> bool {
-        matches!(self, Self::Entries | Self::Both)
+        matches!(self, Self::Entries | Self::Both | Self::Combined)
     }
 
     pub(super) fn spares(self) -> bool {
-        matches!(self, Self::Spares | Self::Both)
+        matches!(self, Self::Spares | Self::Both | Self::Combined)
+    }
+
+    pub(super) fn scratch(self) -> bool {
+        matches!(self, Self::Scratch | Self::Combined)
     }
 }
 
@@ -25,6 +31,8 @@ fn select(request: Option<&str>, no_mods: Option<&str>, joint: bool) -> Mode {
         (Some("entries"), Some("1"), false) => Mode::Entries,
         (Some("spares"), Some("1"), false) => Mode::Spares,
         (Some("both"), Some("1"), false) => Mode::Both,
+        (Some("scratch"), Some("1"), false) => Mode::Scratch,
+        (Some("combined"), Some("1"), false) => Mode::Combined,
         _ => Mode::Off,
     }
 }
@@ -83,9 +91,12 @@ mod tests {
 
     #[test]
     fn default_and_joint_modes_are_excluded() {
-        for (name, entries, spares) in [("entries", true, false), ("spares", false, true), ("both", true, true)] {
+        for (name, entries, spares, scratch) in [
+            ("entries", true, false, false), ("spares", false, true, false), ("both", true, true, false),
+            ("scratch", false, false, true), ("combined", true, true, true),
+        ] {
             let m = select(Some(name), Some("1"), false);
-            assert_eq!((m.entries(), m.spares()), (entries, spares));
+            assert_eq!((m.entries(), m.spares(), m.scratch()), (entries, spares, scratch));
             assert_eq!(select(Some(name), None, false), Mode::Off);
             assert_eq!(select(Some(name), Some("1"), true), Mode::Off);
         }

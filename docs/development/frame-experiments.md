@@ -199,8 +199,16 @@ Run `LARP_INFLATE_REUSE` in a development build without `continuation`, with `LA
 - `entries` uses one map entry when admitting a block that fits without eviction. It also takes the second-chance flag and removes a cold entry through the same lookup. Check duplicates before any eviction. When pressure reduces the budget, use the original entry handling.
 - `spares` stops at the first exact capacity while preserving first-smallest fit and order otherwise. Do not lock a worker's spare pool to return an empty list.
 - `both` combines those paths. Unset or 0 keeps the ordinary path.
+- `scratch` sends a fresh private output allocation directly to the existing verified libdeflate path for uncached zlib and zlib before BCPack. Keep warm buffers, zero-length outputs, ordinary reads, cache admission, destination writes and replay behavior unchanged.
+- `combined` adds this option to `both`.
 
-Run `cargo test --locked -p larp-hle --lib inflate_cache` with and without `continuation`. Check full shards, active copies, simultaneous requests, short decoded prefixes, allocation failures, pressure release and normal recovery. The paired tests compare allocation identity, held bytes, reference bits, FIFO order and the exact retired buffers. The buffer ceiling and one-eighth slack rule stay unchanged.
+Keep the original allocation and retry limit. A short libdeflate decode fills only the remaining private space with zeros for future reuse. If the worker has no libdeflate decoder, zlib-rs gets initialized storage. Only the verified prefix can reach a successful consumer. On corruption, uncached records still own their original compressed source for recovery. A failed intermediate still stops before BCPack. Retain at most 8 MiB of idle scratch per worker. A single active request can exceed this limit.
+
+Require `libdeflate filled fresh streaming scratch` in a diagnostic run to confirm an eligible success. Check the ordinary zlib-rs fallback separately with `LARP_INFLATE=zlib`. No additional codec or player installation is needed.
+
+A synthetic scratch-pool comparison exercised 192,000 requests across four input sets. It included short outputs, overlapping stages, 2,330 simulated reserve failures and 11,684 stream failures. The two versions made the same retention and retry decisions, peaking at 8 MiB idle per worker. The model took the fresh path 17,568 times. Extending it to partially initialized vectors sometimes increased zeroing. These counts describe deliberately mixed inputs, including large intermediates. Actual frequency, CPU time and frame-time impact require measurement.
+
+Run [the combined checks](check-experiments.md) and `cargo test --locked -p larp-hle --lib modules::dstorage::` with and without `continuation`. Check full shards, active copies, simultaneous requests, short decoded prefixes, allocation failures, pressure release and normal recovery. The paired tests compare allocation identity, held bytes, reference bits, FIFO order and the exact retired buffers. The buffer ceiling and one-eighth slack rule stay unchanged.
 
 Use the same timed streaming path with a moving camera and a stationary control. Inspect cache hits, evictions, queue waits and returned bytes separately from capture-free measurements. A reduction in bookkeeping need not change frame time. Repeat combined runs with the recording experiments, then remove each factor in turn to isolate any regression.
 

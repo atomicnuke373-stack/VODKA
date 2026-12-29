@@ -317,12 +317,27 @@ fn allocate_output(
     Ok(data)
 }
 
+pub(super) fn cold_scratch() -> bool {
+    reuse::mode().scratch()
+}
+
 fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), HRESULT> {
     #[cfg(test)]
     tests::replay27::count_inflate();
+    inflate_reserved(source, data, size, false).map(|_| ())
+}
+
+/// Decode into empty private storage only. Preserve the existing fallback
+/// when this worker could not allocate a libdeflate decoder.
+pub(super) fn inflate_reserved(
+    source: &[u8],
+    data: &mut Vec<u8>,
+    size: usize,
+    scratch: bool,
+) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
     super::stats::timed(super::Phase::Inflate, || {
-        debug_assert!(data.is_empty());
+        assert!(data.is_empty());
         if super::use_libdeflate()
             && let Some(result) = super::DECOMP.with_borrow_mut(|slot| {
                 let decoder = slot.as_mut()?;
@@ -334,14 +349,23 @@ fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), 
             // SAFETY: libdeflate verified the stream and initialized this
             // prefix of the reserved storage. Never expose the unused tail.
             unsafe { data.set_len(written) };
-            return Ok(());
+            #[cfg(feature = "diagnostics")]
+            if scratch && written != 0 {
+                static FIRST: std::sync::Once = std::sync::Once::new();
+                FIRST.call_once(|| tracing::info!(written, size, "libdeflate filled fresh streaming scratch"));
+            }
+            return Ok(written);
         }
         // zlib-rs requires initialized storage. Also use it if libdeflate
         // couldn't allocate a decompressor on this worker.
         data.resize(size, 0);
         let result = super::inflate_zlib(source, data);
-        data.truncate(result.unwrap_or(0));
-        result.map(|_| ()).map_err(|_| super::INVALID_DATA)
+        // Scratch keeps the initialized high-water mark and exposes
+        // only the returned prefix. Cached vectors expose their own length.
+        if !scratch {
+            data.truncate(result.unwrap_or(0));
+        }
+        result.map_err(|_| super::INVALID_DATA)
     })
 }
 
@@ -652,14 +676,13 @@ impl Miss {
         let Some((key, limit)) = self.0 else {
             // Keep retryable decodes private even with the cache disabled. A
             // decoder can write past its returned prefix on padded input.
-            let mut data = required_scratch(|| Scratch::intermediate(size)).map_err(|_| {
-                super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
-            })?;
-            let Ok(n) = super::inflate(&compressed, &mut data) else {
-                return Ok(Entry::Replay(compressed));
+            return match Scratch::decoded(&compressed, size) {
+                Ok(data) => Ok(Entry::Uncached(data)),
+                Err(super::scratch::DecodeError::Stream(_)) => Ok(Entry::Replay(compressed)),
+                Err(super::scratch::DecodeError::Storage) => {
+                    Err(super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output"))
+                }
             };
-            data.truncate(n);
-            return Ok(Entry::Uncached(data));
         };
         let releases = RELEASES.load(Relaxed);
         let mut data = match take_spare(size, limit) {
@@ -1165,6 +1188,48 @@ pub(super) mod tests {
         let out = compare(request, key, Ok(()), true);
         assert_eq!(out[0], b'A');
         assert!(out[1..].iter().all(|&byte| byte == 0xa5));
+    }
+
+    fn check_scratch_routes(setting: &str, codec: &str) {
+        if !alone_with_env("LARP_TEST_COLD_SCRATCH", &[
+            ("LARP_INFLATE_REUSE", setting), ("LARP_NO_MODS", "1"), ("LARP_INFLATE", codec),
+        ]) {
+            return;
+        }
+        assert_eq!(cold_scratch(), !cfg!(feature = "continuation"));
+        assert_eq!(super::super::use_libdeflate(), codec != "zlib");
+        let mut input = compressed(4096);
+        let (mut request, _) = memory_request(&input, 8192);
+        let entry = Miss(None).serve(&request, SourceBytes::Memory(&input)).unwrap();
+        assert!(matches!(&entry, Entry::Uncached(_)));
+        let mut out = vec![0xa5; 8192];
+        assert_eq!(entry.fill(&request, &mut out), Ok(4096));
+        assert_eq!(&out[..4096], &[0x33; 4096]);
+        assert_eq!(&out[4096..], &[0xa5; 4096]);
+
+        // Hold the first allocation live so the intermediate must get
+        // separate storage as well.
+        request.options |= 1 << 1;
+        request.intermediate_size = 8192;
+        let bc = super::super::unpacked_source(&request, 1).unwrap();
+        assert_eq!(&*bc, &[0x33; 4096]);
+        drop(bc);
+        drop(entry);
+
+        *input.last_mut().unwrap() ^= 1;
+        let (broken, _) = memory_request(&input, 8192);
+        let failed = Miss(None).serve(&broken, SourceBytes::Memory(&input)).unwrap();
+        assert!(matches!(failed, Entry::Replay(SourceBytes::Memory(bytes)) if std::ptr::eq(bytes, &input[..])));
+    }
+
+    #[test]
+    fn fresh_output_and_bcpack_intermediate_keep_private_prefixes() {
+        check_scratch_routes("scratch", "libdeflate");
+    }
+
+    #[test]
+    fn combined_cache_and_scratch_leave_fallback_codec_intact() {
+        check_scratch_routes("combined", "zlib");
     }
 
     #[test]

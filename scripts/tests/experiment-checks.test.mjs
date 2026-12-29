@@ -18,7 +18,7 @@ function complete(step) {
 
 test("all selectors are literal, bounded, isolated and checked", () => {
     const suites = plan().filter(step => step.kind === "rust");
-    assert.deepEqual(suites.map(s => s.expected.length), [47, 8, 60, 8, 94, 5, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 21, 21, 10, 18, 18, 11, 19, 19, 5, 12, 12, 1, 1]);
+    assert.deepEqual(suites.map(s => s.expected.length), [47, 28, 60, 28, 94, 5, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7, 14, 21, 21, 10, 18, 18, 11, 19, 19, 5, 12, 12, 1, 1]);
     for (const step of suites) {
         const { args, expected, marker } = step;
         assert.ok(args.includes("--lib") && args.includes("--locked") && args.includes("--exact"));
@@ -30,6 +30,9 @@ test("all selectors are literal, bounded, isolated and checked", () => {
         assert.equal(verify(step, complete(step)), expected.length);
     }
     const onlyTrial = name => /(?:decode_dispatch|indirect_arguments_never|residency::tracking|input_writes|::retained::|pipeline_holds|constant_scan)/.test(name);
+    assert.deepEqual(suites[1].expected, suites[3].expected);
+    assert.equal(suites[1].expected.filter(n => n.includes("::scratch::tests::")).length, 12);
+    assert.ok(suites[3].args.includes("continuation"));
     assert.equal(suites[2].expected.some(onlyTrial), false);
     assert.equal(suites[4].expected.filter(onlyTrial).length, 31);
     assert.equal(suites[2].expected.every(n => suites[4].expected.includes(n)), true);
