@@ -955,3 +955,15 @@ A worker compares the allocator serial and all eleven fields of the description,
 The rolling index stores pointers to map keys under the existing lock. It consumes 128 KiB plus bookkeeping on x64. Worker storage uses at most 2,304 bytes per thread in this trial build. Replacements choose one unvisited slot at a time. Shuffling the unvisited slots breaks a repeating cycle just over capacity. Limiting the shuffle to those slots lets a completely new working set displace the old one after one turn. A second worker publishing the same description cannot displace an unrelated key. Failed index setup keeps ordinary eviction. A failed replacement leaves an available slot and returns the valid driver answer.
 
 Use [the texture allocation counters](check-experiments.md#reading-the-texture-allocation-counters) to check the exercise actually happened. Compare equal cold and warm routes, streaming tails, allocation failures and the separate native detail check. Verify the same sizes and alignments, requested texture levels, motion and matched frames. This affects CPU lookups only. Placement, pool policy, uploads, mip selection, shaders and persistent cache files are unchanged.
+
+## Texture budget queries
+
+The [D3D12 Memory Allocator](../../crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp) tracks block and allocation bytes separately from its estimates of system usage and budget. This trial changes two call sites in the bundled allocator and its texture shim. The original implementation and notices are credited to Advanced Micro Devices, Inc. The experiment adds no runtime dependency or persistent shader data.
+
+Select `LARP_TEXTURE_BUDGET_READS=totals`, `pages` or `combined`. Use a native Windows independent compiler trial with hardware RT and mods off. Leave this variable unset in the control. The renderer, growth policy, pool limits and texture choices stay the same.
+
+- The texture shim reads only local block and allocation bytes. The totals path samples those same atomic counters and uses them directly if the allocator has no pending budget refresh.
+- A fixed-size page request that forbids growth cannot use a free-memory estimate to create a block. When the request permits growth beyond the allocator's free-memory estimate, the usual size check accepts either way. The pages path omits the calculation only for those cases, and only when no refresh is pending.
+- Other requests retain the full budget query. A pending refresh, including one still pending after a failure, always uses the original query. Frees and other allocator budget consumers retain their original code. No snapshot is kept from a prior request.
+
+The WARP check runs four modes in separate test allocators. After each placement and release it compares the two consumed counts with a full budget query. Run the separate hardware checks with memory pressure and with ample space. Review [the counters](check-experiments.md#reading-the-texture-budget-checks) and long frames around stream bursts, together with texture quality, peak card memory and allocation failures. A reduced count of full queries does not establish that a frame finished sooner.

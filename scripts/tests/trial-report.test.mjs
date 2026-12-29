@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1463,15 +1463,61 @@ test("v20 refuses incomplete, inconsistent or mixed counter records", () => {
     }
 });
 
+function budgetReads(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v21 phase=play sample=" + n + " ";
+    return prefix + budgetReadNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v21 separates allocator statistics from page reads and preserves refresh observations", () => {
+    const key = "LARP_TEXTURE_BUDGET_READS";
+    const first = { TB_TOTAL_FULL: 9007199254740995n, TB_PAGE_FULL: 19 };
+    const result = read(budgetReads(1, first) + budgetReads(2, {
+        TB_TOTAL_FAST: 37, TB_TOTAL_FULL: first.TB_TOTAL_FULL + 5n, TB_TOTAL_DUE: 5,
+        TB_PAGE_FAST: 16, TB_PAGE_FULL: 22, TB_PAGE_DUE: 2, TX_REPLACE: 1,
+    }));
+    assert.equal(result.format, "vodka-trials-v21");
+    assert.equal(result.scored, false);
+    assert.equal(result.hardwareVerified, false);
+    const d = result.afterFirstSample;
+    assert.ok(d.work.includes(key));
+    assert.deepEqual(d.fallback, []);
+    assert.equal(d.textureInfo.replaced, "1");
+    assert.deepEqual(d.budgetReads, {
+        totalsFast: "37", totalsFull: "5", totalsDue: "5",
+        pagesFast: "16", pagesFull: "3", pagesDue: "2",
+    });
+    assert.deepEqual(read(budgetReads(1, first)).cumulative.observed, [key]);
+    assert.deepEqual(read(budgetReads(1, { TB_PAGE_DUE: 1 })).cumulative.work, []);
+    assert.equal(result.cumulative.budgetReads.totalsFull, String(first.TB_TOTAL_FULL + 5n));
+    assert.equal(read(textureInfo(1)).cumulative.budgetReads, undefined);
+});
+
+test("v21 refuses incomplete, inconsistent or mixed counter records", () => {
+    for (const key of [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"]) {
+        assert.throws(() => read(budgetReads(1) + budgetReads(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [budgetReads(1) + textureInfo(2), textureInfo(1) + budgetReads(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of budgetReadNames.slice(textureInfoNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(budgetReads(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(budgetReads(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(budgetReads(1, { [key]: 1 }) + budgetReads(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...textureInfoNames].sort());
-    assert.ok(src.includes('"VODKA trials v20 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...budgetReadNames].sort());
+    assert.ok(src.includes('"VODKA trials v21 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v20 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v21 phase=play sample=1 ";
     const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;

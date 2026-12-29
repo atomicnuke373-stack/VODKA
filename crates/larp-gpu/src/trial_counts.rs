@@ -135,6 +135,7 @@ counters! {
     LAYOUT_LOOKUP, LAYOUT_BUFFERS, LAYOUT_PARAMS, LAYOUT_SAMPLERS, LAYOUT_REPACK,
     LAYOUT_QUIET, LAYOUT_PROBE, LAYOUT_BUSY, LAYOUT_PEER, LAYOUT_CREATE,
     TX_QUERY, TX_LOCAL, TX_SHARED, TX_DRIVER, TX_INVALID, TX_CLEAR, TX_STORE, TX_REPLACE, TX_RACE, TX_BYPASS,
+    TB_TOTAL_FAST, TB_TOTAL_FULL, TB_TOTAL_DUE, TB_PAGE_FAST, TB_PAGE_FULL, TB_PAGE_DUE,
 }
 
 #[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
@@ -186,7 +187,7 @@ pub(crate) fn split(parts: u32, grouped: bool) {
 }
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v20 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v21 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -206,6 +207,8 @@ fn report(phase: &str) {
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         crate::texheap::info_reuse::sample();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        crate::texheap::budget_reads::sample();
         let sample = SERIAL.fetch_add(1, Relaxed) + 1;
         tracing::info!("{}", line(phase, sample, FIELDS));
     }
@@ -242,7 +245,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v20 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v21 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -257,7 +260,7 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v20 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v21 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
     }
@@ -311,7 +314,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 347);
+        assert_eq!(names.len(), 353);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }

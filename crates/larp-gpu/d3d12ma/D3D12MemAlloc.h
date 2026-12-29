@@ -1493,6 +1493,13 @@ public:
     */
     void GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget);
 
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    // VODKA independent texture trials. Configure before publishing the allocator.
+    void LarpConfigureReads(bool totals, bool pages, bool track);
+    void LarpLocalTotals(Statistics& stats);
+    UINT32 LarpReadCounts(UINT64* out, UINT32 length) const;
+#endif
+
     /** \brief Retrieves statistics from current state of the allocator.
 
     This function is called "calculate" not "get" because it has to traverse all

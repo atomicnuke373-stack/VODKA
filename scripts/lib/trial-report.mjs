@@ -225,6 +225,10 @@ const textureInfoGroups = [...layoutGroups, ["LARP_TEXTURE_INFO_REUSE", ["TX_LOC
     ["TX_QUERY", "TX_SHARED", "TX_DRIVER", "TX_INVALID", "TX_CLEAR", "TX_STORE", "TX_RACE"]]];
 export const textureInfoNames = Object.freeze([...layoutNames, "TX_QUERY", "TX_LOCAL", "TX_SHARED",
     "TX_DRIVER", "TX_INVALID", "TX_CLEAR", "TX_STORE", "TX_REPLACE", "TX_RACE", "TX_BYPASS"]);
+const budgetReadGroups = [...textureInfoGroups, ["LARP_TEXTURE_BUDGET_READS", ["TB_TOTAL_FAST", "TB_PAGE_FAST"], [],
+    ["TB_TOTAL_FULL", "TB_TOTAL_DUE", "TB_PAGE_FULL", "TB_PAGE_DUE"]]];
+export const budgetReadNames = Object.freeze([...textureInfoNames, "TB_TOTAL_FAST", "TB_TOTAL_FULL",
+    "TB_TOTAL_DUE", "TB_PAGE_FAST", "TB_PAGE_FULL", "TB_PAGE_DUE"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -263,6 +267,7 @@ const versions = new Map([
     schema(18, peerNames, peerGroups),
     schema(19, layoutNames, layoutGroups),
     schema(20, textureInfoNames, textureInfoGroups),
+    schema(21, budgetReadNames, budgetReadGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -565,6 +570,12 @@ function describe(values, { revision, fields, definitions }) {
             driver: counts.TX_DRIVER, invalid: counts.TX_INVALID, clears: counts.TX_CLEAR,
             inserted: counts.TX_STORE, replaced: counts.TX_REPLACE, raced: counts.TX_RACE,
             bypassed: counts.TX_BYPASS,
+        };
+    }
+    if (revision >= 21) {
+        report.budgetReads = {
+            totalsFast: counts.TB_TOTAL_FAST, totalsFull: counts.TB_TOTAL_FULL, totalsDue: counts.TB_TOTAL_DUE,
+            pagesFast: counts.TB_PAGE_FAST, pagesFull: counts.TB_PAGE_FULL, pagesDue: counts.TB_PAGE_DUE,
         };
     }
     return report;

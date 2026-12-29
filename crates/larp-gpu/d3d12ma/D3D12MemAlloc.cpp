@@ -6186,6 +6186,65 @@ struct PoolListItemTraits
 #endif // _D3D12MA_POOL_PIMPL
 
 
+#ifdef LARP_TEXTURE_INFO_TRIALS
+// VODKA: the texture shim consumes local block and allocation bytes only.
+// The page allocator may also ignore freeMemory when it cannot grow or
+// is not constrained by it. Preserve the allocator's own refresh boundary.
+struct LarpBudgetReads
+{
+    bool totals = false, pages = false, track = false;
+    enum Field : UINT32 { TotalFast, TotalFull, TotalDue, PageFast, PageFull, PageDue, Count };
+    std::atomic<UINT64> counts[Count];
+
+    LarpBudgetReads() noexcept
+    {
+        for (auto& item : counts) std::atomic_init(&item, UINT64{0});
+    }
+
+    void Note(Field field) noexcept
+    {
+        if (track) counts[field].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    static bool Unused(bool fixedSize, ALLOCATION_FLAGS flags) noexcept
+    {
+        return fixedSize && ((flags & ALLOCATION_FLAG_NEVER_ALLOCATE) != 0 ||
+            (flags & ALLOCATION_FLAG_WITHIN_BUDGET) == 0);
+    }
+
+    bool SkipPage(const CurrentBudgetData& data, bool fixedSize, ALLOCATION_FLAGS flags)
+    {
+        if (pages && Unused(fixedSize, flags))
+        {
+            if (!data.ShouldUpdateBudget())
+            {
+                Note(PageFast);
+                return true;
+            }
+            Note(PageDue);
+        }
+        Note(PageFull);
+        return false;
+    }
+
+    bool TryLocal(const CurrentBudgetData& data, Statistics& stats)
+    {
+        if (totals)
+        {
+            data.GetStatistics(stats, DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY);
+            if (!data.ShouldUpdateBudget())
+            {
+                Note(TotalFast);
+                return true;
+            }
+            Note(TotalDue);
+        }
+        Note(TotalFull);
+        return false;
+    }
+};
+#endif
+
 #ifndef _D3D12MA_ALLOCATOR_PIMPL
 class AllocatorPimpl
 {
@@ -6194,6 +6253,9 @@ class AllocatorPimpl
 public:
     std::atomic_uint32_t m_RefCount = {1};
     CurrentBudgetData m_Budget;
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    LarpBudgetReads m_LarpReads;
+#endif
 
     AllocatorPimpl(const ALLOCATION_CALLBACKS& allocationCallbacks, const ALLOCATOR_DESC& desc);
     ~AllocatorPimpl();
@@ -8940,7 +9002,10 @@ HRESULT BlockVector::AllocatePage(
         return E_OUTOFMEMORY;
     }
 
-        UINT64 freeMemory = UINT64_MAX;
+    UINT64 freeMemory = UINT64_MAX;
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    if (!m_hAllocator->m_LarpReads.SkipPage(m_hAllocator->m_Budget, m_ExplicitBlockSize, allocDesc.Flags))
+#endif
     {
         Budget budget = {};
         m_hAllocator->GetBudgetForHeapProperties(budget, m_HeapProps);
@@ -10518,6 +10583,125 @@ void Allocator::GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget)
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     m_Pimpl->GetBudget(pLocalBudget, pNonLocalBudget);
 }
+
+#ifdef LARP_TEXTURE_INFO_TRIALS
+void Allocator::LarpConfigureReads(bool totals, bool pages, bool track)
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    auto& mode = m_Pimpl->m_LarpReads;
+    mode.totals = totals;
+    mode.pages = pages;
+    mode.track = track;
+}
+
+void Allocator::LarpLocalTotals(Statistics& stats)
+{
+    D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
+    if (!m_Pimpl->m_LarpReads.TryLocal(m_Pimpl->m_Budget, stats))
+    {
+        Budget local = {};
+        m_Pimpl->GetBudget(&local, nullptr);
+        stats = local.Stats;
+    }
+}
+
+UINT32 Allocator::LarpReadCounts(UINT64* out, UINT32 length) const
+{
+    const auto& mode = m_Pimpl->m_LarpReads;
+    if (!mode.track || !out || length != LarpBudgetReads::Count) return 0;
+    for (UINT32 i = 0; i < length; ++i)
+        out[i] = mode.counts[i].load(std::memory_order_relaxed);
+    return length;
+}
+#endif
+
+#ifdef LARP_TEXTURE_INFO_TRIALS
+// Pure fixtures. Exercise the actual budget counters without changing the
+// process allocator, adapter or its frame index.
+static bool LarpCheckReads(UINT32 which)
+{
+    CurrentBudgetData data{};
+    LarpBudgetReads mode;
+    mode.track = true;
+    const UINT local = DXGI_MEMORY_SEGMENT_GROUP_LOCAL_COPY;
+    Statistics live{};
+    if (which == 1)
+    {
+        mode.pages = true;
+        const bool values[] = {false, true};
+        const UINT64 budgets[] = {0, 65535, 65536, UINT64_MAX};
+        for (bool fixedSize : values)
+        for (bool within : values)
+        for (bool never : values)
+        for (bool saturated : values)
+        {
+            auto flags = ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+            if (within) flags |= ALLOCATION_FLAG_WITHIN_BUDGET;
+            if (never) flags |= ALLOCATION_FLAG_NEVER_ALLOCATE;
+            const bool skip = mode.SkipPage(data, fixedSize, flags);
+            if (skip != (fixedSize && (never || !within))) return false;
+            for (UINT64 space : budgets)
+            {
+                const bool ordinary = !never && !saturated && (space >= 65536 || !within);
+                const UINT64 seen = skip ? UINT64_MAX : space;
+                const bool trial = !never && !saturated && (seen >= 65536 || !within);
+                if (ordinary != trial) return false;
+            }
+        }
+        return mode.counts[LarpBudgetReads::PageFast].load() == 6 &&
+               mode.counts[LarpBudgetReads::PageFull].load() == 10;
+    }
+    if (which == 2)
+    {
+        mode.totals = mode.pages = true;
+        for (UINT step = 0; step < 36; ++step)
+        {
+            const bool fresh = step < 30;
+            if (data.ShouldUpdateBudget() == fresh) return false;
+            if (mode.TryLocal(data, live) != fresh ||
+                mode.SkipPage(data, true, ALLOCATION_FLAG_NONE) != fresh) return false;
+            // A failed refresh leaves the same threshold in effect.
+            if (live.BlockBytes != UINT64(step) * 65536 || live.BlockCount != step) return false;
+            data.AddBlock(local, 65536);
+        }
+        return mode.counts[LarpBudgetReads::PageDue].load() == 6 &&
+               mode.counts[LarpBudgetReads::TotalDue].load() == 6 &&
+               mode.counts[LarpBudgetReads::PageFull].load() == 6 &&
+               mode.counts[LarpBudgetReads::TotalFull].load() == 6;
+    }
+    if (which == 3)
+    {
+        mode.totals = true;
+        data.AddBlock(local, 4ULL << 20);
+        data.AddAllocation(local, 65536);
+        data.AddBlock(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL_COPY, 8ULL << 20);
+        data.AddAllocation(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL_COPY, 262144);
+        if (!mode.TryLocal(data, live) || live.BlockCount != 1 || live.AllocationCount != 1 ||
+            live.BlockBytes != (4ULL << 20) || live.AllocationBytes != 65536) return false;
+        data.RemoveAllocation(local, 65536);
+        data.RemoveBlock(local, 4ULL << 20);
+        return mode.TryLocal(data, live) && live.BlockBytes == 0 && live.AllocationBytes == 0 &&
+               !mode.SkipPage(data, true, ALLOCATION_FLAG_NONE);
+    }
+    if (which == 4)
+    {
+        mode.track = false;
+        if (mode.TryLocal(data, live) || mode.SkipPage(data, true, ALLOCATION_FLAG_NONE)) return false;
+        mode.pages = true;
+        if (!mode.SkipPage(data, true, ALLOCATION_FLAG_NEVER_ALLOCATE) ||
+            mode.TryLocal(data, live)) return false;
+        for (const auto& item : mode.counts) if (item.load() != 0) return false;
+        return true;
+    }
+    return false;
+}
+
+extern "C" UINT32 larp_texture_budget_policy(UINT32 which) noexcept
+{
+    try { return LarpCheckReads(which); }
+    catch (...) { return 0; }
+}
+#endif
 
 void Allocator::CalculateStatistics(TotalStatistics* pStats)
 {

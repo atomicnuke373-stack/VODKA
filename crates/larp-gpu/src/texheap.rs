@@ -39,6 +39,8 @@
 pub(crate) mod donor;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 pub(crate) mod info_reuse;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) mod budget_reads;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -97,7 +99,7 @@ fn allocator_flags() -> u32 {
     let cache = info_cache();
     let flags = u32::from(cache) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH;
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    let flags = flags | info_reuse::flags(cache);
+    let flags = flags | info_reuse::flags(cache) | budget_reads::flags();
     flags
 }
 

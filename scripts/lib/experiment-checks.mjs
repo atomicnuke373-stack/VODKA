@@ -345,6 +345,8 @@ const nodeSuites = [
         "v19 refuses incomplete, inconsistent or mixed counter records",
         "v20 distinguishes worker hits, driver queries, replacements and full clears",
         "v20 refuses incomplete, inconsistent or mixed counter records",
+        "v21 separates allocator statistics from page reads and preserves refresh observations",
+        "v21 refuses incomplete, inconsistent or mixed counter records",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -360,6 +362,7 @@ const nodeSuites = [
         "the peer control includes both early checks with only the extra probe varied",
         "root layout coverage needs reuse or a peer, independent of stamp activity",
         "texture metadata work depends on local hits or replacements",
+        "budget coverage keeps full and pending reads out of shortcut counts",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -764,6 +767,16 @@ const textureInfoTrial = [
 ];
 const textureInfoWarp = "texheap::info_reuse::tests::warp_matches_device_sizes_and_alignments_for_all_lookup_modes";
 const textureInfoMarker = "WARP texture info verified 1024 sizes and alignments across four lookup modes";
+
+const budgetReadTrial = names("texheap::budget_reads::tests", [
+        "totals_and_pages_have_independent_flags_and_require_the_trial_environment",
+        "constrained_growth_cannot_lose_its_free_memory_check",
+        "both_shortcuts_take_the_full_path_for_every_pending_refresh",
+        "local_totals_follow_live_block_and_allocation_counts_only",
+        "ordinary_reads_and_untracked_pages_leave_counters_alone",
+]);
+const budgetReadWarp = "texheap::budget_reads::tests::warp_checks_each_placement_and_release_against_full_budget_counts";
+const budgetReadMarker = "WARP texture budget verified 384 placements and 384 returns across four modes";
 
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
@@ -1431,6 +1444,10 @@ export function plan() {
         suite("Texture info diagnostics", gpu, "compiler-trials,diagnostics", textureInfoTrial),
         suite("Texture info WARP", gpu, "compiler-trials", [textureInfoWarp], textureInfoMarker),
         suite("Texture info WARP diagnostics", gpu, "compiler-trials,diagnostics", [textureInfoWarp], textureInfoMarker),
+        suite("Texture budget", gpu, "compiler-trials", budgetReadTrial),
+        suite("Texture budget diagnostics", gpu, "compiler-trials,diagnostics", budgetReadTrial),
+        suite("Texture budget WARP", gpu, "compiler-trials", [budgetReadWarp], budgetReadMarker),
+        suite("Texture budget WARP diagnostics", gpu, "compiler-trials,diagnostics", [budgetReadWarp], budgetReadMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
