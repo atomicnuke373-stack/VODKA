@@ -848,11 +848,23 @@ struct TransientUav {
     buffer: Option<TransientBuffer>,
 }
 
+#[inline]
+fn poolable_request(need: u64, floor: u64, limit: u64) -> bool {
+    need.max(floor) <= limit.min(32 << 20)
+}
+
 impl TransientUav {
+    #[inline]
     fn take(kind: TransientKind, size: u64) -> Option<Self> {
+        Self::take_with_floor(kind, size, 0)
+    }
+
+    // The floor preserves the larger request's pool and resource-state
+    // policy. Allocation, accounting and capacity checks use actual bytes.
+    fn take_with_floor(kind: TransientKind, size: u64, floor: u64) -> Option<Self> {
         let need = size.max(256).checked_next_multiple_of(256)?;
         let limit = trim_transients();
-        let poolable = need <= limit.min(32 << 20);
+        let poolable = poolable_request(need, floor, limit);
         if poolable {
             let mut pools = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((cap, buffer)) = pools[kind as usize].take(need) {
@@ -5997,7 +6009,7 @@ impl<const N: usize> RecentDecodes<N> {
             #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
             if crate::joint::active() {
                 crate::joint_gpu::hit(1);
-            } else {
+            } else if !self.extra.as_ref().is_some_and(|x| x.forecasting()) {
                 crate::joint_gpu::retained::reused();
             }
             #[cfg(feature = "diagnostics")]
@@ -6056,7 +6068,15 @@ impl DecodeCursor {
         dispatch: impl FnOnce(u64),
     ) -> u64 {
         let next = self.base + self.at;
-        let gpu = cache.output(source, constants, next, || dispatch(next));
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let end = cache.extra.as_ref().and_then(|x| x.recording_end());
+        let gpu = cache.output(source, constants, next, || {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if let Some(end) = end {
+                assert!(next.checked_add(bytes).is_some_and(|stop| stop <= end), "RT decode exceeds forecast");
+            }
+            dispatch(next);
+        });
         // Every admitted output has positive size. A hit is strictly before
         // next, including a final hit when next is one past the allocation.
         #[cfg(feature = "compiler-trials")]
@@ -6122,8 +6142,13 @@ pub(crate) mod decode_pack {
     // Same immutable input order as record_jobs. Geometry address patching
     // cannot alter VertexCount, the only descriptor word used in either key.
     fn predict(jobs: &[Job], stock: u64) -> Option<Plan> {
+        predict_with(jobs, stock, &mut RecentDecodes::default(), &mut RecentDecodes::default())
+    }
+
+    fn predict_with(
+        jobs: &[Job], stock: u64, indices: &mut RecentDecodes<5>, positions: &mut RecentDecodes<4>,
+    ) -> Option<Plan> {
         let mut plan = Plan::default();
-        let mut indices = RecentDecodes::default();
         for job in jobs {
             for &(g, (source, bias), triangles, swap, ib_bytes) in &job.decodes {
                 let d = job.geometries.get(g)?;
@@ -6138,12 +6163,11 @@ pub(crate) mod decode_pack {
                     return None;
                 }
                 let key = index_key(triangles, swap, bias, t.VertexCount, ib_bytes);
-                if plan.add(&mut indices, source, key, decoded_indices(triangles))? {
+                if plan.add(indices, source, key, decoded_indices(triangles))? {
                     plan.index_hits += 1;
                 }
             }
         }
-        let mut positions = RecentDecodes::default();
         for job in jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 let d = job.geometries.get(g)?;
@@ -6160,7 +6184,7 @@ pub(crate) mod decode_pack {
                     return None;
                 }
                 let key = position_key(vertices, stride, bias);
-                if plan.add(&mut positions, source, key, decoded_positions(vertices))? {
+                if plan.add(positions, source, key, decoded_positions(vertices))? {
                     plan.position_hits += 1;
                 }
             }
@@ -6173,9 +6197,14 @@ pub(crate) mod decode_pack {
     // Preserve poolability under every transient_limit, including pressure
     // and tight VRAM. This keeps the initial resource-state policy unchanged.
     fn eligible(plan: Plan) -> Option<u64> {
-        if plan.bytes == 0 || plan.bytes >= plan.raw || !plan.bytes.is_multiple_of(256)
-            || [16 << 20, 32 << 20].into_iter().any(|cap| plan.bytes <= cap && plan.raw > cap)
-        {
+        if [16 << 20, 32 << 20].into_iter().any(|cap| plan.bytes <= cap && plan.raw > cap) {
+            return None;
+        }
+        page_saving(plan)
+    }
+
+    fn page_saving(plan: Plan) -> Option<u64> {
+        if plan.bytes == 0 || plan.bytes >= plan.raw || !plan.bytes.is_multiple_of(256) {
             return None;
         }
         let saved = plan.raw.checked_next_multiple_of(PAGE)? - plan.bytes.checked_next_multiple_of(PAGE)?;
@@ -6201,7 +6230,50 @@ pub(crate) mod decode_pack {
     // timestamps, replays and which builds subsequently publish successfully.
     static TOTALS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 
-    pub(super) fn allocate(jobs: &[Job], stock: u64) -> (Option<TransientUav>, Option<u64>) {
+    // The compact arm passes the same preallocated storage from planning
+    // to recording. Drop every prediction and local allocation on failure.
+    #[cfg(not(feature = "continuation"))]
+    fn compact(
+        jobs: &[Job], stock: u64, indices: &mut RecentDecodes<5>, positions: &mut RecentDecodes<4>,
+    ) -> Option<(TransientUav, u64)> {
+        use crate::joint_gpu::{Extra, retained};
+        if stock <= PAGE || retained::mode(crate::joint::active(), false) != retained::Mode::Compact {
+            return None;
+        }
+        let mut ix = RecentDecodes { extra: Some(Extra::forecast(stock)?), ..Default::default() };
+        let mut pos = RecentDecodes { extra: Some(Extra::forecast(stock)?), ..Default::default() };
+        let plan = predict_with(jobs, stock, &mut ix, &mut pos)?;
+        page_saving(plan)?;
+        // Preserve the original pooling decision even across 16 and 32 MiB.
+        // The logical extent, never the capacity of a reused buffer, bounds writes.
+        let out = TransientUav::take_with_floor(TransientKind::Decoded, plan.bytes, stock)?;
+        // SAFETY: we still own the live allocation here.
+        let base = unsafe { out.resource().GetGPUVirtualAddress() };
+        let held = out.buffer.as_ref()?._bytes.1;
+        if !valid_extent(base, plan.bytes, held) {
+            return None;
+        }
+        let ix = ix.extra?.for_recording(base, plan.bytes)?;
+        let pos = pos.extra?.for_recording(base, plan.bytes)?;
+        // Only install after both resets succeed. No hot entries, counters
+        // or output addresses from the dry run can reach the real commands.
+        indices.extra = Some(ix);
+        positions.extra = Some(pos);
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(
+            raw_bytes = stock, requested_bytes = plan.bytes, held_bytes = held,
+            "RT compact decode allocation selected"
+        ));
+        Some((out, plan.bytes))
+    }
+
+    pub(super) fn allocate(
+        jobs: &[Job], stock: u64, _indices: &mut RecentDecodes<5>, _positions: &mut RecentDecodes<4>,
+    ) -> (Option<TransientUav>, Option<u64>) {
+        #[cfg(not(feature = "continuation"))]
+        if let Some((out, bytes)) = compact(jobs, stock, _indices, _positions) {
+            return (Some(out), Some(bytes));
+        }
         let (pack, count) = mode();
         if !pack && !count {
             return (TransientUav::take(TransientKind::Decoded, stock), None);
@@ -6332,6 +6404,58 @@ pub(crate) mod decode_pack {
                 assert!(writes.windows(2).all(|pair| pair[0] + 512 <= pair[1]));
                 assert!(writes.iter().all(|&address| address % 256 == 0 && address + 512 <= base + expected));
             }
+        }
+
+        #[cfg(not(feature = "continuation"))]
+        #[test]
+        fn compact_recording_matches_forecast_with_collisions_and_a_final_overflow_hit() {
+            use crate::joint_gpu::Extra;
+            // Six full addresses collide at every direct index. The seventh
+            // request is for A, displaced by B and absent from the hot four.
+            let src: Vec<_> = (0u64..6).map(|i| (i << 32) | 0x1000).collect();
+            let jobs = [batch(&src[..3]), batch(&src[3..]), batch(&[src[0]])];
+            let stock = 14 * 512;
+            let mut ix = RecentDecodes { extra: Some(Extra::forecast(stock).unwrap()), ..Default::default() };
+            let mut pos = RecentDecodes { extra: Some(Extra::forecast(stock).unwrap()), ..Default::default() };
+            let p = predict_with(&jobs, stock, &mut ix, &mut pos).unwrap();
+            assert_eq!((p.bytes, p.index_hits, p.position_hits), (12 * 512, 1, 1));
+            let base = 0x1_0000_1000;
+            let mut ix = RecentDecodes { extra: ix.extra.unwrap().for_recording(base, p.bytes), ..Default::default() };
+            let mut pos = RecentDecodes { extra: pos.extra.unwrap().for_recording(base, p.bytes), ..Default::default() };
+            let mut cursor = DecodeCursor { base, at: 0, packed: true };
+            let mut writes = Vec::new();
+            for &src in src.iter().chain(&src[..1]) {
+                let out = cursor.output(&mut ix, src, index_key(43, false, 4, 22, 256), 512, |v| writes.push(v));
+                if src == 0x1000 {
+                    assert_eq!(out, base);
+                }
+            }
+            assert_eq!(cursor.at, 6 * 512);
+            for &src in src.iter().chain(&src[..1]) {
+                let out = cursor.output(&mut pos, src, position_key(22, 8, 8), 512, |v| writes.push(v));
+                if src == 0x1000 {
+                    assert_eq!(out, base + 6 * 512);
+                }
+            }
+            assert_eq!(cursor.at, p.bytes);
+            assert_eq!(writes, (0..12).map(|i| base + 512 * i).collect::<Vec<_>>());
+        }
+
+        #[test]
+        fn compact_keeps_pool_and_initial_state_for_every_budget_threshold() {
+            for cap in [16 << 20, 32 << 20] {
+                let plan = Plan { raw: cap + PAGE, bytes: cap - PAGE, ..Plan::default() };
+                assert_eq!(eligible(plan), None);
+                assert_eq!(page_saving(plan), Some(2 * PAGE));
+                for budget in [0, 16 << 20, 32 << 20, 64 << 20] {
+                    assert_eq!(
+                        poolable_request(plan.bytes, plan.raw, budget),
+                        poolable_request(plan.raw, 0, budget),
+                    );
+                }
+            }
+            let p = Plan { raw: PAGE, bytes: PAGE - 256, ..Plan::default() };
+            assert_eq!(page_saving(p), None);
         }
 
         #[test]
@@ -6622,9 +6746,11 @@ fn record_jobs(
         .sum();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
+    let mut indices = RecentDecodes::default();
+    let mut positions = RecentDecodes::default();
     #[cfg(feature = "compiler-trials")]
     let (allocation, packed_len) = if decoded > 0 {
-        decode_pack::allocate(&jobs, decoded)
+        decode_pack::allocate(&jobs, decoded, &mut indices, &mut positions)
     } else {
         (None, None)
     };
@@ -6644,7 +6770,6 @@ fn record_jobs(
             #[cfg(feature = "compiler-trials")]
             packed: packed_len.is_some(),
         };
-        let mut indices = RecentDecodes::default();
         #[cfg(feature = "compiler-trials")]
         let joint_active = crate::joint::active();
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
@@ -6656,7 +6781,7 @@ fn record_jobs(
             indices.extra = crate::joint_gpu::Extra::new(base, decoded, cursor.packed);
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        if !joint_active {
+        if !joint_active && indices.extra.is_none() {
             indices.extra = reuse_mode.cache(base, decoded, cursor.packed);
         }
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
@@ -6700,13 +6825,12 @@ fn record_jobs(
         }
         #[cfg(feature = "compiler-trials")]
         let mut position_roots = crate::joint_gpu::Roots::<4>::new(joint_active);
-        let mut positions = RecentDecodes::default();
         #[cfg(feature = "compiler-trials")]
         if joint_active {
             positions.extra = crate::joint_gpu::Extra::new(base, decoded, cursor.packed);
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        if !joint_active {
+        if !joint_active && positions.extra.is_none() {
             positions.extra = reuse_mode.cache(base, decoded, cursor.packed);
         }
         for job in &mut jobs {

@@ -471,15 +471,18 @@ impl Pair {
 #[cfg(not(feature = "continuation"))]
 pub(crate) mod retained;
 
-// Secondary victims of the four hot entries. Only the actual, unpacked
-// recording owns this cache. Never created for simulation, packing or refit
-// across recordings. The hash is advisory; compare the complete key.
+// Secondary victims of the four hot entries. Ordinary and joint recordings
+// use only the raw layout. The separate compact trial reserves its tables
+// before prediction and resets them before this call records. Never retain
+// results across calls. Only the full key can establish a hit.
 pub(crate) struct Extra<const N: usize> {
     base: u64,
     end: u64,
     slots: [Option<(u64, [u32; N], u64)>; 16],
     #[cfg(not(feature = "continuation"))]
     table: Option<retained::Table<N>>,
+    #[cfg(not(feature = "continuation"))]
+    layout: retained::Layout,
     hits: u64,
     bytes: u64,
 }
@@ -501,6 +504,8 @@ impl<const N: usize> Extra<N> {
             slots: [None; 16],
             #[cfg(not(feature = "continuation"))]
             table: None,
+            #[cfg(not(feature = "continuation"))]
+            layout: retained::Layout::Raw,
             hits: 0,
             bytes: 0,
         })
@@ -562,11 +567,17 @@ impl<const N: usize> Extra<N> {
             return None;
         }
         let len = Self::extent(source, words)?;
-        if output.checked_add(len)? > next || next.checked_add(len)? > self.end {
+        // Raw hits leave a complete hole. A packed hit consumes no
+        // reservation, even at the exact end of the logical allocation.
+        #[cfg(feature = "continuation")]
+        let raw = true;
+        #[cfg(not(feature = "continuation"))]
+        let raw = self.layout == retained::Layout::Raw;
+        if output.checked_add(len)? > next || (if raw { next.checked_add(len)? } else { next }) > self.end {
             return None;
         }
         #[cfg(not(feature = "continuation"))]
-        if recovered {
+        if recovered && !self.forecasting() {
             retained::recovered();
         } else if let Some(table) = &mut self.table {
             table.resume();

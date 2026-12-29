@@ -1,4 +1,4 @@
-//! Development-only extension for a single unpacked decoder recording.
+//! Development-only extension for a single decoder recording.
 //! The original direct slots stay authoritative. A collision can preserve
 //! the displaced result in a separate, bounded table. Never persist addresses.
 
@@ -16,6 +16,7 @@ pub(crate) enum Mode {
     Direct,
     Spill,
     Adaptive,
+    Compact,
 }
 
 fn select(
@@ -25,6 +26,7 @@ fn select(
         (Some("direct"), Some("hardware"), Some("1"), false, true) => Mode::Direct,
         (Some("spill"), Some("hardware"), Some("1"), false, true) => Mode::Spill,
         (Some("adaptive"), Some("hardware"), Some("1"), false, true) => Mode::Adaptive,
+        (Some("compact"), Some("hardware"), Some("1"), false, true) => Mode::Compact,
         _ => Mode::Off,
     }
 }
@@ -56,10 +58,66 @@ impl Mode {
             return None;
         }
         let mut cache = Extra::new(base, bytes, packed)?;
-        if matches!(self, Self::Spill | Self::Adaptive) {
+        if matches!(self, Self::Spill | Self::Adaptive | Self::Compact) {
             cache.table = Some(Table::new(self == Self::Adaptive));
         }
         Some(cache)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Layout {
+    Raw,
+    Forecast,
+    Packed,
+}
+
+impl<const N: usize> Extra<N> {
+    // Reserve both tables before the dry run. No retry, resize or lazy
+    // admission is permitted after choosing the smaller GPU allocation.
+    pub(crate) fn forecast(stock: u64) -> Option<Self> {
+        if !matches!(N, 4 | 5) || stock == 0 || stock & 255 != 0 {
+            return None;
+        }
+        let mut table = Table::new(false);
+        table.entries.try_reserve_exact(SLOTS).ok()?;
+        table.entries.resize(SLOTS, None);
+        Some(Self {
+            base: 0,
+            end: stock,
+            slots: [None; 16],
+            table: Some(table),
+            layout: Layout::Forecast,
+            hits: 0,
+            bytes: 0,
+        })
+    }
+
+    pub(crate) fn forecasting(&self) -> bool {
+        self.layout == Layout::Forecast
+    }
+
+    pub(crate) fn for_recording(mut self, base: u64, bytes: u64) -> Option<Self> {
+        if !self.forecasting() || base == 0 || bytes == 0 || bytes > self.end || (base | bytes) & 255 != 0 {
+            return None;
+        }
+        let table = self.table.as_mut()?;
+        if table.entries.len() != SLOTS || table.failed || table.adaptive {
+            return None;
+        }
+        table.entries.fill(None);
+        table.resume();
+        self.slots.fill(None);
+        self.hits = 0;
+        self.bytes = 0;
+        self.base = base;
+        self.end = base.checked_add(bytes)?;
+        self.layout = Layout::Packed;
+        Some(self)
+    }
+
+    pub(crate) fn recording_end(&self) -> Option<u64> {
+        (self.layout == Layout::Packed).then_some(self.end)
     }
 }
 
@@ -148,7 +206,7 @@ mod tests {
 
     #[test]
     fn explicit_native_development_only() {
-        for (name, policy) in [("direct", Mode::Direct), ("spill", Mode::Spill), ("adaptive", Mode::Adaptive)] {
+        for (name, policy) in [("direct", Mode::Direct), ("spill", Mode::Spill), ("adaptive", Mode::Adaptive), ("compact", Mode::Compact)] {
             assert_eq!(select(Some(name), Some("hardware"), Some("1"), false, true), policy);
             assert_eq!(select(Some(name), Some("hardware"), Some("1"), true, true), Mode::Off);
             assert_eq!(select(Some(name), Some("hardware"), Some("1"), false, false), Mode::Off);
@@ -185,6 +243,52 @@ mod tests {
         assert_eq!((x.hits, x.bytes), (2, 2048));
         let fresh = Mode::Spill.cache::<4>(256, 8192, false).unwrap();
         assert!(fresh.table.unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn compact_reset_preserves_storage_but_drops_every_prediction() {
+        let mut x = Extra::forecast(8192).unwrap();
+        let words = [65, 16, 8, 0];
+        let src = 0x1000;
+        let other = src | (1 << 32);
+        x.keep((src, words, 0));
+        x.keep((other, words, 1024));
+        assert_eq!(x.find(src, words, 2048), Some(0));
+        assert!(x.forecasting());
+        let ptr = x.table.as_ref().unwrap().entries.as_ptr();
+        let mut replay = x.for_recording(4096, 2048).unwrap();
+        assert_eq!(replay.recording_end(), Some(6144));
+        assert_eq!(replay.table.as_ref().unwrap().entries.as_ptr(), ptr);
+        assert!(replay.slots.iter().all(Option::is_none));
+        assert!(replay.table.as_ref().unwrap().entries.iter().all(Option::is_none));
+        assert_eq!((replay.hits, replay.bytes), (0, 0));
+        assert!(replay.find(src, words, 6144).is_none());
+        replay.keep((src, words, 4096));
+        replay.keep((other, words, 5120));
+        // A terminal hit is legal, a further write or later cursor is not.
+        assert_eq!(replay.find(src, words, 6144), Some(4096));
+        assert_eq!(replay.find(other, words, 6144), Some(5120));
+        assert!(replay.find(src, words, 6400).is_none());
+        assert!(replay.find(src, words, 4608).is_none());
+        assert!(replay.for_recording(8192, 2048).is_none());
+    }
+
+    #[test]
+    fn compact_refuses_a_lost_table_or_an_unusable_reservation() {
+        for (base, bytes) in [(0, 4096), (1, 4096), (256, 0), (256, 4097), (256, 8448), (u64::MAX - 255, 4096)] {
+            assert!(Extra::<5>::forecast(8192).unwrap().for_recording(base, bytes).is_none());
+        }
+        for kind in 0..4 {
+            let mut c = Extra::<5>::forecast(8192).unwrap();
+            match kind {
+                0 => c.table = None,
+                1 => c.table.as_mut().unwrap().failed = true,
+                2 => c.table.as_mut().unwrap().entries.clear(),
+                _ => c.table.as_mut().unwrap().adaptive = true,
+            }
+            assert!(c.for_recording(256, 4096).is_none());
+        }
+        assert!(Extra::<5>::new(256, 8192, false).unwrap().for_recording(256, 4096).is_none());
     }
 
     #[test]

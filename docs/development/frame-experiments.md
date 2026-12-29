@@ -14,8 +14,17 @@ Use the `compiler-trials` feature without `continuation`, native Windows, `LARP_
 | `direct` | Use the original 16 direct slots after the four recent entries. Keep root writes unchanged. |
 | `spill` | Keep the direct slots. On a conflicting eviction lazily reserve up to 64 overflow entries per decoder. |
 | `adaptive` | Also pause the overflow lookups and inserts for 128 primary misses after 96 consecutive overflow misses. A validated direct hit resumes immediately. |
+| `compact` | Predict a tighter GPU allocation with the spill table and reuse its reserved storage during actual recording. See below. |
 
-A simple hash replacement lost some direct hits in synthetic comparisons. The overflow design keeps the original direct slot on every eviction. A different hash chooses one backup candidate. Both paths check the complete key and the extent of the prior output and current reservation before use. A failed allocation leaves the direct path working. Storage belongs to this call and decoder only. No data is carried into a refit or another list. Every request advances the original raw cursor, even on hits. The output allocation, packing forecast, GPU barriers, root writes on dispatch, geometry, shaders and ray-tracing quality are unchanged. This aims to reduce redundant GPU dispatches. It does not reduce the raw buffer allocation.
+A simple hash replacement lost some direct hits in synthetic comparisons. The overflow design keeps the original direct slot on every eviction. A different hash chooses one backup candidate. Both paths check the complete key and the extent of the prior output and current reservation before use. A failed allocation leaves the direct path working. Storage belongs to this call and decoder only. No data is carried into a refit or another list. In the direct, spill and adaptive comparisons every request advances the original raw cursor, even on hits. GPU barriers, root writes on dispatch, geometry, shaders and ray-tracing quality remain unchanged.
+
+### Compact decoded storage
+
+The compact comparison uses the same collision recovery as spill. It makes one additional pass over the validated geometry before allocation and only requests fewer bytes if that saves at least one 64 KiB page. Both overflow tables are reserved before prediction. The same storage is cleared in place before recording. Keys include the full source address and all root words. A hit at the end of the compact range consumes no more bytes. Every dispatched write is checked against the predicted logical extent, including when an oversized spare is available.
+
+The original raw request determines eligibility for pooling and the initial D3D12 resource state, including the 16 and 32 MiB thresholds. The smaller actual request governs capacity and accounting. Failed preparation, an unsuitable buffer or a lost table falls back to the raw allocation before recording. The first successful selection logs the raw, requested and held sizes. Only the held size reflects the actual backing, and a single allocation cannot establish a reduction in peak VRAM.
+
+Run `cargo test --locked -p larp-gpu --lib --features compiler-trials compact`. Test storage loss, an invalid extent, more than four interleaved views, matching addresses with changed root words, and a final reuse after all reserved output has been written. Compare spill and compact on the same GPU, then repeat under the same low-memory conditions. Inspect peak local and shared memory, CPU recording cost and allocation retries. A full preparation and a warm restart are separate checks.
 
 ### Checks
 

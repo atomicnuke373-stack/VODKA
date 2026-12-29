@@ -1568,7 +1568,7 @@ mod tests {
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
                 for value in [
                     "0", "1", "rank", "bound", "join", "rescue", "observe", "borrow", "native",
-                    "direct", "spill", "adaptive", "index", "groups", "both", "entries", "spares",
+                    "direct", "spill", "adaptive", "compact", "index", "groups", "both", "entries", "spares",
                     "tile", "format",
                 ] {
                     let mut changed = base.clone();
