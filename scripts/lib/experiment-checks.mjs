@@ -209,6 +209,23 @@ const nodeSuites = [
     ]],
 ];
 
+const prebuildBase = names("rt::prebuild::tests", [
+    "every_triangle_field_and_descriptor_order_matter",
+    "top_level_uses_count_and_instance_presence_only_for_addresses",
+    "unsupported_or_mismatched_shapes_always_call_the_driver",
+    "refit_compaction_and_rehydration_share_only_effective_inputs",
+    "devices_are_independent_and_failure_cannot_seed_or_serve_a_hit",
+    "forced_collisions_compare_the_complete_slice",
+    "clock_is_bounded_and_gives_recent_hits_a_second_chance",
+    "racing_misses_recheck_before_publishing",
+    "reentrant_disagreement_disables_even_other_keys",
+]);
+const prebuildTrial = names("rt::prebuild::deferred::tests", [
+    "require_a_supported_pending_triangle_job",
+    "projected_keys_and_refit_signatures_match_full_copies",
+    "title_hits_skip_copies_but_bypasses_keep_adjusted_inputs",
+]);
+
 const warp = [
     ["Indirect geometry", "rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues",
         "WARP decoder dispatch verified for 208 direct and 80 indirect outputs"],
@@ -255,6 +272,13 @@ export function plan() {
             "totals_hold_concurrent_updates_and_are_never_drained",
             "every_field_has_a_unique_stable_integer_slot",
         ])),
+        suite("Prebuild control", gpu, "continuation", prebuildBase),
+        suite("Deferred sizing", gpu, "compiler-trials", [...prebuildBase, ...prebuildTrial]),
+        suite("Deferred diagnostic sampling", gpu, "compiler-trials,diagnostics", [
+            ...prebuildBase, ...prebuildTrial,
+            "rt::prebuild::tests::sampled_hit_returns_direct_value_and_disables_on_mismatch",
+            "rt::prebuild::deferred::tests::sampled_projected_disagreement_disables_the_same_device_cache",
+        ]),
         ...warp.map(([title, name, marker]) => suite(title, gpu, "compiler-trials", [name], marker)),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {

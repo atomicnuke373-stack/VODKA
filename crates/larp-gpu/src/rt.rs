@@ -4960,16 +4960,16 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     Some(job)
 }
 
-/// The host's sizes of `job` built in full (an update's scratch beside them), into
-/// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
-/// build sets later (transforms, decoded indices and positions, the instances) present.
-fn size_job(ready: &Ready, job: &mut Job) {
-    let stand_in = ready.empty_gpu;
+type SizingGeometry = smallvec::SmallVec<[D3D12_RAYTRACING_GEOMETRY_DESC; 4]>;
+
+fn sizing_geometries<'a>(
+    job: &'a Job, stand_in: u64, adjusted: &'a mut SizingGeometry,
+) -> &'a [D3D12_RAYTRACING_GEOMETRY_DESC] {
+    debug_assert!(adjusted.is_empty());
     // The driver consumes this slice synchronously. Ordinary geometry
     // already has its final addresses. Only patch a private copy when a
     // later pass supplies a transform or decoded buffer.
-    let mut adjusted = smallvec::SmallVec::<[D3D12_RAYTRACING_GEOMETRY_DESC; 4]>::new();
-    let geometries = if job.transforms.is_empty() && job.decodes.is_empty() && job.positions.is_empty() {
+    if job.transforms.is_empty() && job.decodes.is_empty() && job.positions.is_empty() {
         job.geometries.as_slice()
     } else {
         adjusted.extend_from_slice(&job.geometries);
@@ -4983,13 +4983,30 @@ fn size_job(ready: &Ready, job: &mut Job) {
             adjusted[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
         }
         adjusted.as_slice()
-    };
+    }
+}
+
+/// The host's sizes of `job` built in full (an update's scratch beside them), into
+/// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
+/// build sets later (transforms, decoded indices and positions, the instances) present.
+fn size_job(ready: &Ready, job: &mut Job) {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if let Some((info, signature)) = prebuild::deferred::try_job(ready, job) {
+        job.geom_sig = signature;
+        job.info = info;
+        return;
+    }
+    let stand_in = ready.empty_gpu;
+    let mut adjusted = SizingGeometry::new();
+    let geometries = sizing_geometries(job, stand_in, &mut adjusted);
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
     // Recording fills in GPU addresses but preserves the presence of each
     // transform. Only presence, never the stand-in address, enters the hash.
-    job.geom_sig = geom_signature(job.top, job.count, geometries);
+    let signature = geom_signature(job.top, job.count, geometries);
     let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, geometries, instances);
-    job.info = prebuild::query_prebuild(ready, &inputs, geometries, prebuild::Site::Job);
+    let info = prebuild::query_prebuild(ready, &inputs, geometries, prebuild::Site::Job);
+    job.geom_sig = signature;
+    job.info = info;
 }
 
 thread_local! {
@@ -10190,13 +10207,19 @@ fn update_compatible(existing: (bool, bool, u32, u64), top: bool, flags: u32, ge
 /// Stable signature of an RT structure's geometry/instance layout for validating in-place
 /// `PERFORM_UPDATE` compatibility (larp #5464).
 fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> u64 {
+    geom_signature_with(top, count, geometries, |_| false)
+}
+
+fn geom_signature_with(
+    top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC], pending_transform: impl Fn(usize) -> bool,
+) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     top.hash(&mut h);
     count.hash(&mut h);
     if !top {
         geometries.len().hash(&mut h);
-        for d in geometries {
+        for (index, d) in geometries.iter().enumerate() {
             d.Type.0.hash(&mut h);
             d.Flags.0.hash(&mut h);
             if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
@@ -10206,7 +10229,7 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
                 t.VertexCount.hash(&mut h);
                 t.IndexFormat.0.hash(&mut h);
                 t.IndexCount.hash(&mut h);
-                (t.Transform3x4 != 0).hash(&mut h);
+                (t.Transform3x4 != 0 || pending_transform(index)).hash(&mut h);
             } else if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
                 // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS`.
                 let a = unsafe { d.Anonymous.AABBs };

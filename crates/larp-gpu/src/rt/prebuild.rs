@@ -17,6 +17,9 @@ type Key = SmallVec<[u64; 10]>;
 const CAPACITY: usize = 4096;
 const MAX_TRIANGLES: usize = 32;
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(super) mod deferred;
+
 pub(super) enum Site {
     Title,
     Job,
@@ -29,6 +32,10 @@ fn pair(low: u32, high: u32) -> u64 {
 }
 
 fn shape(inputs: &Inputs, geometries: &[Geometry]) -> Option<Key> {
+    shape_with(inputs, geometries, |_| 0)
+}
+
+fn shape_with(inputs: &Inputs, geometries: &[Geometry], pending: impl Fn(usize) -> u32) -> Option<Key> {
     if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY {
         return None;
     }
@@ -44,20 +51,21 @@ fn shape(inputs: &Inputs, geometries: &[Geometry]) -> Option<Key> {
             if geometries.len() == inputs.NumDescs as usize
                 && geometries.len() <= MAX_TRIANGLES =>
         {
-            // SAFETY: array layout selects pGeometryDescs. Only key the slice
-            // actually passed to the driver, without storing its pointer.
+            // SAFETY: array layout selects pGeometryDescs. Only accept the
+            // supplied slice. A private projection adds address presence
+            // before materializing the same inputs on demand.
             if unsafe { inputs.Anonymous.pGeometryDescs } != geometries.as_ptr() {
                 return None;
             }
             key.push(u64::from(inputs.NumDescs));
             key.reserve(4 * geometries.len());
-            for g in geometries {
+            for (index, g) in geometries.iter().enumerate() {
                 if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
                     return None;
                 }
                 // SAFETY: checked the active geometry union member above.
                 let t = unsafe { g.Anonymous.Triangles };
-                let presence = u32::from(t.Transform3x4 != 0)
+                let presence = pending(index) | u32::from(t.Transform3x4 != 0)
                     | (u32::from(t.IndexBuffer != 0) << 1)
                     | (u32::from(t.VertexBuffer.StartAddress != 0) << 2);
                 key.extend_from_slice(&[
@@ -113,19 +121,29 @@ pub(super) struct Memo {
     // None permanently disables reuse on this device after a discrepancy.
     cache: Mutex<Option<Clock>>,
     stats: [Stats; 4],
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    defer: bool,
 }
 
 impl Memo {
     pub(super) fn configured() -> Option<Box<Self>> {
-        std::env::var_os("LARP_RT_PREBUILD_MEMO")
-            .is_some_and(|v| v == "1")
-            .then(|| Box::new(Self::new()))
+        let value = std::env::var_os("LARP_RT_PREBUILD_MEMO")?;
+        if value == "1" {
+            return Some(Box::new(Self::new()));
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if value == "defer" && deferred::allowed() {
+            return Some(Box::new(Self { defer: true, ..Self::new() }));
+        }
+        None
     }
 
     fn new() -> Self {
         Self {
             cache: Mutex::new(Some(Clock::default())),
             stats: Default::default(),
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            defer: false,
         }
     }
 
@@ -137,9 +155,20 @@ impl Memo {
         healthy: impl Fn() -> bool,
         driver: impl FnOnce() -> Info,
     ) -> Info {
+        self.query_with(inputs, site, || shape(inputs, geometries), healthy, |timer| timer.time(driver))
+    }
+
+    fn query_with(
+        &self,
+        inputs: &Inputs,
+        site: Site,
+        encode: impl FnOnce() -> Option<Key>,
+        healthy: impl Fn() -> bool,
+        driver: impl FnOnce(&Counter) -> Info,
+    ) -> Info {
         let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         let stats = &self.stats[site as usize * 2 + usize::from(top)];
-        let direct = || stats.driver_ns.time(driver);
+        let direct = || driver(&stats.driver_ns);
         let lock = || {
             stats
                 .lock_ns
@@ -147,7 +176,7 @@ impl Memo {
         };
         let Some(key) = stats
             .key_ns
-            .time(|| shape(inputs, geometries))
+            .time(encode)
             .filter(|_| healthy())
         else {
             stats.bypasses.add(1);
@@ -207,6 +236,8 @@ impl Memo {
                 .iter()
                 .zip(["title BLAS", "title TLAS", "job BLAS", "job TLAS"])
         {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            stats.deferred.report(site);
             let hits = stats.hits.0.load(Relaxed);
             let misses = stats.misses.0.load(Relaxed);
             let bypasses = stats.bypasses.0.load(Relaxed);
@@ -258,6 +289,8 @@ struct Stats {
     key_ns: Counter,
     lock_ns: Counter,
     driver_ns: Counter,
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    deferred: deferred::Totals,
 }
 
 impl Stats {
