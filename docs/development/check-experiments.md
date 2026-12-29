@@ -43,10 +43,11 @@ The first command only prints the plan and works on other platforms. The second 
 | Translator queue | 10 continuation controls and 16 tests in each trial build |
 | Fed snapshot planning | Five continuation controls and 12 tests in each trial build |
 | Triangle copies | Nine tests in each trial build |
+| Submission boundaries | 12 continuation controls and 19 tests in each trial build |
 | WARP | Twenty separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1084 Rust test executions including repeated controls, 51 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1134 Rust test executions including repeated controls, 51 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -165,6 +166,8 @@ Compare the [ray tracing instance lookup](frame-experiments.md#searching-the-ray
 
 Check [texture choices](frame-experiments.md#checking-texture-choices) in matched Play diagnostics. Require a final `end` with `textureGuard` equal to `unchanged` and coverage in both arms before a full-detail comparison. Mark any missing, rejected or simulated result inconclusive. Keep image, motion and timing reviews separate.
 
+Verify [submission boundaries](frame-experiments.md#finding-safe-submission-boundaries) in a separate diagnostic run before any timing comparison. Reject order violations, unmatched lists, missed dependencies or a comparison mismatch. Compare planning time and actual overlap with the same queue depth gate and group count.
+
 Compare [translator queue lookup and ranking](frame-experiments.md#finding-pending-work-on-the-cpu) with the same worker limits and other trial settings. Keep list submission order and worker admission unchanged. Confirm the diagnostic counts before testing with diagnostics off.
 
 Check the [fed snapshot shader](frame-experiments.md#fed-snapshot-shader) on its ordinary path first. Keep the rest of the group fixed when adding each of the vector, pair, quad, balanced and trimmed schedules. Verify the actual dispatch and the unchanged fallback for odd byte counts.
@@ -177,7 +180,7 @@ Repeat the same group with the [promoted constant experiment](frame-experiments.
 
 Build one private `compiler-trials` binary without `continuation` and record its digest. Use exactly this binary for both arms with isolated saves and settings. Start each arm in a fresh process on the same adapter. For both arms use hardware RT, all original shadows and graphics, native 3440 × 1440, no mods, no upscaling and no frame generation. Verify the internal render resolution and output mode. Use `LARP_RT=hardware` and `LARP_NO_MODS=1` in both arms. Leave joint, packing, tracing, counter collection and observation switches unset.
 
-For the control, leave every switch below unset. For the first combined comparison use all twenty-four values. These values define an unscored starting configuration. For a second comparison keep the twenty-four values fixed and vary the existing [first-use handoff](frame-experiments.md#first-use-of-unrelated-pipelines) between `1`, `wide` and `spread`. Retain the winning combination only after the complete comparison with its matched control. Never disable the first-use lock.
+For the control, leave every switch below unset. For the first combined comparison use all twenty-five values. These values define an unscored starting configuration. For a second comparison keep the twenty-five values fixed and vary the existing [first-use handoff](frame-experiments.md#first-use-of-unrelated-pipelines) between `1`, `wide` and `spread`. Retain the winning combination only after the complete comparison with its matched control. Never disable the first-use lock.
 
 | Switch | Combined value | Compare if this factor regresses |
 | --- | --- | --- |
@@ -194,6 +197,7 @@ For the control, leave every switch below unset. For the first combined comparis
 | `LARP_HEAP_SCATTER_GROUP` | `mixed` | `vector`, `uniform`, `bucket`, `split`, `fill`, `bands` with scatter on |
 | `LARP_SNAPSHOT_MERGE` | `combined` | `lazy`, `bounded`, `stream` and separate `check` with protected scans |
 | `LARP_SNAPSHOT_SCAN` | `slots` | `fenced` control and separate `check` |
+| `LARP_SEND_AS_PREPARED_SEARCH` | `skip` | `guarded` and separate `check` in diagnostics |
 | `LARP_SNAPSHOT_RETURN` | `combined` | `borrow`, `join`, `stream` and separate `check` |
 | `LARP_SNAPSHOT_RANGES` | `bounds` | `inline` and separate `check` |
 | `LARP_RT_INSTANCE_TABLE` | `guarded` | `adaptive`, `combined`, `recent`, `arrays` |
@@ -214,4 +218,4 @@ For the control, leave every switch below unset. For the first combined comparis
 
 Check [triangle copy work](frame-experiments.md#paired-triangle-copies) separately. Selecting the shader alone does not establish that a paired dispatch ran.
 
-The twenty-four development switches affect runtime behavior only. Keep the same prepared programs and driver for warm comparisons. A separate executable can change startup identity. Never reuse evidence from a different build as if it tested this one.
+The twenty-five development switches affect runtime behavior only. Keep the same prepared programs and driver for warm comparisons. A separate executable can change startup identity. Never reuse evidence from a different build as if it tested this one.

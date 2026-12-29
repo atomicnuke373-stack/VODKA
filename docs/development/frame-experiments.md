@@ -114,6 +114,25 @@ An in-memory translation of the helper's indexing and memory operations checked 
 
 Run the [Windows checks](check-experiments.md) including both WARP variants. Each requires the original shader and all five alternatives to compile and execute on direct and compute queues. Compare all payload, padding and guard words of 103 slots per path. Require the exact completion line. Test the production prelude's list replay and cross-queue barriers separately on hardware. Require `vector fed snapshots recorded` with the selected mode in a separate diagnostic run before timing. Check registration of any fallback, CPU recording time, GPU duration, slow-frame tails, geometry, lighting and motion. Leave the ordinary path selected pending repeatable measurements and visual review.
 
+## Finding safe submission boundaries
+
+The CPU prepares lists in order. Sending a closed prefix early allows the GPU to start while the CPU prepares the remainder. The usual planner tries up to four rejected boundaries, even when the same later dependency blocks every one of them.
+
+Set `LARP_SEND_AS_PREPARED_SEARCH` in an independent native Windows trial with hardware RT and no mods. Keep the existing preparation mode, minimum weight, number of groups and queue depth gate fixed in both arms. The existing off mode still bypasses planning. With `LARP_SEND_AS_PREPARED=report`, the whole call remains one submission.
+
+| Choice | Behavior |
+| --- | --- |
+| Unset | Original search |
+| `skip` | Count each proven rejection against the same four positions. Require the original group boundaries. |
+| `guarded` | Reuse saved attempts to look farther. Allow at most four actual rejections. Recheck every additional candidate against the entire prefix. |
+| `check` | In diagnostics compare both searches against the original. Send the original groups. |
+
+A setup sync or unknown write must stay in the first group. A later list that reads the prefix's writes or overwrites a prefix read remains a blocker until it joins the prefix. Per-copy ranges retain their owners. Only skip through the list causing the conflict. Fold all intervening reads and writes before the next test. Preserve the same-copy refresh exception, duplicate list refusal, ordering locks and texture readback veto. The final readback check runs once for a proposed split. A veto still sends the entire batch under the planning lock.
+
+Keep the original four-position budget if any list has an outstanding close-time fill, a readback object or recorded GPU write ranges. An additional split requires both the new group and the remaining suffix to contain at least one eighth of total preparation weight and one quarter of the minimum batch weight. These weights estimate preparation demand. They cannot predict GPU duration.
+
+Compare two and three groups separately. Start with checking and reporting. Confirm the number of actual early sends and the distribution of planning time, later waits, queue idle intervals, total submissions, average frame time and slow frames. The reported lead before the last send is an upper bound on overlap. Reject any order violation, dependency warning, unmatched list, submission boundary mismatch, late readback or changed frame. Inspect exposure, particles and streaming during motion. Repeat a warm start separately. This trial changes runtime scheduling only. It leaves shader translation, replacements and PSO keys intact.
+
 ## Command-list close queue
 
 [ENG-0004](../engineering/lessons.md#eng-0004--2026-12-16--v077-opt-in-ab-screen) recorded a slower streaming tail and lower mean frame rate with the older asynchronous close experiment. Check activation first. On this revision the recording worker usually closes the list. An asynchronous close needs eligible work parked for submission. A setting alone cannot prove the prior workload used the same path.

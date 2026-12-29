@@ -15,6 +15,9 @@
 //! `LARP_SEND_AS_PREPARED_MAX_INFLIGHT` keeps batches whole at two outstanding
 //! queue signals by default. Zero restores depth-independent planning.
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod search;
+
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Mutex, OnceLock};
@@ -72,6 +75,8 @@ fn mode() -> u8 {
             _ => LIVE,
         };
         if m != OFF {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let _ = search::requested();
             FIRST_FRAME.store(crate::frame::current(), Relaxed);
             tracing::info!(
                 mode = name(m),
@@ -191,6 +196,9 @@ struct Summary {
     weight: u64,
     /// A step that may write title memory anywhere.
     run: bool,
+    // Extra boundaries need unambiguous submission-time inputs.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    restricted: bool,
     /// What its steps read: (copy for a refresh, else 0; from; to; kind).
     reads: Vec<(usize, usize, usize, u8)>,
     /// What it writes for later preparation to see: shaders' declared
@@ -218,6 +226,10 @@ fn summarize(
     use super::Step;
     for h in hosts {
         let d = h.deferred();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        {
+            s.restricted |= !d.at_close.is_empty() || !d.readbacks.is_empty() || !d.gpu_writes.is_empty();
+        }
         // HostList::wrote would lock again and clone every host texture.
         textures.extend(d.wrote.keys().copied());
         s.weight += 1;
@@ -372,6 +384,10 @@ impl PlanScratch {
                 + s.title_writes.capacity() * size_of::<(usize, usize)>();
             s.weight = 0;
             s.run = false;
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            {
+                s.restricted = false;
+            }
             s.reads.clear();
             s.writes.clear();
             s.title_writes.clear();
@@ -463,9 +479,11 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
     }
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
-    let cuts = cut_bounds_with(sums, parts(), threshold, || {
-        crate::copyback::buffers::will_copy(&textures)
-    });
+    let will_copy = || crate::copyback::buffers::will_copy(&textures);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let cuts = search::plan(search::requested(), sums, parts(), threshold, will_copy);
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    let cuts = cut_bounds_with(sums, parts(), threshold, will_copy);
     Plan {
         cuts,
         hosts: counts,
@@ -983,6 +1001,8 @@ mod tests {
         scratch.summaries.push(Summary {
             weight: 1024,
             run: true,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            restricted: true,
             reads: vec![(0, 1, 2, K_FILL)],
             writes: vec![(0, 2, 3)],
             title_writes: vec![(3, 4)],
@@ -996,6 +1016,8 @@ mod tests {
         assert!(scratch.seen.insert(list));
         let s = &scratch.summaries[0];
         assert!(!s.run && s.weight == 0);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        assert!(!s.restricted);
         assert!(s.reads.is_empty() && s.writes.is_empty() && s.title_writes.is_empty());
         assert!(s.reads.capacity() > 0);
     }

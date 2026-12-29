@@ -801,6 +801,34 @@ const pairChecks = [
 ];
 const geometryMarker = "WARP geometry inputs verified with 93 guarded dispatches including paired triangle copies";
 const geometryTest = "rt::meshlet_bounds_tests::warp_checks_geometry_inputs";
+const boundaryBase = [
+    "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
+    ...names("host::sendprep::tests", [
+        "adaptive_gate_skips_split_when_gpu_queue_saturated",
+        "shallow_queue_still_splits_long_preparation_at_closed_boundaries",
+        "adaptive_gate_handles_legacy_mode_and_racing_completion",
+        "only_heavy_batches_are_split_at_title_list_boundaries",
+        "readback_cancels_every_cut_but_only_checks_splittable_calls",
+        "readback_veto_retains_the_submission_instead_of_returning_it_to_the_caller",
+        "delayed_cut_consumes_all_targets_already_reached",
+        "duplicate_title_lists_keep_their_single_submission",
+        "planner_reuses_storage_without_carrying_lists_or_flight_ranges",
+        "prefix_reads_cover_later_title_writes_and_can_stop_after_the_last_writer",
+        "rejects_a_cut_with_a_dependency_in_either_direction",
+    ]),
+];
+const boundaryChecks = [
+    ...boundaryBase,
+    ...names("host::sendprep::search::tests", [
+        "search_modes_need_eligible_builds_and_exact_values",
+        "distant_sync_spends_one_search_and_preserves_the_four_boundary_limit",
+        "a_new_write_inside_the_skipped_span_blocks_the_next_cut",
+        "refresh_excludes_only_its_own_copy_and_observes_half_open_intervals",
+        "short_tails_and_untracked_sources_keep_the_original_boundary_set",
+        "readback_is_queried_once_after_the_selected_plan_and_can_veto_every_split",
+        "mixed_dependencies_keep_the_control_and_every_added_boundary_is_closed",
+    ]),
+];
 const warp = [
     ["Indirect geometry", "rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues",
         "WARP decoder dispatch verified for 992 direct and 352 indirect outputs"],
@@ -933,6 +961,9 @@ export function plan() {
         suite("Triangle copies", gpu, "compiler-trials", pairChecks),
         suite("Triangle copy diagnostics", gpu, "compiler-trials,diagnostics", pairChecks),
         suite("Geometry readback diagnostics", gpu, "compiler-trials,diagnostics", [geometryTest], geometryMarker),
+        suite("Submission boundaries control", gpu, "continuation", boundaryBase),
+        suite("Submission boundaries", gpu, "compiler-trials", boundaryChecks),
+        suite("Submission boundary diagnostics", gpu, "compiler-trials,diagnostics", boundaryChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
