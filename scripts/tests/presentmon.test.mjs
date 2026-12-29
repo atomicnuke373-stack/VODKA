@@ -109,3 +109,49 @@ test("same interval on either side of 60 Hz is visible without display inference
     assert.equal(safe.late.cpuWait, null);
     assert.equal(safe.late.gpuWait, null);
 });
+
+test("isolated hitches and a steady deficit need different repairs", () => {
+    const steady = report(capture(Array(100).fill([20, 10, 9, 1]))).budgetScenarios;
+    assert.equal(steady.fps45.minimumFramesReducedToBudget, 0);
+    assert.equal(steady.fps45.requiredMeanReductionMs, 0);
+    assert.equal(steady.fps60.requiredMeanReductionMs, 3.333333);
+    assert.equal(steady.fps60.requiredTimeReductionPercent, 16.6667);
+    assert.equal(steady.fps60.minimumFramesReducedToBudget, 100);
+    assert.equal(steady.fps60.slowestOnePercentToBudget.remainingMsPerFrame, 3.3);
+    assert.equal(steady.fps60.hitches50MsToBudget.stillShortAtReportedPrecision, true);
+    const single = report(capture([...Array(99).fill([15, 6, 2, 2]), [200, 4, 9, 3]])).budgetScenarios.fps60;
+    assert.equal(single.minimumFramesReducedToBudget, 1);
+    assert.equal(single.requiredMeanReductionMs, 0.183333);
+    assert.deepEqual(single.hitches50MsToBudget, single.slowestOnePercentToBudget);
+    assert.equal(single.hitches50MsToBudget.selectedFrames, 1);
+    assert.equal(single.hitches50MsToBudget.stillShortAtReportedPrecision, false);
+    assert.equal(single.hitches50MsToBudget.savedMsPerFrame, 1.833333);
+    assert.equal(single.hitches50MsToBudget.remainingMsPerFrame, 0);
+    const mixed = report(capture([...Array(95).fill([16, 1, 0, 0]), ...Array(5).fill([40, 7, 0, 0])]));
+    assert.equal(mixed.budgetScenarios.fps60.minimumFramesReducedToBudget, 3);
+    assert.equal(mixed.budgetScenarios.fps60.hitches50MsToBudget.selectedFrames, 0);
+    assert.equal(mixed.budgetScenarios.fps60.slowestOnePercentToBudget.stillShortAtReportedPrecision, true);
+});
+
+test("budget comparisons preserve exact means and printed boundaries", () => {
+    for (const [times, goal] of [[[10, 20, 20], "fps60"], [[16, 18, 20, 24, 26, 16, 20, 28, 32], "fps45"]]) {
+        const a = report(capture(times.map(t => [t, 1, 0, 0]))).budgetScenarios;
+        const b = report(capture(times.slice().reverse().map(t => [t, 1, 0, 0]))).budgetScenarios;
+        assert.deepEqual(a, b);
+        assert.equal(a[goal].minimumFramesReducedToBudget, 0);
+        assert.ok(a[goal].overBudgetFrames > 0);
+    }
+    const a = report(capture([[16.6667, 1, 0, 0], [16.6667, 1, 0, 0]]));
+    assert.equal(a.budgetScenarios.fps60.requiredMeanReductionMs, 0.000033);
+    assert.equal(a.budgetScenarios.fps60.meanShortAtReportedPrecision, true);
+    assert.equal(a.budgetScenarios.fps60.withinRounding, 2);
+    assert.equal(a.budgetScenarios.fps60.minimumFramesReducedToBudget, 2);
+    assert.equal(a.budgetScenarios.fps60.slowestOnePercentToBudget.stillShortAtReportedPrecision, true);
+    const b = report(capture([[50, 2, 3, 1], [100, 2, 4, 4], [49.9999, 2, 1, 1]]));
+    assert.equal(b.budgetScenarios.fps60.hitches50MsToBudget.selectedFrames, 2);
+    assert.equal(b.budgetScenarios.fps60.slowestOnePercentToBudget.selectedFrames, 1);
+    assert.equal(b.budgetScenarios.fps45.minimumFramesReducedToBudget, 3);
+    const raw = capture(sample, { raw: true }).replace("18446744070000000000", "18446744073709551616");
+    assert.throws(() => report(raw, 10000000), error =>
+        error instanceof CaptureError && error.message.includes("QPC counter out of range"));
+});

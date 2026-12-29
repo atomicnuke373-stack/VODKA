@@ -180,6 +180,8 @@ const nodeSuites = [
         "no silent sample deletion and no clock, metric or identity substitutions",
         "invalid rows produce a public-safe diagnostic",
         "same interval on either side of 60 Hz is visible without display inference",
+        "isolated hitches and a steady deficit need different repairs",
+        "budget comparisons preserve exact means and printed boundaries",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",

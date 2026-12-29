@@ -74,6 +74,7 @@ function read(csv, hz) {
             "Mixed application, process or swap chain. Isolate one complete sequence.", row);
         check(get("FrameType") === "Application", "Generated, repeated or unknown frame type.", row);
         const time = number(get(s.interval), row);
+        const duration = exactInterval(get(s.interval));
         const [cpuBusy, cpuWait, gpuTime, gpuBusy, gpuWait] = s.work.map(name => number(get(name), row));
         check(time > 0 && Math.abs(time - cpuBusy - cpuWait) < 0.002 && Math.abs(gpuTime - gpuBusy - gpuWait) < 0.002,
             "Inconsistent CPU or GPU intervals.", row);
@@ -83,6 +84,7 @@ function read(csv, hz) {
         const value = get(s.clock);
         if (s.raw) check(/^\d{1,20}$/.test(value), "Invalid QPC counter.", row);
         const now = s.raw ? BigInt(value) : number(value, row);
+        if (s.raw) check(now <= 0xffff_ffff_ffff_ffffn, "QPC counter out of range.", row);
         if (previous !== undefined) {
             const elapsed = s.raw ? Number(now - previous) * 1000 / hz : (now - previous) * (seconds ? 1000 : 1);
             const tolerance = seconds ? 0.101 : 0.002;
@@ -90,7 +92,7 @@ function read(csv, hz) {
                 "Gap, duplicate or clock mismatch. Check frequency and original row order.", row);
         }
         previous = now;
-        frames.push({ time, cpuBusy, cpuWait, gpuBusy, gpuWait, tracked: gpuTime > 0, unseen });
+        frames.push({ time, duration, cpuBusy, cpuWait, gpuBusy, gpuWait, tracked: gpuTime > 0, unseen });
     }
     return { frames, profile: s.interval, displayField: s.display };
 }
@@ -99,6 +101,62 @@ const round = x => Math.round(x * 10000) / 10000;
 const sum = xs => xs.reduce((a, b) => a + b, 0);
 const ordered = xs => xs.slice().sort((a, b) => a - b);
 const quantile = (sorted, p) => round(sorted[Math.round((sorted.length - 1) * p)]);
+
+// The parser limits metric fields to 32 characters. Keep the printed
+// decimal through the final comparison, including repeating frame budgets.
+// A 60 Hz mean can otherwise change sides with sample order or rounding.
+const unit = 10n ** 30n;
+function exactInterval(text) {
+    const [whole, fraction = ""] = text.split(".");
+    return BigInt(whole + fraction.padEnd(30, "0"));
+}
+
+function budget(sorted, target) {
+    const fps = BigInt(target);
+    const n = sorted.length;
+    const limit = 1000n * unit;
+    // All differences use (milliseconds * target) until the final report.
+    const ratio = (top, bottom, scale) => Number((2n * top * scale + bottom) / (2n * bottom)) / Number(scale);
+    const perFrame = v => ratio(v, unit * fps * BigInt(n), 1000000n);
+    const positive = v => v > 0n ? v : 0n;
+    const elapsed = sorted.reduce((total, v) => total + v, 0n) * fps;
+    const deficit = positive(elapsed - BigInt(n) * limit);
+    const tail = Math.ceil(n / 100);
+    let excess = 0n, slow = 0n, hitches = 0n;
+    let late = 0, hitchCount = 0, required = 0, close = 0;
+    for (let i = n - 1; i >= 0; i--) {
+        const delta = sorted[i] * fps - limit;
+        if (delta >= -unit * fps / 10000n && delta <= unit * fps / 10000n) close++;
+        if (delta <= 0n) continue;
+        if (excess < deficit) required++;
+        excess += delta;
+        late++;
+        if (i >= n - tail) slow += delta;
+        if (sorted[i] >= 50n * unit) {
+            hitches += delta;
+            hitchCount++;
+        }
+    }
+    const scenario = (count, saved) => ({
+        selectedFrames: count,
+        savedMsPerFrame: perFrame(saved),
+        remainingMsPerFrame: perFrame(positive(deficit - saved)),
+        stillShortAtReportedPrecision: saved < deficit,
+    });
+    return {
+        targetFps: target,
+        budgetMs: round(1000 / target),
+        overBudgetFrames: late,
+        meanShortAtReportedPrecision: deficit > 0n,
+        withinRounding: close,
+        requiredMeanReductionMs: perFrame(deficit),
+        requiredTimeReductionPercent: ratio(100n * deficit, elapsed, 10000n),
+        minimumFramesReducedToBudget: required,
+        minimumPercentReducedToBudget: ratio(100n * BigInt(required), BigInt(n), 10000n),
+        slowestOnePercentToBudget: scenario(tail, slow),
+        hitches50MsToBudget: scenario(hitchCount, hitches),
+    };
+}
 
 function work(frames) {
     const gpu = frames.filter(f => f.tracked);
@@ -118,12 +176,14 @@ export function report(csv, hz) {
     const { frames, profile, displayField } = read(csv, hz);
     const n = frames.length;
     const times = frames.map(f => f.time);
-    const elapsed = sum(times);
+    const durations = frames.map(f => f.duration).sort((a, b) => a < b ? -1 : a > b ? 1 : 0);
+    const elapsed = Number(durations.reduce((a, b) => a + b, 0n)) / Number(unit);
     const sorted = ordered(times);
+    const goal60 = budget(durations, 60);
     const tail = sorted.slice(-Math.ceil(n / 100));
     const changes = ordered(times.slice(1).map((t, i) => Math.abs(t - times[i])));
     const jumps = changes.filter(x => x > 10).length;
-    const over = f => f.time * 60 > 1000;
+    const over = f => f.duration * 60n > 1000n * unit;
     const late = frames.filter(over);
     const busy = { cpuOnly: 0, gpuOnly: 0, both: 0, neither: 0, unknownGpu: 0 };
     for (const f of late) {
@@ -146,11 +206,12 @@ export function report(csv, hz) {
         medianMs: quantile(sorted, 0.5), p95Ms: quantile(sorted, 0.95),
         p99Ms: quantile(sorted, 0.99), worstMs: round(sorted.at(-1)),
         displaySamples: { metric: displayField, missing: frames.filter(f => f.unseen).length },
-        withinRoundingOf60Budget: times.filter(t => Math.abs(t - 1000 / 60) <= 0.0001).length,
+        withinRoundingOf60Budget: goal60.withinRounding,
+        budgetScenarios: { fps45: budget(durations, 45), fps60: goal60 },
         over60Budget: late.length, over60Percent: round(100 * late.length / n),
-        over30Budget: times.filter(t => t * 30 > 1000).length,
-        hitches50MsPerMinute: round(60000 * times.filter(t => t >= 50).length / elapsed),
-        hitches100MsPerMinute: round(60000 * times.filter(t => t >= 100).length / elapsed),
+        over30Budget: durations.filter(t => t * 30n > 1000n * unit).length,
+        hitches50MsPerMinute: round(60000 * durations.filter(t => t >= 50n * unit).length / elapsed),
+        hitches100MsPerMinute: round(60000 * durations.filter(t => t >= 100n * unit).length / elapsed),
         pacing: { pairs: changes.length, over10Ms: jumps, over10Percent: round(100 * jumps / changes.length),
             medianChangeMs: quantile(changes, 0.5), p95ChangeMs: quantile(changes, 0.95) },
         busyOverBudgetOnLateFrames: busy,

@@ -69,6 +69,17 @@ The calculation uses `MsBetweenAppStart` or `FrameTime` in milliseconds. It divi
 
 Reject mixed identities, missing swap-chain identification, gaps, unknown or generated frame labels and invalid metrics. Retain rows with a missing display measurement. The current format reports time **until** display, while the older format reports **duration** on screen. These can disagree. The [CSV writer](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/PresentMon/CsvOutput.cpp) may label an unclassified or repeated frame as an application frame. This report is diagnostic only. It cannot establish native rendering, physical scanout, visual parity or release readiness.
 
+### Separate isolated hitches from sustained frame cost
+
+Read `budgetScenarios.fps45` and `budgetScenarios.fps60` separately. The original interval statistics always keep every row. The scenarios use the reported decimal values, preserve the frame count and change no renderer settings. They answer a narrow question. If selected slow intervals were shortened exactly to the target budget, would the average meet that target?
+
+- `requiredMeanReductionMs` is the total positive gap to the target mean, divided by **all** intervals. `requiredTimeReductionPercent` divides the gap by elapsed time. Already-fast intervals offset slow ones for the average.
+- `minimumFramesReducedToBudget` starts with the slowest interval and continues until the gap is closed. This is the smallest count under the stated assumption that no repair shortens an interval below the target duration. The count can be zero with a poor tail.
+- `slowestOnePercentToBudget` and `hitches50MsToBudget` are independent scenarios. The former selects the longest 1% rounded up. The latter selects all intervals at least 50 ms long. In either case leave faster intervals alone. Never add the results because the sets overlap.
+- If both scenarios leave a large gap, investigate work repeated across ordinary frames as well as stalls. If the hitch scenario closes it, inspect those events and their neighbours on an independent capture. Check the absolute gap, the rounding-sensitive count and the tails before inferring anything from a boundary.
+
+For example, 100 synthetic intervals of 20 ms each require a 3.333333 ms average reduction for 60 FPS. Clipping the single slowest interval to budget still leaves 3.3 ms per frame. A sequence of 99 intervals of 15 ms and one of 200 ms has a 0.183333 ms average gap. Changing just the longest interval to budget covers that gap. These calculations give no measured speedup. A change can affect adjacent frames, CPU and GPU overlap, and timing elsewhere in the scene.
+
 Run `node --test scripts/tests/presentmon.test.mjs`. Use synthetic fixtures in the repository. Reports contain no file names, process identities, swap-chain addresses or absolute timestamps.
 
 ## Streaming decoded blocks
