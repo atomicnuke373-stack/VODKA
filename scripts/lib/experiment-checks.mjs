@@ -355,11 +355,12 @@ const heapChecks = [
         "failure_keeps_the_original_shader_and_constants_paired",
         "pages_cover_the_full_table_at_both_dispatch_limits",
         "mixed_lengths_keep_all_entries_and_long_copies_get_their_own_group",
+        "split_preserves_offsets_and_truncates_partial_groups_at_each_boundary",
         "alternating_large_and_tiny_uploads_benefit_from_buckets",
     ]),
 ];
 const heapReadback = "host::heap_groups::readback::warp_compares_guarded_heap_uploads_on_a_graphics_list";
-const heapMarker = "WARP heap scatter verified 65943 entries and guards for five paths";
+const heapMarker = "WARP heap scatter verified 65943 entries and guards for six paths";
 
 const scanBase = [
     ...names("host::lazy_touch_and_submit_tests", [

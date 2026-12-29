@@ -1,6 +1,7 @@
 //! Schedule disjoint, already resolved fed heap uploads. The original
 //! entry table has a spare fourth word. Mixed pages use it for a compact
-//! group-to-entry index, without another buffer or another dispatch.
+//! group-to-entry index. Split pages instead carry two widths and the
+//! length of the first run in the two existing root constants.
 
 use super::{HEAP_SCATTER_HLSL, ScatterEntry};
 use std::sync::OnceLock;
@@ -21,6 +22,23 @@ RWByteAddressBuffer dst : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     uint count = layout_info & 65535u;
+#ifdef TWO_WIDTHS
+    uint first_entry = base_entry & 268435455u;
+    uint tag = base_entry >> 28u;
+    uint prefix_len = layout_info >> 16u;
+    uint shift = (tag >> 2u) + 1u;
+    uint front_groups = (prefix_len + (1u << shift) - 1u) >> shift;
+    uint local = 0u;
+    [branch] if (group.x < front_groups) {
+        local = (group.x << shift) + (thread >> (6u - shift));
+        if (local >= prefix_len) return;
+    } else {
+        shift = tag & 3u;
+        local = prefix_len + ((group.x - front_groups) << shift) + (thread >> (6u - shift));
+        if (local >= count) return;
+    }
+#else
+    uint first_entry = base_entry;
     uint shift = layout_info >> 16u;
     uint first = group.x << shift;
     [branch] if (shift == 7u) {
@@ -30,7 +48,8 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
     }
     uint local = first + (thread >> (6u - shift));
     if (local >= count) return;
-    uint3 e = entries.Load3((base_entry + local) * 16u);
+#endif
+    uint3 e = entries.Load3((first_entry + local) * 16u);
     uint lanes = 64u >> shift;
     uint lane = thread & (lanes - 1u);
     // For a short copy, use one word per active lane.
@@ -66,6 +85,7 @@ pub(super) enum Mode {
     Uniform,
     Mixed,
     Bucket,
+    Split,
 }
 
 fn select(value: &str, no_mods: bool, joint: bool) -> Mode {
@@ -77,6 +97,7 @@ fn select(value: &str, no_mods: bool, joint: bool) -> Mode {
         "uniform" => Mode::Uniform,
         "mixed" => Mode::Mixed,
         "bucket" => Mode::Bucket,
+        "split" => Mode::Split,
         _ => Mode::Original,
     }
 }
@@ -99,7 +120,14 @@ pub(super) fn mode() -> Mode {
 /// root signature or pipeline creation failure.
 pub(super) fn build<T, E>(mode: Mode, mut make: impl FnMut(&str) -> Result<T, E>) -> Result<(T, Mode), E> {
     if mode != Mode::Original {
-        if let Ok(shader) = make(SOURCE) {
+        let split;
+        let source = if mode == Mode::Split {
+            split = format!("#define TWO_WIDTHS 1\n{SOURCE}");
+            split.as_str()
+        } else {
+            SOURCE
+        };
+        if let Ok(shader) = make(source) {
             tracing::info!(?mode, "heap scatter group trial ready");
             return Ok((shader, mode));
         }
@@ -188,6 +216,59 @@ fn layout(page: &mut [ScatterEntry], mode: Mode) -> (u32, u32) {
     }
 }
 
+// Even the largest table is smaller than 2^28 entries. Use the top
+// four bits for two widths. The second constant holds length and split.
+const BASE_MASK: u32 = 0x0fff_ffff;
+const _: () = assert!(super::MAX_SCATTER_ENTRIES <= BASE_MASK as usize);
+
+fn split_page(page: &mut [ScatterEntry], base: u32) -> ([u32; 2], u32) {
+    debug_assert!(!page.is_empty() && page.len() <= PAGE && base <= BASE_MASK);
+    let mut counts = [0u32; 5];
+    for e in page.iter() {
+        counts[width(e.len_dw) as usize] += 1;
+    }
+
+    let n = page.len() as u32;
+    let low = counts.iter().position(|&count| count != 0).unwrap() as u32;
+    let uniform = n.div_ceil(1 << low);
+    // For a single width, put all entries in the back except at width
+    // 16, which is only encodable in the front. Neither side may straddle
+    // a partial group, even when the next entry would fit.
+    let mut groups = uniform;
+    let mut front = low.max(1);
+    let back = low.min(3);
+    let mut prefix = if low == 4 { n } else { 0 };
+    let mut eligible = 0u32;
+    for shift in (low + 1..=4).rev() {
+        eligible += counts[shift as usize];
+        let cost = eligible.div_ceil(1 << shift) + (n - eligible).div_ceil(1 << low);
+        if cost < groups && cost * 8 <= uniform * 7 {
+            groups = cost;
+            front = shift;
+            prefix = eligible;
+        }
+    }
+    // Only exchange misplaced entries. The histogram guarantees there
+    // is one qualifying entry in the suffix for every hole in the prefix.
+    if prefix != 0 && prefix < n {
+        let mut end = page.len();
+        for i in 0..prefix as usize {
+            if width(page[i].len_dw) < front {
+                loop {
+                    end -= 1;
+                    if width(page[end].len_dw) >= front {
+                        break;
+                    }
+                }
+                debug_assert!(end >= prefix as usize);
+                page.swap(i, end);
+            }
+        }
+    }
+    let tag = ((front - 1) << 2) | back;
+    ([base | (tag << 28), n | (prefix << 16)], groups)
+}
+
 /// Each page covers one slice of a single source group. Emit it exactly
 /// once, irrespective of the chosen thread count.
 pub(super) fn pages(
@@ -203,6 +284,8 @@ pub(super) fn pages(
         let (constants, groups) = if mode == Mode::Original {
             // The old shader expects the exclusive end, not a length.
             ([first, end], len)
+        } else if mode == Mode::Split {
+            split_page(page, first)
         } else {
             let (shift, groups) = layout(page, mode);
             ([first, len | (shift << 16)], groups)
@@ -225,7 +308,7 @@ mod tests {
     fn only_explicit_unmodified_heap_trials_select_a_new_layout() {
         for (name, mode) in [
             ("vector", Mode::Vector), ("uniform", Mode::Uniform),
-            ("mixed", Mode::Mixed), ("bucket", Mode::Bucket),
+            ("mixed", Mode::Mixed), ("bucket", Mode::Bucket), ("split", Mode::Split),
         ] {
             assert_eq!(select(name, true, false), mode);
             assert_eq!(select(name, true, true), Mode::Original);
@@ -246,6 +329,17 @@ mod tests {
         assert_eq!(build::<u8, _>(Mode::Mixed, |_| Err(2)), Err(2));
         let made = build(Mode::Original, |source| Ok::<_, ()>(source == HEAP_SCATTER_HLSL));
         assert_eq!(made, Ok((true, Mode::Original)));
+        let mut tried_split = false;
+        let made = build(Mode::Split, |source| {
+            if source.starts_with("#define TWO_WIDTHS 1\n") {
+                tried_split = true;
+                Err(())
+            } else {
+                Ok(source == HEAP_SCATTER_HLSL)
+            }
+        });
+        assert!(tried_split);
+        assert_eq!(made, Ok((true, Mode::Original)));
     }
 
     fn verify(lengths: &[u32], mode: Mode) -> u32 {
@@ -256,7 +350,8 @@ mod tests {
         let mut seen = vec![false; entries.len()];
         pages(&mut entries, base, mode, |job, page| {
             let [first, layout] = job.constants;
-            assert_eq!(first, base + next as u32);
+            let offset = if mode == Mode::Split { first & BASE_MASK } else { first };
+            assert_eq!(offset, base + next as u32);
             assert!((1..=PAGE as u32).contains(&job.groups));
             if mode == Mode::Original {
                 assert_eq!(layout, base + lengths.len() as u32);
@@ -265,16 +360,29 @@ mod tests {
                 assert_eq!((layout & 65535) as usize, page.len());
             }
             for g in 0..job.groups {
-                let mut shift = if mode == Mode::Original { 0 } else { layout >> 16 };
-                let mut start = g << shift;
-                if shift == MIXED {
+                let len = page.len() as u32;
+                let (start, shift, limit) = if mode == Mode::Split {
+                    let prefix = layout >> 16;
+                    let front = (first >> 30) + 1;
+                    let back = (first >> 28) & 3;
+                    let front_groups = prefix.div_ceil(1 << front);
+                    if g < front_groups {
+                        (g << front, front, prefix)
+                    } else {
+                        (prefix + ((g - front_groups) << back), back, len)
+                    }
+                } else if mode == Mode::Original {
+                    (g, 0, len)
+                } else if layout >> 16 == MIXED {
                     let code = page[g as usize]._pad;
-                    start = code >> 3;
-                    shift = code & 7;
-                }
+                    (code >> 3, code & 7, len)
+                } else {
+                    let shift = layout >> 16;
+                    (g << shift, shift, len)
+                };
                 assert!(shift <= 4);
-                assert!((start as usize) < page.len());
-                for e in page.iter().skip(start as usize).take(1 << shift) {
+                assert!(start < limit && limit <= len);
+                for e in page[start as usize..limit as usize].iter().take(1 << shift) {
                     let index = (e.src_off / 16_400) as usize;
                     assert!((next..next + page.len()).contains(&index));
                     assert!(!std::mem::replace(&mut seen[index], true));
@@ -297,7 +405,7 @@ mod tests {
     fn pages_cover_the_full_table_at_both_dispatch_limits() {
         for n in [0, 1, 16, PAGE - 1, PAGE, PAGE + 1, PAGE * 2 + 1] {
             let lengths: Vec<_> = (0..n).map(|i| if i % 101 == 0 { 6 } else { 1 }).collect();
-            for mode in [Mode::Original, Mode::Vector, Mode::Uniform, Mode::Mixed, Mode::Bucket] {
+            for mode in [Mode::Original, Mode::Vector, Mode::Uniform, Mode::Mixed, Mode::Bucket, Mode::Split] {
                 let groups = verify(&lengths, mode);
                 assert!(groups <= n as u32);
             }
@@ -315,7 +423,35 @@ mod tests {
             let uniform = verify(&lengths, Mode::Uniform);
             assert!(verify(&lengths, Mode::Mixed) <= uniform);
             assert!(verify(&lengths, Mode::Bucket) <= uniform);
+            assert!(verify(&lengths, Mode::Split) <= uniform);
         }
+    }
+
+    #[test]
+    fn split_preserves_offsets_and_truncates_partial_groups_at_each_boundary() {
+        for low in 0..4 {
+            for high in low + 1..=4 {
+                for prefix in 112..128 {
+                    let mut lengths = vec![256u32 >> low; 37];
+                    lengths.extend(std::iter::repeat_n(256u32 >> high, prefix));
+                    let mut page: Vec<_> = lengths.iter().enumerate().map(|(i, &n)| entry(i, n)).collect();
+                    let base = super::super::MAX_SCATTER_ENTRIES as u32 - page.len() as u32;
+                    let ([first, layout], groups) = split_page(&mut page, base);
+                    assert_eq!(first & BASE_MASK, base);
+                    assert_eq!((first >> 30) + 1, high);
+                    assert_eq!((first >> 28) & 3, low);
+                    assert_eq!(layout >> 16, prefix as u32);
+                    let expected = (prefix as u32).div_ceil(1 << high) + 37u32.div_ceil(1 << low);
+                    assert_eq!(groups, expected);
+                    assert_eq!(verify(&lengths, Mode::Split), expected);
+                }
+            }
+        }
+        let mut page: Vec<_> = (0..PAGE).map(|i| entry(i, 1)).collect();
+        let ([_, layout], groups) = split_page(&mut page, 0);
+        assert_eq!(layout, u32::MAX);
+        assert_eq!(groups, 4096);
+        assert_eq!(verify(&[4096, 3], Mode::Split), 2);
     }
 
     #[test]
@@ -323,6 +459,7 @@ mod tests {
         let lengths: Vec<_> = (0..128).map(|i| if i % 2 == 0 { 4096 } else { 3 }).collect();
         assert_eq!(verify(&lengths, Mode::Mixed), 128);
         assert_eq!(verify(&lengths, Mode::Bucket), 68);
+        assert_eq!(verify(&lengths, Mode::Split), 68);
         assert_eq!(verify(&[3; 1000], Mode::Bucket), 63);
         assert_eq!(verify(&[4096; 1000], Mode::Bucket), 1000);
     }

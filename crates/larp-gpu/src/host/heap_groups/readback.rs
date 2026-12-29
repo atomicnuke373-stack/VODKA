@@ -1,4 +1,4 @@
-//! Record both production shaders against a guarded synthetic upload.
+//! Record the production shaders against a guarded synthetic upload.
 //! The long page crosses the entry limit before a second, mixed page.
 
 use super::{Dispatch, Mode, PAGE, ScatterEntry, build, pages};
@@ -7,7 +7,9 @@ use crate::device_test::{submit, warp, warp_heap_buffer};
 use crate::host::transition;
 use windows::Win32::Graphics::Direct3D12::*;
 
-const MODES: [Mode; 5] = [Mode::Original, Mode::Vector, Mode::Uniform, Mode::Mixed, Mode::Bucket];
+const MODES: [Mode; 6] = [
+    Mode::Original, Mode::Vector, Mode::Uniform, Mode::Mixed, Mode::Bucket, Mode::Split,
+];
 const POISON: u32 = 0xcdcd_cdcd;
 
 struct Arm {
@@ -52,7 +54,9 @@ fn verify(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) {
         for mut entries in batches.iter().cloned() {
             let base = (upload.len() / 4) as u32;
             pages(&mut entries, base, mode, |job, page| {
-                assert_eq!(job.constants[0] as usize * 4, upload.len());
+                let first = job.constants[0];
+                let offset = if mode == Mode::Split { first & super::BASE_MASK } else { first };
+                assert_eq!(offset as usize * 4, upload.len());
                 for e in page {
                     upload.extend([e.src_off, e.dst_off, e.len_dw, e._pad]);
                 }
@@ -62,6 +66,10 @@ fn verify(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) {
         assert_eq!(jobs.len(), 5);
         if matches!(mode, Mode::Mixed | Mode::Bucket) {
             assert!(jobs.iter().any(|job| job.constants[1] >> 16 == super::MIXED));
+        }
+        if mode == Mode::Split {
+            assert_eq!(jobs[2].constants[1] >> 16, 64);
+            assert_eq!(jobs[2].groups, 68);
         }
         Arm { root, pso, jobs }
     });
@@ -128,5 +136,5 @@ fn verify(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) {
 fn warp_compares_guarded_heap_uploads_on_a_graphics_list() {
     let device = warp().expect("WARP adapter");
     verify(&device, D3D12_COMMAND_LIST_TYPE_DIRECT);
-    eprintln!("WARP heap scatter verified 65943 entries and guards for five paths");
+    eprintln!("WARP heap scatter verified 65943 entries and guards for six paths");
 }
