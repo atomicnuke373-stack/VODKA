@@ -538,3 +538,19 @@ With `compiler-trials`, without `continuation`, with `LARP_NO_MODS=1` and no joi
 Extents include closed ranges and can be wider than needed after partial retirement. That can only cost another scan. Complete retirement resets the extents. Keep separate ranges on both sides of an empty interior cut. The same existing lock protects planning and publication. No new locks, GPU work, snapshot bytes, driver inputs or cache identities are required. Card-only writes keep their original path.
 
 Run [focused checks](check-experiments.md) and an unscored `check` session before timing. Any mismatch disqualifies the experiment. Inspect snapshot bytes, phase time, copy-back races, overlapping flights, closed-to-written transitions, in-order and reverse streams and partial retirement. A saving in temporary range allocations says nothing about how many GPU buffers were made. Compare `inline` and `bounds` separately if a broad range repeatedly overlaps many smaller ones.
+
+## Returning GPU writes to CPU memory
+
+After a wait, comparison coalesces touching or overlapping views of the same CPU mirror and keeps isolated empty ranges. The relay compares once across the landed flights and ignores empty ranges. Both still release the original declarations per flight, including card-only and separately closed ranges. No comparison may cross a gap, reuse another owner's bytes or end a later flight's hold.
+
+In a no-mods trial with no joint profile, compare `LARP_SNAPSHOT_RETURN` under the same conditions as [snapshot planning](#planning-cpu-snapshots-before-gpu-writes).
+
+| Value | Behavior |
+| --- | --- |
+| Unset | Rebuild the lists and use the original comparison paths |
+| `borrow` | Borrow the relay declarations with at most one nonempty flight. Reuse the release list only when the flight has no closed groups |
+| `join` | Borrow ordered disjoint spans, merge ordered overlaps into the output and sort unordered spans in scratch space with eight inline slots |
+| `combined` | Apply both choices |
+| `check` | Check the borrowed owners and ranges and both span rules against the originals. Always perform the original operations |
+
+Start with [focused checks](check-experiments.md). Run both snapshot checks together before timing. Inspect comparisons, changed bytes, open ranges, duplicate releases, card-only coverage, held snapshots, later flights and gaps. Reject any new race or mismatch. Compare return and submission time separately with single-flight, mixed and saturated workloads. Preserve the same buffers, fences, completion order, driver inputs and cache identity. Savings in temporary CPU lists alone cannot establish frame rate or available video memory.

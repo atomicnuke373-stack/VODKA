@@ -335,6 +335,26 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const returnBase = [
+    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    ...names("host::lazy_touch_and_submit_tests", [
+        "declared_writes_dedup_matches_linear_reference",
+        "owner_queries_match_individual_scans_on_overlapping_flights",
+    ]),
+    "shadow::range_bookkeeping_tests::flights_free_the_same_ranges_in_the_same_order_as_a_plain_map",
+    "shadow::taken_memory_tests::joined_reuses_storage_and_preserves_nested_and_touching_ranges",
+];
+const returnChecks = [
+    ...returnBase,
+    ...names("host::return_ranges::tests", [
+        "return_modes_exclude_mixed_runs_and_checks_keep_the_original",
+        "single_borrows_only_one_nonempty_flight_and_retains_owner_identity",
+        "two_owners_and_closed_ranges_keep_other_flights_held",
+        "every_short_list_matches_both_original_span_algorithms",
+        "sorted_disjoint_nested_reverse_and_empty_have_distinct_storage_rules",
+    ]),
+];
+
 const rangeBase = [
     "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
     ...names("shadow::range_bookkeeping_tests", [
@@ -713,6 +733,9 @@ export function plan() {
         suite("CPU snapshot control", gpu, "continuation", rangeBase),
         suite("CPU snapshot ranges", gpu, "compiler-trials", rangeChecks),
         suite("CPU snapshot diagnostics", gpu, "compiler-trials,diagnostics", rangeChecks),
+        suite("GPU write return control", gpu, "continuation", returnBase),
+        suite("GPU write return", gpu, "compiler-trials", returnChecks),
+        suite("GPU write return diagnostics", gpu, "compiler-trials,diagnostics", returnChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

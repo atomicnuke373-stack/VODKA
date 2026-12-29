@@ -39,6 +39,8 @@ mod sweepfree;
 mod tight_hashes;
 pub(crate) use tight_hashes::committed_buffer_bytes;
 mod vblanks;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod return_ranges;
 mod fedscatter;
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod twins27;
@@ -10828,6 +10830,45 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
         .flat_map(|(_, ranges, from)| ranges.iter().map(move |&(a, b)| (std::sync::Arc::as_ptr(from) as usize, a, b)))
 }
 
+fn relay_declarations(flights: &[&Flight]) -> Vec<Declared> {
+    let mut back: Vec<Declared> = Vec::new();
+    for flight in flights {
+        for (shadow, ranges) in &flight.back {
+            match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+                Some((_, all)) => {
+                    for range in ranges {
+                        if !all.contains(range) {
+                            all.push(*range);
+                        }
+                    }
+                }
+                None => back.push((shadow.clone(), ranges.clone())),
+            }
+        }
+    }
+    back
+}
+
+fn release_declarations(flight: &Flight) -> Vec<Declared> {
+    let mut all: Vec<Declared> = flight.back.clone();
+    for (shadow, ranges, _) in &flight.closed {
+        match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+            Some((_, list)) => {
+                for range in ranges {
+                    if list.contains(range) {
+                        let number = flight.number;
+                        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
+                    } else {
+                        list.push(*range);
+                    }
+                }
+            }
+            None => all.push((shadow.clone(), ranges.clone())),
+        }
+    }
+    all
+}
+
 /// A landed flight's declared ranges released: each declared range of a
 /// copy once ([`crate::shadow::Shadow::copy_back_done`]), whether its
 /// shaders write it (`back`), its card copies do ([`Closed`]), or both.
@@ -10854,23 +10895,15 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
 fn release(flight: &Flight) {
-    let mut all: Vec<Declared> = flight.back.clone();
-    for (shadow, ranges, _) in &flight.closed {
-        match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, list)) => {
-                for range in ranges {
-                    if list.contains(range) {
-                        let number = flight.number;
-                        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
-                    } else {
-                        list.push(*range);
-                    }
-                }
-            }
-            None => all.push((shadow.clone(), ranges.clone())),
-        }
-    }
-    for (shadow, ranges) in &all {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let all = return_ranges::groups(
+        return_ranges::mode(),
+        flight.closed.is_empty().then_some(flight.back.as_slice()),
+        || release_declarations(flight),
+    );
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    let all = release_declarations(flight);
+    for (shadow, ranges) in all.iter() {
         shadow.copy_back_done(ranges);
     }
     #[cfg(feature = "diagnostics")]
@@ -13318,10 +13351,20 @@ fn relay_worker() {
 /// `Shadow::relay_merge`, which does not write the copy, and the ranges
 /// are not done with here (each flight's are, afterwards).
 fn relay_hand_back(back: &[Declared]) {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mode = return_ranges::mode();
     let _zone = larp_tracy::zone!("relay: hand back what shaders wrote");
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
         if shadow.carded() {
+            continue;
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if let Some(spans) = return_ranges::plan(declared, return_ranges::Path::Relay, mode) {
+            for &(from, to) in spans.as_slice() {
+                shadow.relay_compared(from, to - from);
+            }
+            work.extend(spans.as_slice().iter().map(|&(from, to)| (shadow.clone(), from, to)));
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -13728,6 +13771,8 @@ fn read_backs(list: &HostList) {
 /// After the card ran what declared `back`: what shaders wrote there goes
 /// into title memory, and the ranges are done with.
 fn hand_back(back: &[Declared]) {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mode = return_ranges::mode();
     let _zone = larp_tracy::zone!("hand back what shaders wrote");
     // Every range first (the pieces that differ, found on several threads),
     // then the merges, in order. Each byte compared once: the world
@@ -13740,6 +13785,11 @@ fn hand_back(back: &[Declared]) {
     for (shadow, declared) in back {
         if shadow.carded() {
             // Done before (`Host::card_back`).
+            continue;
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if let Some(spans) = return_ranges::plan(declared, return_ranges::Path::Waited, mode) {
+            work.extend(spans.as_slice().iter().map(|&(from, to)| (shadow.clone(), from, to)));
             continue;
         }
         let mut sorted = declared.clone();
@@ -16901,21 +16951,14 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
-                let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
-                    }
-                }
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let back = {
+                    let mode = return_ranges::mode();
+                    let single = return_ranges::single(mode, flights.iter().map(|f| f.back.as_slice()));
+                    return_ranges::groups(mode, single, || relay_declarations(&flights))
+                };
+                #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                let back = relay_declarations(&flights);
                 relay_hand_back(&back);
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
