@@ -309,6 +309,21 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const decoderStorage = [
+    ...names("rt::record_storage::tests", [
+        "returned_capacity_is_empty_and_never_shared_by_nested_work",
+        "oversized_and_disabled_batches_leave_the_normal_spare_alone",
+        "failed_reservation_and_reentry_leave_prior_values_private",
+        "entries_are_local_to_the_recording_thread",
+    ]),
+    ...names("joint_gpu::retained::tests", [
+        "pooled_predictions_keep_capacity_but_forget_all_results",
+        "failed_resets_and_other_policies_do_not_take_another_phases_spare",
+    ]),
+    ...names("rt::decode_dispatch::tests", [
+        "staging_reuses_only_small_empty_vectors_and_respects_the_worker_bound",
+    ]),
+];
 const decoderGuide = [
     ...names("joint_gpu::retained::guide::tests", [
         "indexed_and_guided_preserve_shared_and_overwritten_producers",
@@ -335,7 +350,7 @@ const clampMarker = "WARP clamp verified 414 cases on two queues for three paths
 
 const warp = [
     ["Indirect geometry", "rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues",
-        "WARP decoder dispatch verified for 496 direct and 176 indirect outputs"],
+        "WARP decoder dispatch verified for 992 direct and 352 indirect outputs"],
     ["Texture waits", "residency::tracking::tests::warp_observes_successive_texture_waits_on_two_queues",
         "WARP texture paging verified on two queues with six waits"],
     ["Texture uploads", "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte",
@@ -343,7 +358,7 @@ const warp = [
     ["Geometry bounds", "rt::meshlet_bounds_tests::warp_checks_geometry_inputs",
         "WARP geometry inputs verified with bounds and output guards"],
     ["Compact geometry", "rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs",
-        "WARP compact positions verified for four input paths and three reuse policies"],
+        "WARP compact positions verified for four input paths and four reuse policies"],
 ];
 
 const features = feature => feature ? ["--features", feature] : [];
@@ -403,6 +418,8 @@ export function plan() {
         suite("Decoder upload diagnostics", gpu, "compiler-trials,diagnostics", decoderSpace),
         suite("Decoder overflow hints", gpu, "compiler-trials", decoderGuide),
         suite("Decoder overflow diagnostics", gpu, "compiler-trials,diagnostics", decoderGuide),
+        suite("Decoder recording storage", gpu, "compiler-trials", decoderStorage),
+        suite("Decoder storage diagnostics", gpu, "compiler-trials,diagnostics", decoderStorage),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

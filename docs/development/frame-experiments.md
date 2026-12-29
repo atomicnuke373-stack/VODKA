@@ -19,6 +19,7 @@ Use the `compiler-trials` feature without `continuation`, native Windows, `LARP_
 | `compact` | Predict a tighter GPU allocation with the spill table and reuse its reserved storage during actual recording. See below. |
 | `indexed` | Reuse the overflow slot numbers from the compact prediction. |
 | `guided` | Also skip stores that no successful lookup can consume during a complete replay. |
+| `pooled` | Use guided lookups and retain bounded CPU vector capacity on each recording thread. |
 
 A simple hash replacement lost some direct hits in synthetic comparisons. The overflow design keeps the original direct slot on every eviction. A different hash chooses one backup candidate. Both paths check the complete key and the extent of the prior output and current reservation before use. A failed allocation leaves the direct path working. Storage belongs to this call and decoder only. No data is carried into a refit or another list. In the direct, spill and adaptive comparisons every request advances the original raw cursor, even on hits. GPU barriers, root writes on dispatch, geometry, shaders and ray-tracing quality remain unchanged.
 
@@ -39,6 +40,14 @@ The indexed comparison avoids repeating the slot calculation. The guided compari
 In a synthetic replay of 5,000,144 requests across 6,077 eligible batches, 109,080 of 2,120,681 overflow operations needed the slot calculation again. Trimming retained 624,461 of 1,048,335 stores. All 479,381 matching reads agreed with the unhinted reference. A separate collision test forced 151,461 successful reads beyond the prefix. Trimming an incomplete sequence failed at operation index 1,029. The test for this failure keeps an early write live across 1,028 misses.
 
 These are replay counts. The forecast still calculates the original hashes. The extra CPU allocations, recording the hints, reading them and scanning them backwards all have costs. Compare `compact`, `indexed` and `guided` under identical uploads and hit rates. Confirm `RT decoder replay used overflow hints` in a separate diagnostic run, compare dispatches and reuse totals, then check CPU and GPU times with diagnostics off. No shader, cache, startup database or visual setting changes.
+
+### Reuse CPU storage between recordings
+
+Compare `guided` and `pooled` with the same dispatch setting. A recording can borrow two empty 64-entry tables and two empty 1,024-byte hint vectors. When indirect groups are enabled it can also borrow space for up to 256 calls per decoder. Larger eligible groups use their ordinary allocation, with all original commands intact. The small spare remains available on the next request. No GPU resource is retained by this pool.
+
+Each recording thread has one spare for each role. Taking a vector empties that cell before any driver call. Nested work gets a different vector. On return, clear its length, retain only the larger in-limit capacity and release any excess. A subsequent table is filled with empty slots before use. An unavailable thread-local cell or oversized request falls back to ordinary allocation. A failed reservation keeps the original per-stage fallback. The capacity limit on six empty vectors is 28 KiB of element storage per worker on Windows x64, excluding allocator overhead. This is host memory and does not change the GPU allocation policy.
+
+A synthetic comparison with twelve workers made 301,548 requests for temporary vectors, including nested calls. At a 256-call limit 290,632 requests had enough capacity available and 10,916 still needed allocation or growth. A 512-call limit lowered that last count to 8,835 with more idle memory. These are allocation decisions in the model. For a device comparison verify the diagnostic message `RT recording reused CPU vector capacity`, compare the same input keys and output bytes, then measure allocator cost, working set and recording time without diagnostics. Repeat with indirect groups disabled to isolate the tables and hints. Check failed preparation, one large batch between small batches, reentry, worker shutdown and a full restart.
 
 ### Checks
 
@@ -218,7 +227,7 @@ Direct3D 12 permits [partial root constants](https://learn.microsoft.com/en-us/w
 
 Run `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests` and the existing `position_constants_first_bind_repeats_and_all_change_masks` test. Compare with geometry reuse unset, then repeat with `LARP_RT_DECODE_REUSE=compact`. Check byte identity and CPU recording time separately. An extra scan can be slower when most inputs change. Include a stream of unrelated geometry and inspect command counts in a separate diagnostic run.
 
-For the isolated WARP check, use `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs -- --ignored --exact --nocapture --test-threads=1`. Require one passed test and `WARP compact positions verified for four input paths and three reuse policies`. It predicts the output and binds the position shader on a fresh list for each of the twelve combinations. Eleven requests must resolve to eight dispatches with the correct addresses, position bytes and untouched padding. The fixture exercises compact recording directly, independent of the runtime allocation threshold. It cannot measure hardware RT performance.
+For the isolated WARP check, use `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs -- --ignored --exact --nocapture --test-threads=1`. Require one passed test and `WARP compact positions verified for four input paths and four reuse policies`. It predicts the output and binds the position shader on a fresh list for each of the sixteen combinations. Eleven requests must resolve to eight dispatches with the correct addresses, position bytes and untouched padding. The fixture exercises compact recording directly, independent of the runtime allocation threshold. It cannot measure hardware RT performance.
 
 ## Group ray-tracing decoder calls
 
@@ -265,13 +274,13 @@ Check actual command coverage, memory pressure and CPU and GPU times together. C
 
 ### Verify dispatch and fallback
 
-Run the combined checks and require `WARP decoder dispatch verified for 496 direct and 176 indirect outputs`. For a focused repeat use the following command.
+Run the combined checks and require `WARP decoder dispatch verified for 992 direct and 352 indirect outputs`. For a focused repeat use the following command.
 
 ```powershell
 cargo test --locked --jobs 2 -p larp-gpu --lib --features compiler-trials -- --exact --ignored --no-capture --test-threads=1 rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues
 ```
 
-The software test compares each half of a readback with a CPU reference on direct and compute queues. It exercises the production range selector against a private mapped upload buffer. It checks twelve grouped commands, four direct commands followed by eight grouped commands, and complete replay after another reservation consumes the active or skipped range. It checks the argument pointer and offset before writing, and confirms that the allowed range is exhausted. Direct replay uses the incremental span writer. Inspect all padding and guard bytes. A separate test checks the compact cursor, including the minimum group sizes. The isolated WARP test uses a private upload buffer. Production scratch lifetime, cold costs, real queue pressure and acceleration structures require physical tests.
+The software test compares each half of a readback with a CPU reference on direct and compute queues. It exercises the production range selector against a private mapped upload buffer. Repeat each path with ordinary and pooled CPU storage. The latter must reuse the seeded allocation with an empty length and return it empty, including after refusal. It checks twelve grouped commands, four direct commands followed by eight grouped commands, and complete replay after another reservation consumes the active or skipped range. It checks the argument pointer and offset before writing, and confirms that the allowed range is exhausted. Direct replay uses the incremental span writer. Inspect all padding and guard bytes. A separate test checks the compact cursor, including the minimum group sizes. The isolated WARP test uses a private upload buffer. Production scratch lifetime, cold costs, real queue pressure and acceleration structures require physical tests.
 
 Confirm successful signatures and actual grouped use for both constant counts in an unscored run. Compare short and long geometry batches, frequent reuse, sparse misses, many distinct meshes and a full scratch chunk. Check direct fallback, duplicate outputs, GPU validation messages, time inside preparation, decoder GPU time and per-list memory. Verify matched geometry, shadows and reflections before attributing any change to performance. A lower count of CPU API calls alone cannot predict frame rate. No translation, shader cache, prepared description or startup database format changes are required.
 

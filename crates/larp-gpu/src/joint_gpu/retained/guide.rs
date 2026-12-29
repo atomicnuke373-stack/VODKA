@@ -3,6 +3,7 @@
 //! Every read must still match the complete key in the newly built table.
 
 use super::{Mode, SLOTS};
+use crate::rt::record_storage::{Slot, Storage};
 
 const LIMIT: usize = 1024;
 const READ: u8 = 64;
@@ -18,19 +19,24 @@ pub(super) enum Action {
 }
 
 pub(super) struct Guide {
-    ops: Vec<u8>,
+    ops: Storage<u8, LIMIT>,
     next: Option<usize>,
     trim: bool,
 }
 
 impl Guide {
+    #[cfg(test)]
     pub(super) fn new(mode: Mode) -> Option<Self> {
-        if !matches!(mode, Mode::Indexed | Mode::Guided) {
+        Self::reserve(mode, None)
+    }
+
+    pub(super) fn reserve(mode: Mode, home: Option<&'static Slot<u8>>) -> Option<Self> {
+        if !matches!(mode, Mode::Indexed | Mode::Guided | Mode::Pooled) {
             return None;
         }
-        let mut ops = Vec::new();
+        let mut ops = Storage::new(home, LIMIT);
         ops.try_reserve_exact(LIMIT).ok()?;
-        Some(Self { ops, next: None, trim: mode == Mode::Guided })
+        Some(Self { ops, next: None, trim: matches!(mode, Mode::Guided | Mode::Pooled) })
     }
 
     fn remember(&mut self, op: u8) {

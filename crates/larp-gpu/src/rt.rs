@@ -100,6 +100,8 @@
 mod decode_dispatch;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod input_writes;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) mod record_storage;
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -6263,16 +6265,16 @@ pub(crate) mod decode_pack {
     fn compact(
         jobs: &[Job], stock: u64, indices: &mut RecentDecodes<5>, positions: &mut RecentDecodes<4>,
     ) -> Option<(TransientUav, u64)> {
-        use crate::joint_gpu::{Extra, retained};
+        use crate::joint_gpu::retained;
         if stock <= PAGE {
             return None;
         }
         let mode = retained::mode(crate::joint::active(), false);
-        if !matches!(mode, retained::Mode::Compact | retained::Mode::Indexed | retained::Mode::Guided) {
+        if !matches!(mode, retained::Mode::Compact | retained::Mode::Indexed | retained::Mode::Guided | retained::Mode::Pooled) {
             return None;
         }
-        let mut ix = RecentDecodes { extra: Some(Extra::forecast_for(stock, mode)?), ..Default::default() };
-        let mut pos = RecentDecodes { extra: Some(Extra::forecast_for(stock, mode)?), ..Default::default() };
+        let mut ix = RecentDecodes { extra: Some(retained::forecast_indices(stock, mode)?), ..Default::default() };
+        let mut pos = RecentDecodes { extra: Some(retained::forecast_positions(stock, mode)?), ..Default::default() };
         let plan = predict_with(jobs, stock, &mut ix, &mut pos)?;
         page_saving(plan)?;
         // Preserve the original pooling decision even across 16 and 32 MiB.
@@ -6447,15 +6449,15 @@ pub(crate) mod decode_pack {
         #[cfg(not(feature = "continuation"))]
         #[test]
         fn compact_recording_matches_forecast_with_collisions_and_a_final_overflow_hit() {
-            use crate::joint_gpu::{Extra, retained::Mode};
-            for mode in [Mode::Compact, Mode::Indexed, Mode::Guided] {
+            use crate::joint_gpu::retained::{self, Mode};
+            for mode in [Mode::Compact, Mode::Indexed, Mode::Guided, Mode::Pooled] {
                 // Six full addresses collide at every direct index. The seventh
                 // request is for A, displaced by B and absent from the hot four.
                 let src: Vec<_> = (0u64..6).map(|i| (i << 32) | 0x1000).collect();
                 let jobs = [batch(&src[..3]), batch(&src[3..]), batch(&[src[0]])];
                 let stock = 14 * 512;
-                let mut ix = RecentDecodes { extra: Some(Extra::forecast_for(stock, mode).unwrap()), ..Default::default() };
-                let mut pos = RecentDecodes { extra: Some(Extra::forecast_for(stock, mode).unwrap()), ..Default::default() };
+                let mut ix = RecentDecodes { extra: Some(retained::forecast_indices(stock, mode).unwrap()), ..Default::default() };
+                let mut pos = RecentDecodes { extra: Some(retained::forecast_positions(stock, mode).unwrap()), ..Default::default() };
                 let p = predict_with(&jobs, stock, &mut ix, &mut pos).unwrap();
                 assert_eq!((p.bytes, p.index_hits, p.position_hits), (12 * 512, 1, 1));
                 let base = 0x1_0000_1000;

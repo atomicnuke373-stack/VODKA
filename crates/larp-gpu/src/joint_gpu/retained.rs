@@ -5,6 +5,7 @@
 mod guide;
 
 use guide::{Action, Guide};
+use crate::rt::record_storage::{Slot, Storage};
 use super::Extra;
 use std::sync::{Once, OnceLock};
 
@@ -22,6 +23,7 @@ pub(crate) enum Mode {
     Compact,
     Indexed,
     Guided,
+    Pooled,
 }
 
 fn select(
@@ -34,6 +36,7 @@ fn select(
         (Some("compact"), Some("hardware"), Some("1"), false, true) => Mode::Compact,
         (Some("indexed"), Some("hardware"), Some("1"), false, true) => Mode::Indexed,
         (Some("guided"), Some("hardware"), Some("1"), false, true) => Mode::Guided,
+        (Some("pooled"), Some("hardware"), Some("1"), false, true) => Mode::Pooled,
         _ => Mode::Off,
     }
 }
@@ -65,7 +68,7 @@ impl Mode {
             return None;
         }
         let mut cache = Extra::new(base, bytes, packed)?;
-        if matches!(self, Self::Spill | Self::Adaptive | Self::Compact | Self::Indexed | Self::Guided) {
+        if matches!(self, Self::Spill | Self::Adaptive | Self::Compact | Self::Indexed | Self::Guided | Self::Pooled) {
             cache.table = Some(Table::new(self == Self::Adaptive));
         }
         Some(cache)
@@ -79,6 +82,23 @@ pub(super) enum Layout {
     Packed,
 }
 
+// Each role has its own empty spare. The CPU vectors hold Copy values
+// only. They do not own GPU resources or keep decoder results alive.
+thread_local! {
+    static INDEX_ENTRIES: std::cell::Cell<Vec<Option<Entry<5>>>> = const { std::cell::Cell::new(Vec::new()) };
+    static POSITION_ENTRIES: std::cell::Cell<Vec<Option<Entry<4>>>> = const { std::cell::Cell::new(Vec::new()) };
+    static INDEX_OPS: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    static POSITION_OPS: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+pub(crate) fn forecast_indices(stock: u64, mode: Mode) -> Option<Extra<5>> {
+    Extra::prepare(stock, mode, &INDEX_ENTRIES, &INDEX_OPS)
+}
+
+pub(crate) fn forecast_positions(stock: u64, mode: Mode) -> Option<Extra<4>> {
+    Extra::prepare(stock, mode, &POSITION_ENTRIES, &POSITION_OPS)
+}
+
 impl<const N: usize> Extra<N> {
     // Reserve both tables before the dry run. No retry, resize or lazy
     // admission is permitted after choosing the smaller GPU allocation.
@@ -87,16 +107,31 @@ impl<const N: usize> Extra<N> {
         Self::forecast_for(stock, Mode::Compact)
     }
 
+    #[cfg(test)]
     pub(crate) fn forecast_for(stock: u64, mode: Mode) -> Option<Self> {
+        Self::reserve_forecast(stock, mode, None, None)
+    }
+
+    fn prepare(
+        stock: u64, mode: Mode, entries: &'static Slot<Option<Entry<N>>>, ops: &'static Slot<u8>,
+    ) -> Option<Self> {
+        let pool = mode == Mode::Pooled;
+        Self::reserve_forecast(stock, mode, pool.then_some(entries), pool.then_some(ops))
+    }
+
+    fn reserve_forecast(
+        stock: u64, mode: Mode, entries: Option<&'static Slot<Option<Entry<N>>>>, ops: Option<&'static Slot<u8>>,
+    ) -> Option<Self> {
         if !matches!(N, 4 | 5) || stock == 0 || stock & 255 != 0 {
             return None;
         }
         let mut table = Table::new(false);
+        table.entries = Storage::new(entries, SLOTS);
         table.entries.try_reserve_exact(SLOTS).ok()?;
         table.entries.resize(SLOTS, None);
         // Optional, bounded CPU hints. A failed reservation retains the
         // full compact comparison and its original allocation checks.
-        table.guide = Guide::new(mode);
+        table.guide = Guide::reserve(mode, ops);
         Some(Self {
             base: 0,
             end: stock,
@@ -152,7 +187,7 @@ fn slot<const N: usize>(src: u64, words: [u32; N]) -> usize {
 }
 
 pub(super) struct Table<const N: usize> {
-    entries: Vec<Option<Entry<N>>>,
+    entries: Storage<Option<Entry<N>>, SLOTS>,
     guide: Option<Guide>,
     adaptive: bool,
     failed: bool,
@@ -162,7 +197,7 @@ pub(super) struct Table<const N: usize> {
 
 impl<const N: usize> Table<N> {
     fn new(adaptive: bool) -> Self {
-        Self { entries: Vec::new(), guide: None, adaptive, failed: false, misses: 0, pause: 0 }
+        Self { entries: Storage::ordinary(), guide: None, adaptive, failed: false, misses: 0, pause: 0 }
     }
 
     pub(super) fn keep(&mut self, item: Entry<N>) {
@@ -254,7 +289,7 @@ mod tests {
     fn explicit_native_development_only() {
         for (name, policy) in [
             ("direct", Mode::Direct), ("spill", Mode::Spill), ("adaptive", Mode::Adaptive),
-            ("compact", Mode::Compact), ("indexed", Mode::Indexed), ("guided", Mode::Guided),
+            ("compact", Mode::Compact), ("indexed", Mode::Indexed), ("guided", Mode::Guided), ("pooled", Mode::Pooled),
         ] {
             assert_eq!(select(Some(name), Some("hardware"), Some("1"), false, true), policy);
             assert_eq!(select(Some(name), Some("hardware"), Some("1"), true, true), Mode::Off);
@@ -427,6 +462,55 @@ mod tests {
             }
             assert_eq!(t.find(source, words), Some((source, words, base)));
         }
+    }
+
+    #[test]
+    fn pooled_predictions_keep_capacity_but_forget_all_results() {
+        INDEX_ENTRIES.with(|s| s.set(Vec::new()));
+        INDEX_OPS.with(|s| s.set(Vec::new()));
+        let mut forecast = forecast_indices(8192, Mode::Pooled).unwrap();
+        let words = [65, 1, 8, 32, 4096];
+        let a = 0x1000;
+        let b = a | (1 << 32);
+        forecast.keep((a, words, 0));
+        forecast.keep((b, words, 1024));
+        assert_eq!(forecast.find(a, words, 2048), Some(0));
+        let first = forecast.table.as_ref().unwrap().entries.as_ptr();
+        let mut replay = forecast.for_recording(4096, 2048).unwrap();
+        replay.keep((a, words, 4096));
+        replay.keep((b, words, 5120));
+        assert_eq!(replay.find(a, words, 6144), Some(4096));
+        drop(replay);
+        let spare = INDEX_OPS.with(std::cell::Cell::take);
+        assert!(spare.is_empty());
+        assert_eq!(spare.capacity(), 1024);
+        INDEX_OPS.with(|s| s.set(spare));
+        let mut fresh = forecast_indices(8192, Mode::Pooled).unwrap();
+        let table = fresh.table.as_ref().unwrap();
+        assert_eq!(table.entries.as_ptr(), first);
+        assert!(table.entries.iter().all(Option::is_none));
+        assert!(fresh.find(a, words, 2048).is_none());
+        // No hint from the earlier batch can affect the new forecast.
+        let mut replay = fresh.for_recording(16384, 2048).unwrap();
+        assert!(replay.find(a, words, 18432).is_none());
+        assert_eq!((replay.hits, replay.bytes), (0, 0));
+    }
+
+    #[test]
+    fn failed_resets_and_other_policies_do_not_take_another_phases_spare() {
+        POSITION_ENTRIES.with(|s| s.set(Vec::new()));
+        INDEX_ENTRIES.with(|s| s.set(Vec::new()));
+        let old = forecast_positions(4096, Mode::Pooled).unwrap();
+        let address = old.table.as_ref().unwrap().entries.as_ptr();
+        assert!(old.for_recording(0, 4096).is_none());
+        let normal = forecast_positions(4096, Mode::Guided).unwrap();
+        assert_ne!(normal.table.as_ref().unwrap().entries.as_ptr(), address);
+        let other = forecast_indices(4096, Mode::Pooled).unwrap();
+        let recovered = forecast_positions(4096, Mode::Pooled).unwrap();
+        assert_eq!(recovered.table.as_ref().unwrap().entries.as_ptr(), address);
+        assert!(other.table.as_ref().unwrap().entries.iter().all(Option::is_none));
+        assert!(forecast_indices(0, Mode::Pooled).is_none());
+        assert!(forecast_positions(257, Mode::Pooled).is_none());
     }
 
     #[test]

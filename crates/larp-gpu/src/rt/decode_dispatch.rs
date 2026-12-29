@@ -6,6 +6,8 @@ use std::sync::Once;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::DecoderSpace;
+use crate::joint_gpu::retained;
+use super::record_storage::{Slot, Storage};
 use super::{HostList, Pass, decoded_indices, decoded_positions, input_writes};
 
 const MAX: usize = 1024;
@@ -95,6 +97,7 @@ impl<const N: usize> Program<N> {
 
 #[derive(Default)]
 pub(super) struct Programs {
+    pooled: bool,
     indices: Option<Program<5>>,
     positions: Option<Program<4>>,
 }
@@ -103,6 +106,7 @@ impl Programs {
     pub(super) fn prepare(device: &ID3D12Device, indices: &Pass, positions: &Pass) -> Self {
         let Some(policy) = policy() else { return Self::default() };
         let result = Self {
+            pooled: retained::mode(false, false) == retained::Mode::Pooled,
             indices: if policy.indices { Program::make(device, indices, policy) } else { None },
             positions: if policy.positions { Program::make(device, positions, policy) } else { None },
         };
@@ -121,12 +125,18 @@ impl Programs {
 
     pub(super) fn indices(&self, list: &HostList, jobs: &[super::Job]) -> Option<Batch<'_, 5>> {
         let program = self.indices.as_ref()?;
-        Batch::start(program, jobs.iter().map(|j| j.decodes.len()), || list.decoder_argument_room(program.policy.space))
+        Batch::start(
+            program, jobs.iter().map(|j| j.decodes.len()), || list.decoder_argument_room(program.policy.space),
+            self.pooled.then_some(&INDEX_CALLS),
+        )
     }
 
     pub(super) fn positions(&self, list: &HostList, jobs: &[super::Job]) -> Option<Batch<'_, 4>> {
         let program = self.positions.as_ref()?;
-        Batch::start(program, jobs.iter().map(|j| j.positions.len()), || list.decoder_argument_room(program.policy.space))
+        Batch::start(
+            program, jobs.iter().map(|j| j.positions.len()), || list.decoder_argument_room(program.policy.space),
+            self.pooled.then_some(&POSITION_CALLS),
+        )
     }
 }
 
@@ -178,9 +188,17 @@ fn eligible<const N: usize>(calls: &[Call<N>], minimum: usize) -> bool {
     true
 }
 
+const KEEP: usize = 256;
+type Staging<const N: usize> = Storage<Call<N>, KEEP>;
+
+thread_local! {
+    static INDEX_CALLS: std::cell::Cell<Vec<Call<5>>> = const { std::cell::Cell::new(Vec::new()) };
+    static POSITION_CALLS: std::cell::Cell<Vec<Call<4>>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 pub(super) struct Batch<'a, const N: usize> {
     program: &'a Program<N>,
-    calls: Vec<Call<N>>,
+    calls: Staging<N>,
     limit: usize,
 }
 
@@ -207,6 +225,7 @@ fn suffix(policy: Policy, count: usize, limit: usize) -> usize {
 impl<'a, const N: usize> Batch<'a, N> {
     fn start(
         program: &'a Program<N>, counts: impl Iterator<Item = usize>, room: impl FnOnce() -> u64,
+        home: Option<&'static Slot<Call<N>>>,
     ) -> Option<Self> {
         let capacity = capacity(counts, program.policy.min)?;
         let Some(limit) = staging_limit(program.policy, room) else {
@@ -214,7 +233,7 @@ impl<'a, const N: usize> Batch<'a, N> {
             crate::trial_counts::RT_SMALL_GAP.add(1);
             return None;
         };
-        let mut calls = Vec::new();
+        let mut calls = Staging::new(home, capacity);
         calls.try_reserve_exact(capacity).ok()?;
         Some(Self { program, calls, limit })
     }
@@ -321,6 +340,27 @@ impl<'a, const N: usize> Batch<'a, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_reuses_only_small_empty_vectors_and_respects_the_worker_bound() {
+        INDEX_CALLS.with(|s| s.set(Vec::new()));
+        let mut calls = Staging::new(Some(&INDEX_CALLS), 12);
+        calls.try_reserve_exact(12).unwrap();
+        calls.push(Call { source: 0x1000, output: 0x2000, words: [1, 0, 0, 22, 4096], groups: 1 });
+        let p = calls.as_ptr();
+        drop(calls);
+        let mut full = Staging::new(Some(&INDEX_CALLS), MAX);
+        full.try_reserve_exact(MAX).unwrap();
+        assert_ne!(full.as_ptr(), p);
+        drop(full);
+        let again = Staging::new(Some(&INDEX_CALLS), 8);
+        assert_eq!(again.as_ptr(), p);
+        assert!(again.is_empty());
+        let tables = 64 * (std::mem::size_of::<Option<(u64, [u32; 4], u64)>>()
+            + std::mem::size_of::<Option<(u64, [u32; 5], u64)>>());
+        let commands = KEEP * (std::mem::size_of::<Call<4>>() + std::mem::size_of::<Call<5>>());
+        assert!(commands + tables + 2 * 1024 <= 28 * 1024);
+    }
 
     #[test]
     fn require_an_independent_native_decoder_and_bounded_requests() {
@@ -466,6 +506,7 @@ mod tests {
     fn verify<const N: usize>(
         device: &ID3D12Device, pass: &Pass, kind: D3D12_COMMAND_LIST_TYPE,
         input: &[u8], roots: &[([u32; N], u32)], expected: &[u8], mode: &str,
+        home: Option<&'static Slot<Call<N>>>,
     ) {
         use super::super::cpu_overhaul_tests::warp_heap_buffer;
         use crate::host::transition;
@@ -521,7 +562,21 @@ mod tests {
             );
             let space = program.policy.space;
             assert_eq!(staging.room(space), (room * STRIDE as usize) as u64);
-            let mut batch = Batch::start(&program, [COUNT].into_iter(), || staging.room(space)).unwrap();
+            // Seed the spare with a stale record. Require the same empty
+            // allocation on entry and after recording, even on refusal.
+            let saved = home.map(|slot| {
+                let mut v = Staging::new(Some(slot), COUNT);
+                v.try_reserve_exact(COUNT).unwrap();
+                v.push(Call { source: 0, output: 0, words: [u32::MAX; N], groups: 0 });
+                let p = v.as_ptr();
+                drop(v);
+                p
+            });
+            let mut batch = Batch::start(&program, [COUNT].into_iter(), || staging.room(space), home).unwrap();
+            assert!(batch.calls.is_empty());
+            if let Some(p) = saved {
+                assert_eq!(p, batch.calls.as_ptr());
+            }
             list.SetComputeRootSignature(&pass.root);
             for (i, &(words, groups)) in roots.iter().enumerate() {
                 let source = in_buffer.GetGPUVirtualAddress() + (i * SLOT) as u64;
@@ -555,6 +610,12 @@ mod tests {
             });
             assert!(reserved);
             assert_eq!(count, grouped);
+            drop(batch);
+            if let Some(p) = saved {
+                let spare = Staging::new(home, COUNT);
+                assert!(spare.is_empty());
+                assert_eq!(p, spare.as_ptr());
+            }
             assert_eq!(staging.room(space), 0);
             drop(staging);
             args.Unmap(0, None);
@@ -640,10 +701,12 @@ mod tests {
         }
         for kind in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
             for mode in ["full", "tail", "refuse", "slack", "reuse", "guarded", "stale"] {
-                verify(&device, &indices, kind, &ib, &ir, &decoded, mode);
-                verify(&device, &positions, kind, &vb, &vr, &xyz, mode);
+                for pooled in [false, true] {
+                    verify(&device, &indices, kind, &ib, &ir, &decoded, mode, pooled.then_some(&INDEX_CALLS));
+                    verify(&device, &positions, kind, &vb, &vr, &xyz, mode, pooled.then_some(&POSITION_CALLS));
+                }
             }
         }
-        eprintln!("WARP decoder dispatch verified for 496 direct and 176 indirect outputs");
+        eprintln!("WARP decoder dispatch verified for 992 direct and 352 indirect outputs");
     }
 }

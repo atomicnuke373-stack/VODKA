@@ -282,7 +282,7 @@ mod tests {
             cpu_overhaul_tests::warp_heap_buffer, decoded_positions, pass, position_key,
         };
         use crate::host::transition;
-        use crate::joint_gpu::{Extra, retained::Mode as Reuse};
+        use crate::joint_gpu::retained::{self, Mode as Reuse};
         use windows::Win32::Graphics::Direct3D12::*;
 
         const DATA: u64 = 10 * 1024;
@@ -308,7 +308,7 @@ mod tests {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: kind, ..Default::default()
             }).unwrap();
-            for (reuse, mode) in [Reuse::Compact, Reuse::Indexed, Reuse::Guided].into_iter().flat_map(|reuse| {
+            for (reuse, mode) in [Reuse::Compact, Reuse::Indexed, Reuse::Guided, Reuse::Pooled].into_iter().flat_map(|reuse| {
                 [None, Some(Mode::Changed), Some(Mode::Span), Some(Mode::Word)].map(|mode| (reuse, mode))
             }) {
                 let input = buffer(DATA, D3D12_HEAP_TYPE_UPLOAD);
@@ -351,7 +351,7 @@ mod tests {
                 list.SetComputeRootSignature(&shader.root);
                 let mut cache = RecentDecodes::<4>::default();
                 let mut forecast = RecentDecodes::<4> {
-                    extra: Some(Extra::forecast_for(raw, reuse).unwrap()), ..Default::default()
+                    extra: Some(retained::forecast_positions(raw, reuse).unwrap()), ..Default::default()
                 };
                 let mut predicted = DecodeCursor { base: 0, at: 0, packed: true };
                 for (i, count) in REQUESTS {
@@ -401,6 +401,6 @@ mod tests {
                 assert_eq!(difference, None, "unexpected position or modified padding in {mode:?} with {reuse:?}");
             }
         }
-        eprintln!("WARP compact positions verified for four input paths and three reuse policies");
+        eprintln!("WARP compact positions verified for four input paths and four reuse policies");
     }
 }
