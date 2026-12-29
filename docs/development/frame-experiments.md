@@ -575,6 +575,18 @@ All three scan trials check active writes to that mirror before planning. For in
 
 Run the same scene with the switch unset, then `fenced`, `check`, then `slots`. Compare `slots` to `fenced` to isolate collection time. Compare each to unset for total effect. Record added read and stale waits, stale pages, relay activity, comparisons, visual motion and frame tails. Stop on a new race, missing output, device removal or an unaccounted ordering change. Simulation cannot prove device ordering.
 
+#### Preparing the ranges to wait for
+
+All scan trials now combine adjacent and overlapping declarations in the order encountered. The planner keeps every original list occurrence. The wait check alone uses the combined ranges. A reversed sequence can be flipped once. A change of direction in a small set uses ordered insertion. Beyond 16 ranges, a change of direction selects the original sort and merge on the reduced input. Empty ranges stay empty. Only a single mirror's writes are combined at a time. Reuse scratch within the submission thread and release it above the ordinary 256 KiB retention limit.
+
+With `check`, also rebuild the original sorted union independently for each mirror. A disagreement logs `snapshot wait range mismatch`, increments the diagnostics mismatch counter and uses the original union. Check the raw log even with diagnostics disabled. Any disagreement invalidates the run.
+
+The first simulation still sorted 598 of 600 descending batches. After handling both directions, the model matched the original union on all 390,625 ordered four-write inputs with endpoints from 0 through 4, including reversed endpoints. It also matched 4,200 larger batches with 2,109,986 nonempty input ranges. Of those, 653 batches sent 329,904 ranges to the general sort. Sorted, descending, repeated, sparse ascending and short repeated blocks needed no general sort. The counts exclude the cost of insertion, comparisons and memory movement. They do not predict CPU or frame time.
+
+A separate model compared the last relevant submission against an exhaustive overlap test across 40,000 submissions with 5,104,610 write declarations. The target agreed in all cases. Treating disjoint spans as one, dropping all but the first span, including an ineligible mirror or ignoring ownership each caused discrepancies when deliberately injected.
+
+The isolated WARP check uses mapped resources, real `Step::GpuWrite` values, flight tracking, repeated lists, aliases, completion and snapshot refresh. It substitutes a local completion callback for the global relay and submits no GPU commands. Verify the live relay and its timing separately on both hardware families.
+
 A job can contain many parts. Each part covers at most 1 MiB, touching up to 17 pieces with an unaligned start. The mask reserves an invalid value so an unpublished result cannot silently look unchanged. Only the returned list is compacted. The checks never re-read the live data to simulate a second instant. The comparison width, bytes, ordering, worker count, snapshots and GPU work are unchanged. No cache invalidation is needed.
 
 Run the [focused suite](check-experiments.md) including empty, unaligned and many small views. Start with all three snapshot checks. Inspect open ranges, copy-back races and changed bytes. Compare scan time and pool waits for both submission and relay threads, dense versus sparse changes, small jobs and peak CPU memory. Slots retain the job descriptions through result assembly and use four bytes per part plus the job index list. Reduced locking does not reduce the volume of data compared. Keep checking separate frame times and visual output.

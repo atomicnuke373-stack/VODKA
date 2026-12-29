@@ -97,7 +97,7 @@ const mismatches = ["SNAP_MISMATCH", "RETURN_MISMATCH", "SCAN_MISMATCH"];
 // An error can arrive after the last complete sample. Fail closed on
 // a reported comparison failure even if that counter never reached disk.
 const invalidOutput = [
-    "missing snapshot comparison result", "CPU snapshot gap mismatch", "snapshot comparison order mismatch",
+    "missing snapshot comparison result", "CPU snapshot gap mismatch", "snapshot comparison order mismatch", "snapshot wait range mismatch",
     "snapshot return group mismatch", "snapshot return span mismatch",
     "snapshot merge budget mismatch", "snapshot merge prefix mismatch",
     "snapshot merge output mismatch", "snapshot merge store mismatch",

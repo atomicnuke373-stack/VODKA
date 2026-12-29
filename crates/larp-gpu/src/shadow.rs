@@ -897,6 +897,11 @@ pub(crate) fn protect_scans() -> bool {
 }
 
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn check_scan_ranges() -> bool {
+    scan_results::mode() == scan_results::Mode::Check
+}
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 impl Flights {
     /// The most recent submission that still holds at least one of these
     /// bytes. Ranges of a single host copy, joined and sorted. Submission
@@ -916,6 +921,39 @@ impl Flights {
 
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 impl Shadow {
+    #[cfg(all(test, windows))]
+    pub(crate) fn mirror_for_scan_test(
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        declarations: &[(u64, usize, usize)],
+    ) -> Arc<Self> {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE};
+        // Real backing and persistent mapping. Only the metadata is used.
+        // The synthetic address space starts at zero. Nothing is submitted.
+        let buffer = crate::device_test::warp_heap_buffer(device, CARD_LEAST, D3D12_HEAP_TYPE_UPLOAD).unwrap();
+        let mut data = std::ptr::null_mut();
+        // SAFETY: live WARP upload resource, zero CPU reads. The resource
+        // outlives the mapping and its final release invalidates the pointer.
+        let gpu = unsafe {
+            buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut data)).unwrap();
+            buffer.GetGPUVirtualAddress()
+        };
+        assert!(!data.is_null());
+        let mut copy = Self::new(buffer, data.cast(), gpu, 0, CARD_LEAST);
+        let pending = copy.pending.get_mut().unwrap();
+        let flights = copy.flights.get_mut().unwrap();
+        for &(number, from, to) in declarations {
+            assert!(number != 0 && from < to && to <= CARD_LEAST as usize);
+            let range = (from, to);
+            flights.declare(range, number);
+            if !pending.contains(&range) {
+                pending.push(range);
+                pending.closed.insert(range);
+            }
+        }
+        *copy.has_pending.get_mut() = !pending.is_empty();
+        Arc::new(copy)
+    }
+
     pub(crate) fn scan_pending(&self) -> bool {
         !self.owned && !self.carded() && self.has_pending.load(Ordering::Acquire)
     }

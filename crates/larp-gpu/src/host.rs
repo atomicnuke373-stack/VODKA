@@ -42,6 +42,8 @@ mod vblanks;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod return_ranges;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod scan_fence;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod heap_groups;
 mod fedscatter;
 #[cfg(feature = "compiler-trials")]
@@ -12153,6 +12155,8 @@ struct RefreshSpan {
 struct SubmitCopies {
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     scan_owners: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    scan_ranges: Vec<(usize, usize)>,
     items: Vec<CardStep>,
     has_run: bool,
     // (list, from, to) for each shadow. Keep disjoint shader writes separate.
@@ -12185,33 +12189,46 @@ impl SubmitCopies {
         if self.scan_owners.is_empty() {
             return;
         }
+        self.settle_scans(crate::shadow::check_scan_ranges(), finished, |last| {
+            sendprep::blocked();
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::SCAN_WAITS.add(1);
+            relay_wait(WHY_READ, |_| finished() >= last);
+            line()
+        });
+    }
+
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    fn settle_scans<L: std::ops::Deref<Target = Line>>(
+        &mut self, check: bool, complete: impl FnOnce() -> u64, wait: impl FnOnce(u64) -> L,
+    ) {
         let mut last = 0;
-        let mut ranges = Vec::new();
         #[cfg(feature = "diagnostics")]
         crate::trial_counts::SCAN_OWNERS.add(self.scan_owners.len() as u64);
         for (owner, shadow) in self.scan_owners.drain() {
             let writes = &self.gpu_writes[&owner];
-            ranges.clear();
-            join_ranges(&mut ranges, writes.iter().map(|&(_, a, b)| (a, b)));
-            last = last.max(shadow.scan_through(&ranges));
+            scan_fence::prepare(&mut self.scan_ranges, writes, check);
+            last = last.max(shadow.scan_through(&self.scan_ranges));
         }
         // There are no list, copy, snapshot or flight locks held here.
         // FINISHED advances only after the relay has compared, merged
         // and retired the landed declarations. The submission lock keeps
         // subsequent writes out while we pick and wait for this point.
-        if last > finished() {
-            sendprep::blocked();
-            #[cfg(feature = "diagnostics")]
-            crate::trial_counts::SCAN_WAITS.add(1);
-            relay_wait(WHY_READ, |_| finished() >= last);
-            self.snapshot(&line());
+        if last > complete() {
+            self.snapshot(&wait(last));
         }
     }
 
     fn gather(&mut self, list: usize, steps: &[Step]) {
-        let checking = !self.written.is_empty();
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        let protect = checking && crate::shadow::protect_scans();
+        let protect = !self.written.is_empty() && crate::shadow::protect_scans();
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let protect = false;
+        self.gather_steps(list, steps, protect);
+    }
+
+    fn gather_steps(&mut self, list: usize, steps: &[Step], _protect: bool) {
+        let checking = !self.written.is_empty();
         for (i, step) in steps.iter().enumerate() {
             if checking && let Some(item) = CardStep::of(list, i, step) {
                 match item.kind {
@@ -12219,7 +12236,7 @@ impl SubmitCopies {
                     CardKind::GpuWrite => {
                         self.gpu_writes.entry(item.shadow_ptr).or_default().push((list, item.from, item.to));
                         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-                        if protect
+                        if _protect
                             && let Step::GpuWrite(shadow, ..) = step
                             && shadow.scan_pending()
                             && touches(&self.written, item.from, item.to)
@@ -12248,7 +12265,10 @@ impl SubmitCopies {
 
     fn reset(&mut self) {
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        self.scan_owners.clear();
+        {
+            self.scan_owners.reuse();
+            self.scan_ranges.reuse();
+        }
         self.items.clear();
         self.has_run = false;
         self.gpu_writes.reuse();

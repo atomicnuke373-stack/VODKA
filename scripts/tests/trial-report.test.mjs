@@ -382,7 +382,7 @@ test("any snapshot mismatch invalidates the entire input even after its last sam
     }
     for (const message of [
         "missing snapshot comparison result", "CPU snapshot gap mismatch", "snapshot return group mismatch", "snapshot return span mismatch",
-        "snapshot comparison order mismatch", "snapshot merge budget mismatch", "snapshot merge prefix mismatch",
+        "snapshot comparison order mismatch", "snapshot wait range mismatch", "snapshot merge budget mismatch", "snapshot merge prefix mismatch",
         "snapshot merge output mismatch", "snapshot merge store mismatch",
     ]) {
         for (const first of [sample, next, memory, transfer]) {

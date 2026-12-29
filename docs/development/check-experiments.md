@@ -34,7 +34,7 @@ The first command only prints the plan and works on other platforms. The second 
 | Slab sizes | 11 continuation controls and 30 tests in each trial build |
 | Heap upload groups | 7 continuation controls, 15 trial tests and 16 diagnostic tests |
 | Merging CPU and GPU changes | 4 continuation controls and 9 tests in each trial build |
-| Comparison workers | 9 continuation controls and 17 tests in each trial build |
+| Comparison workers | 9 continuation controls and 22 tests in each trial build |
 | Returning GPU writes | 5 continuation controls and 12 tests in each trial build |
 | CPU snapshots | 6 continuation controls and 11 tests in each trial build |
 | Live instance arrays | 6 continuation controls and 14 tests in each trial build |
@@ -42,10 +42,10 @@ The first command only prints the plan and works on other platforms. The second 
 | Texture selection | 5 GPU tests and 4 Play binary tests in each trial build |
 | Translator queue | 10 continuation controls and 16 tests in each trial build |
 | Fed snapshot planning | Five continuation controls and 12 tests in each trial build |
-| WARP | Seventeen separate runs with their exact completion messages, including both builds of the clamp, split, instance, resource ownership, heap upload and fed snapshot tests |
+| WARP | Nineteen separate runs with their exact completion messages, including both builds of the clamp, split, instance, resource ownership, heap upload, fed snapshot and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1011 Rust test executions including repeated controls, 45 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1023 Rust test executions including repeated controls, 45 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -98,7 +98,7 @@ In v4, the five new groups in `work`, `observed` and `fallback` have separate ev
 | Heap scatter | `HEAP_CONTROL` counts ordinary pages. `HEAP_DECLINED` counts failed helper creation attempts. The trial records `HEAP_PAGES` and `HEAP_GROUPS`. Each page contributes its own difference from one group per entry to `HEAP_SAVED`. `HEAP_INDEXED`, `HEAP_SPLIT` and `HEAP_BANDS` count pages that used an index, both runs or packed boundaries. A uniform page can have none of the three. Dispatch recording does not prove GPU completion. |
 | Snapshot gaps | `SNAP_LOCAL` and `SNAP_SPILL` separate inline plans from lists that needed external storage. A spill still uses the alternative planner. |
 | Returns | `RETURN_BORROW` and `RETURN_REBUILD` count groups, including a required rebuild for multiple flights. At the range level `RETURN_VIEW`, `RETURN_JOIN` and `RETURN_SPILL` count nonempty inputs that borrowed, used inline storage or needed external storage. |
-| Comparison workers | `SCAN_SMALL` and `SCAN_PARTS` count pieces of work in a single job and in the worker result table, respectively. `SCAN_OWNERS` counts owners examined for overlap. `SCAN_WAITS` counts decisions to call the relay wait. The relay may finish before the wait starts. Neither is evidence of worker speed. |
+| Comparison workers | `SCAN_SMALL` and `SCAN_PARTS` count pieces of work in a single job and in the worker result table, respectively. `SCAN_OWNERS` counts owners examined for overlap. `SCAN_WAITS` counts decisions to call the relay wait. The relay may finish before the wait starts. Neither is evidence of worker speed. `SCAN_MISMATCH` includes the comparison of per-mirror wait ranges in `check` mode. Reject even one mismatch. |
 | CPU merges | `MERGE_LAZY` counts requests that initially deferred a page. `MERGE_ALLOC` counts temporary pages subsequently allocated. `MERGE_ACCEPT` and `MERGE_DECLINE` count accepted and over-budget page spans. Refusal returns to the settle path. `MERGE_STREAM_BYTES` counts input bytes considered for streaming. These totals exclude comparison-only runs. |
 
 The `transfers` section keeps the recorded and avoided groups, encoding counts, wait attempts, deferred requests, temporary page bytes, refusals and streamed bytes separate. Counts can move across sample boundaries. Never subtract two independent readings to claim saved bytes. The totals describe CPU allocation traffic and work recorded on a command list. They cannot establish VRAM peaks, shader occupancy or FPS.

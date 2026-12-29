@@ -403,8 +403,17 @@ const scanBase = [
         "wide_panic_runs_same_chunk_siblings_and_wakes_submitter",
     ]),
 ];
+const scanFence = "host::scan_fence::tests::warp_checks_the_submit_path_for_repeated_and_aliased_writes";
+const scanFenceMarker = "WARP scan fence verified repeated lists, distinct mirrors, retirement and refresh";
 const scanChecks = [
     ...scanBase,
+    ...names("host::scan_fence::tests", [
+        "ordered_lists_reverse_lists_duplicates_and_bridges_avoid_sorting",
+        "every_order_of_four_small_writes_matches_the_original_union",
+        "out_of_order_changes_cross_the_insertion_limit_without_losing_gaps",
+        "checked_wait_restores_missing_and_wrong_owner_ranges",
+        "scratch_reuses_normal_storage_and_releases_oversized_batches",
+    ]),
     ...names("shadow::scan_results::tests", [
         "scan_modes_require_no_mods_and_exclude_joint_runs",
         "every_mask_including_the_seventeenth_bit_keeps_partial_edges",
@@ -872,6 +881,8 @@ export function plan() {
         suite("Returned slots control", gpu, "continuation", slotBase),
         suite("Returned slots", gpu, "compiler-trials", slotChecks),
         suite("Returned slots diagnostics", gpu, "compiler-trials,diagnostics", slotChecks),
+        suite("Scan fence", gpu, "compiler-trials", [scanFence], scanFenceMarker),
+        suite("Scan fence diagnostics", gpu, "compiler-trials,diagnostics", [scanFence], scanFenceMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
