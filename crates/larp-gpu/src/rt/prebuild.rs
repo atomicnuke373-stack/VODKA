@@ -31,15 +31,28 @@ fn pair(low: u32, high: u32) -> u64 {
     u64::from(low) | (u64::from(high) << 32)
 }
 
+#[cfg(test)]
 fn shape(inputs: &Inputs, geometries: &[Geometry]) -> Option<Key> {
     shape_with(inputs, geometries, |_| 0)
 }
 
+#[cfg(test)]
 fn shape_with(inputs: &Inputs, geometries: &[Geometry], pending: impl Fn(usize) -> u32) -> Option<Key> {
+    let mut value = Key::new();
+    encode_shape(&mut value, inputs, geometries, pending)?;
+    Some(value)
+}
+
+fn encode_shape(
+    key: &mut Key,
+    inputs: &Inputs,
+    geometries: &[Geometry],
+    pending: impl Fn(usize) -> u32,
+) -> Option<()> {
+    debug_assert!(key.is_empty());
     if inputs.DescsLayout != D3D12_ELEMENTS_LAYOUT_ARRAY {
         return None;
     }
-    let mut key = Key::new();
     key.push(pair(inputs.Type.0 as u32, inputs.Flags.0 as u32));
     match inputs.Type {
         D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL if geometries.is_empty() => {
@@ -78,7 +91,7 @@ fn shape_with(inputs: &Inputs, geometries: &[Geometry], pending: impl Fn(usize) 
         }
         _ => return None,
     }
-    Some(key)
+    Some(())
 }
 
 // The map compares full slices, including on hash collisions. The clock
@@ -123,6 +136,8 @@ pub(super) struct Memo {
     stats: [Stats; 4],
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     defer: bool,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pooled: bool,
 }
 
 impl Memo {
@@ -132,8 +147,10 @@ impl Memo {
             return Some(Box::new(Self::new()));
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        if value == "defer" && deferred::allowed() {
-            return Some(Box::new(Self { defer: true, ..Self::new() }));
+        if let Some((defer, pooled)) = deferred::options(&value)
+            && deferred::allowed()
+        {
+            return Some(Box::new(Self { defer, pooled, ..Self::new() }));
         }
         None
     }
@@ -144,6 +161,8 @@ impl Memo {
             stats: Default::default(),
             #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
             defer: false,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            pooled: false,
         }
     }
 
@@ -155,36 +174,56 @@ impl Memo {
         healthy: impl Fn() -> bool,
         driver: impl FnOnce() -> Info,
     ) -> Info {
-        self.query_with(inputs, site, || shape(inputs, geometries), healthy, |timer| timer.time(driver))
+        self.query_with(
+            inputs,
+            site,
+            |key| encode_shape(key, inputs, geometries, |_| 0),
+            healthy,
+            |timer| timer.time(driver),
+        )
     }
 
     fn query_with(
         &self,
         inputs: &Inputs,
         site: Site,
-        encode: impl FnOnce() -> Option<Key>,
+        encode: impl FnOnce(&mut Key) -> Option<()>,
         healthy: impl Fn() -> bool,
         driver: impl FnOnce(&Counter) -> Info,
     ) -> Info {
         let top = inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
         let stats = &self.stats[site as usize * 2 + usize::from(top)];
+        let run = |key: &mut Key| self.lookup(stats, key, encode, healthy, driver);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.pooled && deferred::large(inputs) {
+            let (result, _reused) = deferred::with_key(run);
+            #[cfg(feature = "diagnostics")]
+            stats.deferred.record_key(_reused);
+            return result;
+        }
+        run(&mut Key::new())
+    }
+
+    fn lookup(
+        &self,
+        stats: &Stats,
+        key: &mut Key,
+        encode: impl FnOnce(&mut Key) -> Option<()>,
+        healthy: impl Fn() -> bool,
+        driver: impl FnOnce(&Counter) -> Info,
+    ) -> Info {
         let direct = || driver(&stats.driver_ns);
         let lock = || {
             stats
                 .lock_ns
                 .time(|| self.cache.lock().unwrap_or_else(|e| e.into_inner()))
         };
-        let Some(key) = stats
-            .key_ns
-            .time(encode)
-            .filter(|_| healthy())
-        else {
+        if stats.key_ns.time(|| encode(key)).is_none() || !healthy() {
             stats.bypasses.add(1);
             return direct();
-        };
-        stats
-            .key_bytes
-            .add(std::mem::size_of_val(key.as_slice()) as u64);
+        }
+        let key = key.as_slice();
+        stats.key_bytes.add(std::mem::size_of_val(key) as u64);
         let hit = {
             let mut guard = lock();
             let Some(clock) = guard.as_mut() else {
@@ -192,7 +231,7 @@ impl Memo {
                 stats.bypasses.add(1);
                 return direct();
             };
-            clock.get(&key)
+            clock.get(key)
         };
         if let Some(info) = hit {
             if !stats.validate_hit() {
@@ -210,7 +249,7 @@ impl Memo {
         let Some(clock) = guard.as_mut() else {
             return info;
         };
-        let current = clock.get(&key);
+        let current = clock.get(key);
         if let Some(previous) = hit.into_iter().chain(current).find(|&old| old != info) {
             let stale = guard.take();
             drop(guard);
@@ -224,7 +263,7 @@ impl Memo {
         } else if !ok || info.ResultDataMaxSizeInBytes == 0 {
             stats.bypasses.add(1);
         } else if current.is_none() {
-            clock.insert(&key, info);
+            clock.insert(key, info);
         }
         info
     }

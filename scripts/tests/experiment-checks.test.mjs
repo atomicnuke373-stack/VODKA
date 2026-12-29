@@ -18,7 +18,7 @@ function complete(step) {
 
 test("all selectors are literal, bounded, isolated and checked", () => {
     const suites = plan().filter(step => step.kind === "rust");
-    assert.deepEqual(suites.map(s => s.expected.length), [47, 8, 60, 8, 94, 3, 9, 12, 14, 1, 1, 1, 1, 1]);
+    assert.deepEqual(suites.map(s => s.expected.length), [47, 8, 60, 8, 94, 3, 9, 16, 19, 1, 1, 1, 1, 1]);
     for (const step of suites) {
         const { args, expected, marker } = step;
         assert.ok(args.includes("--lib") && args.includes("--locked") && args.includes("--exact"));

@@ -221,6 +221,10 @@ const prebuildBase = names("rt::prebuild::tests", [
     "reentrant_disagreement_disables_even_other_keys",
 ]);
 const prebuildTrial = names("rt::prebuild::deferred::tests", [
+    "large_key_storage_has_an_explicit_mode_and_size_boundary",
+    "storage_is_empty_on_return_and_never_shared_with_nested_queries",
+    "nested_misses_kept_across_key_reuse_and_invalid_encodings",
+    "pooled_workers_publish_owned_keys_and_keep_devices_independent",
     "require_a_supported_pending_triangle_job",
     "projected_keys_and_refit_signatures_match_full_copies",
     "title_hits_skip_copies_but_bypasses_keep_adjusted_inputs",
@@ -276,6 +280,7 @@ export function plan() {
         suite("Deferred sizing", gpu, "compiler-trials", [...prebuildBase, ...prebuildTrial]),
         suite("Deferred diagnostic sampling", gpu, "compiler-trials,diagnostics", [
             ...prebuildBase, ...prebuildTrial,
+            "rt::prebuild::deferred::tests::key_loan_counts_exclude_inline_queries_and_include_unhealthy_bypasses",
             "rt::prebuild::tests::sampled_hit_returns_direct_value_and_disables_on_mismatch",
             "rt::prebuild::deferred::tests::sampled_projected_disagreement_disables_the_same_device_cache",
         ]),

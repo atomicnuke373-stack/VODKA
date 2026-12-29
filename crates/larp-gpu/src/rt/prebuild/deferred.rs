@@ -3,7 +3,7 @@
 //! ordinary fully adjusted descriptions. Never patch a live job.
 
 use super::super::{Job, PERFORM_UPDATE, Ready, SizingGeometry, geom_signature_with, host_inputs, sizing_geometries};
-use super::{Geometry, Info, Inputs, MAX_TRIANGLES, Memo, Site, shape_with};
+use super::{Geometry, Info, Inputs, MAX_TRIANGLES, Memo, Site, encode_shape};
 use windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
 
 fn select(native: bool, hardware: bool, clean: bool, mixed: bool) -> bool {
@@ -20,6 +20,51 @@ pub(super) fn allowed() -> bool {
         std::env::var("LARP_NO_MODS").as_deref() == Ok("1"),
         mixed || crate::joint::active(),
     )
+}
+
+// An OS thread retains space for at most one large, empty key. None of
+// the cache's Arc slices reference this allocation. Take ownership before
+// calling into the memo so even a reentrant driver call gets private space.
+const WORDS: usize = 2 + 4 * MAX_TRIANGLES;
+// Permit allocator rounding while bounding retained capacity to 2 KiB.
+const MAX_SPARE: usize = 256;
+
+thread_local! {
+    static SPARE: std::cell::Cell<Option<super::Key>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn options(value: &std::ffi::OsStr) -> Option<(bool, bool)> {
+    match value.to_str()? {
+        "defer" => Some((true, false)),
+        "pooled" => Some((false, true)),
+        "combined" => Some((true, true)),
+        _ => None,
+    }
+}
+
+pub(super) fn large(inputs: &Inputs) -> bool {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_ELEMENTS_LAYOUT_ARRAY, D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+    };
+    inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
+        && inputs.DescsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY
+        && (3..=MAX_TRIANGLES).contains(&(inputs.NumDescs as usize))
+}
+
+pub(super) fn with_key<T>(f: impl FnOnce(&mut super::Key) -> T) -> (T, bool) {
+    let loan = SPARE.try_with(|slot| slot.take()).ok().flatten();
+    let reused = loan.is_some();
+    let mut key = loan.unwrap_or_else(|| super::Key::with_capacity(WORDS));
+    debug_assert!(key.is_empty());
+    let result = f(&mut key);
+    key.clear();
+    // No TLS borrow or cache mutex spans a driver call. On a
+    // nested return discard the surplus allocation outside TLS access.
+    // An unavailable slot or unwinding just drops the temporary key.
+    if (WORDS..=MAX_SPARE).contains(&key.capacity()) {
+        let _ = SPARE.try_with(|slot| slot.replace(Some(key)));
+    }
+    (result, reused)
 }
 
 // Each byte augments only its own descriptor. OR preserves any addresses
@@ -55,12 +100,26 @@ pub(super) struct Totals {
     requests: super::Counter,
     materialized: super::Counter,
     avoided_bytes: super::Counter,
+    key_loans: super::Counter,
+    key_reuses: super::Counter,
 }
 
 #[cfg(feature = "diagnostics")]
 impl Totals {
+    pub(super) fn record_key(&self, reused: bool) {
+        self.key_loans.add(1);
+        self.key_reuses.add(u64::from(reused));
+    }
+
     pub(super) fn report(&self, site: &str) {
         use std::sync::atomic::Ordering::Relaxed;
+        let loans = self.key_loans.0.load(Relaxed);
+        if loans != 0 {
+            tracing::debug!(
+                site, loans, reused = self.key_reuses.0.load(Relaxed),
+                "RT prebuild key storage"
+            );
+        }
         let requests = self.requests.0.load(Relaxed);
         if requests != 0 {
             tracing::debug!(
@@ -88,7 +147,7 @@ fn size(
     let info = memo.query_with(
         &inputs,
         Site::Job,
-        || shape_with(&inputs, &job.geometries, |i| u32::from(pending.0[i])),
+        |key| encode_shape(key, &inputs, &job.geometries, |i| u32::from(pending.0[i])),
         healthy,
         |timer| {
             // Miss, validation sample or bypass. No pointer into the
@@ -134,7 +193,7 @@ pub(in crate::rt) fn try_job(ready: &Ready, job: &Job) -> Option<(Info, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rt::{ALLOW_UPDATE, Placement, geom_signature, prebuild::shape};
+    use crate::rt::{ALLOW_UPDATE, Placement, geom_signature, prebuild::{shape, shape_with}};
     use std::cell::Cell;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE, D3D12_RAYTRACING_GEOMETRY_DESC_0,
@@ -195,6 +254,118 @@ mod tests {
             let t = unsafe { g.Anonymous.Triangles };
             [t.Transform3x4, t.IndexBuffer, t.VertexBuffer.StartAddress]
         }).collect()
+    }
+
+    #[test]
+    fn large_key_storage_has_an_explicit_mode_and_size_boundary() {
+        let mode = |s: &str| options(std::ffi::OsStr::new(s));
+        assert_eq!(mode("defer"), Some((true, false)));
+        assert_eq!(mode("pooled"), Some((false, true)));
+        assert_eq!(mode("combined"), Some((true, true)));
+        for other in ["", "0", "1", "on", " pooled"] {
+            assert_eq!(mode(other), None);
+        }
+        for n in 0..=33 {
+            let job = fixture(n, 0, 7);
+            let inputs = host_inputs(false, ALLOW_UPDATE, job.count, &job.geometries, 0);
+            assert_eq!(large(&inputs), (3..=32).contains(&n));
+            assert!(!large(&host_inputs(true, 0, n as u32, &[], STAND_IN)));
+        }
+    }
+
+    #[test]
+    fn storage_is_empty_on_return_and_never_shared_with_nested_queries() {
+        let _ = SPARE.with(|slot| slot.take());
+        let (address, reused) = with_key(|outer| {
+            assert!(outer.is_empty());
+            outer.extend_from_slice(&[17; WORDS]);
+            let (_, inner_reused) = with_key(|inner| {
+                assert!(inner.is_empty());
+                assert_ne!(inner.as_ptr(), outer.as_ptr());
+                inner.extend_from_slice(&[19; WORDS]);
+            });
+            assert!(!inner_reused);
+            assert_eq!(outer.as_slice(), &[17; WORDS]);
+            outer.as_ptr()
+        });
+        assert!(!reused);
+        let (_, reused) = with_key(|key| {
+            assert!(key.is_empty());
+            assert_eq!(key.as_ptr(), address);
+            key.reserve_exact(MAX_SPARE + 1);
+        });
+        assert!(reused);
+        assert!(SPARE.with(|slot| slot.take()).is_none());
+    }
+
+    #[test]
+    fn nested_misses_kept_across_key_reuse_and_invalid_encodings() {
+        let memo = Memo { defer: true, pooled: true, ..Memo::new() };
+        let first = fixture(32, 0, 7);
+        let second = fixture(3, 5, 1);
+        let outer = size(&memo, &first, STAND_IN, || true, |_, _| {
+            let inner = size(&memo, &second, STAND_IN, || true, |_, _| info(128));
+            assert_eq!(inner.unwrap().0, info(128));
+            info(2048)
+        });
+        assert_eq!(outer.unwrap().0, info(2048));
+
+        let mut broken = fixture(13, 1, 7);
+        broken.geometries[9].Type = D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS;
+        let inputs = host_inputs(false, 0, broken.count, &broken.geometries, 0);
+        assert_eq!(memo.query(&inputs, &broken.geometries, Site::Title, || true, || info(1024)), info(1024));
+        for (job, value) in [(&first, 2048), (&second, 128), (&first, 2048)] {
+            let result = size(&memo, job, STAND_IN, || true, |_, _| unreachable!());
+            assert_eq!(result.unwrap().0, info(value));
+            let mut adjusted = SizingGeometry::new();
+            let actual = sizing_geometries(job, STAND_IN, &mut adjusted);
+            let inputs = host_inputs(false, ALLOW_UPDATE, job.count, actual, 0);
+            assert_eq!(memo.query(&inputs, actual, Site::Title, || true, || unreachable!()), info(value));
+        }
+        assert_eq!(memo.cache.lock().unwrap().as_ref().unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn pooled_workers_publish_owned_keys_and_keep_devices_independent() {
+        let shared = Memo { pooled: true, ..Memo::new() };
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let shared = &shared;
+                scope.spawn(move || {
+                    let private = Memo { pooled: true, ..Memo::new() };
+                    for i in 0..90 {
+                        let n = 3 + (i + worker * 7) % 30;
+                        let job = fixture(n, 0, 7);
+                        let g = &job.geometries;
+                        let inputs = host_inputs(false, 0, job.count, g, 0);
+                        for (memo, value) in [(shared, n as u64), (&private, (n + 100) as u64)] {
+                            assert_eq!(memo.query(&inputs, g, Site::Title, || true, || info(value)), info(value));
+                        }
+                    }
+                    assert_eq!(private.cache.lock().unwrap().as_ref().unwrap().entries.len(), 30);
+                });
+            }
+        });
+        assert_eq!(shared.cache.lock().unwrap().as_ref().unwrap().entries.len(), 30);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn key_loan_counts_exclude_inline_queries_and_include_unhealthy_bypasses() {
+        let _ = SPARE.with(|slot| slot.take());
+        let memo = Memo { pooled: true, defer: true, ..Memo::new() };
+        for (n, healthy) in [(1, true), (2, true), (3, true), (32, true), (3, false), (32, true)] {
+            let job = fixture(n, 0, 7);
+            let answer = size(&memo, &job, STAND_IN, || healthy, |_, _| info(1024));
+            assert_eq!(answer.unwrap().0, info(1024));
+        }
+        let totals = &memo.stats[2].deferred;
+        let read = |count: &super::super::Counter| count.0.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(read(&totals.key_loans), 4);
+        assert_eq!(read(&totals.key_reuses), 3);
+        assert_eq!(read(&totals.requests), 6);
+        assert_eq!(read(&totals.materialized), 5);
+        assert_eq!(read(&totals.avoided_bytes), 32 * size_of::<Geometry>() as u64);
     }
 
     #[test]
