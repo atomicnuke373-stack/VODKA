@@ -59,3 +59,15 @@ The calculation uses `MsBetweenAppStart` or `FrameTime` in milliseconds. It divi
 Reject mixed identities, missing swap-chain identification, gaps, unknown or generated frame labels and invalid metrics. Retain rows with a missing display measurement. The current format reports time **until** display, while the older format reports **duration** on screen. These can disagree. The [CSV writer](https://github.com/GameTechDev/PresentMon/blob/v2.6.1/PresentMon/CsvOutput.cpp) may label an unclassified or repeated frame as an application frame. This report is diagnostic only. It cannot establish native rendering, physical scanout, visual parity or release readiness.
 
 Run `node --test scripts/tests/presentmon.test.mjs`. Use synthetic fixtures in the repository. Reports contain no file names, process identities, swap-chain addresses or absolute timestamps.
+
+## Streaming decoded blocks
+
+Run `LARP_INFLATE_REUSE` in a development build without `continuation`, with `LARP_NO_MODS=1` and joint comparisons unset. Keep the same cache budget, pressure controls, store and codec. The experiment has no effect on shader or persistent storage formats.
+
+- `entries` uses one map entry when admitting a block that fits without eviction. It also takes the second-chance flag and removes a cold entry through the same lookup. Check duplicates before any eviction. When pressure reduces the budget, use the original entry handling.
+- `spares` stops at the first exact capacity while preserving first-smallest fit and order otherwise. Do not lock a worker's spare pool to return an empty list.
+- `both` combines those paths. Unset or 0 keeps the ordinary path.
+
+Run `cargo test --locked -p larp-hle --lib inflate_cache` with and without `continuation`. Check full shards, active copies, simultaneous requests, short decoded prefixes, allocation failures, pressure release and normal recovery. The paired tests compare allocation identity, held bytes, reference bits, FIFO order and the exact retired buffers. The buffer ceiling and one-eighth slack rule stay unchanged.
+
+Use the same timed streaming path with a moving camera and a stationary control. Inspect cache hits, evictions, queue waits and returned bytes separately from capture-free measurements. A reduction in bookkeeping need not change frame time. Repeat combined runs with the recording experiments, then remove each factor in turn to isolate any regression.

@@ -227,7 +227,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DRIVER_CACHE_TRIM", "LARP_DRIVER_CACHE_WARM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
     // Runtime allocation, read ownership and recording never change a description.
-    "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN",
+    "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_INFLATE_REUSE",
     "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS", "LARP_PIPELINE_BLOB_READ",
     "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
@@ -1561,13 +1561,13 @@ mod tests {
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
             "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS",
-            "LARP_PIPELINE_BLOB_READ", "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN",
+            "LARP_PIPELINE_BLOB_READ", "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_INFLATE_REUSE",
         ] {
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
                 for value in [
                     "0", "1", "rank", "bound", "join", "rescue", "observe", "borrow", "native",
-                    "direct", "spill", "adaptive", "index", "groups", "both",
+                    "direct", "spill", "adaptive", "index", "groups", "both", "entries", "spares",
                 ] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 pub(super) mod prefetch;
+mod reuse;
 
 const SHARDS: usize = 16;
 const MIB: usize = 1 << 20;
@@ -50,31 +51,60 @@ impl Shard {
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
     fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
+        self.insert_using::<false>(key, value, budget, retired);
+    }
+
+    fn insert_using<const FAST: bool>(
+        &mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>,
+    ) {
         let cost = value.capacity();
-        if cost > budget || self.data.contains_key(&key) {
+        if cost > budget {
             return;
         }
-        self.trim(budget - cost, MAX_ENTRIES - 1, retired);
+        let size = value.len();
+        if FAST && self.used <= budget - cost && self.order.len() < MAX_ENTRIES {
+            // No eviction. The original duplicate retains its own Arc and age.
+            let std::collections::hash_map::Entry::Vacant(slot) = self.data.entry(key) else { return };
+            slot.insert((value, false));
+        } else {
+            // A duplicate must never make space by evicting a live entry.
+            if self.data.contains_key(&key) {
+                return;
+            }
+            self.trim_using::<FAST>(budget - cost, MAX_ENTRIES - 1, retired);
+            self.data.insert(key, (value, false));
+        }
         self.order.push_back(key);
         self.used += cost;
         if let Some(n) = self.payload.counter() {
-            *n += value.len();
+            *n += size;
         }
-        self.data.insert(key, (value, false));
     }
 
     fn trim(&mut self, bytes: usize, entries: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
+        self.trim_using::<false>(bytes, entries, retired);
+    }
+
+    fn trim_using<const FAST: bool>(&mut self, bytes: usize, entries: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
         while self.used > bytes || self.order.len() > entries {
-            let Some(old) = self.order.pop_front() else {
-                return;
+            let Some(old) = self.order.pop_front() else { return };
+            let removed = if FAST {
+                let std::collections::hash_map::Entry::Occupied(mut slot) = self.data.entry(old) else { continue };
+                if std::mem::take(&mut slot.get_mut().1) {
+                    self.order.push_back(old);
+                    continue;
+                }
+                Some(slot.remove())
+            } else {
+                if let Some((_, referenced)) = self.data.get_mut(&old)
+                    && std::mem::take(referenced)
+                {
+                    self.order.push_back(old);
+                    continue;
+                }
+                self.data.remove(&old)
             };
-            if let Some((_, referenced)) = self.data.get_mut(&old)
-                && std::mem::take(referenced)
-            {
-                self.order.push_back(old);
-                continue;
-            }
-            if let Some((old, _)) = self.data.remove(&old) {
+            if let Some((old, _)) = removed {
                 self.used -= old.capacity();
                 if let Some(n) = self.payload.counter() {
                     *n -= old.len();
@@ -151,9 +181,17 @@ impl Spares {
     /// eighth of it: the cache is charged for whole buffers. Empty, and its
     /// old bytes are never exposed.
     fn take(&mut self, size: usize) -> Option<Vec<u8>> {
-        let (i, _) = self.idle.iter().enumerate()
-            .filter(|(_, data)| (size..=size + size / 8).contains(&data.capacity()))
-            .min_by_key(|(_, data)| data.capacity())?;
+        self.take_using::<false>(size)
+    }
+
+    fn take_using<const FAST: bool>(&mut self, size: usize) -> Option<Vec<u8>> {
+        let i = if FAST {
+            reuse::position(&self.idle, size)?
+        } else {
+            self.idle.iter().enumerate()
+                .filter(|(_, data)| (size..=size + size / 8).contains(&data.capacity()))
+                .min_by_key(|(_, data)| data.capacity())?.0
+        };
         let data = self.idle.remove(i);
         self.bytes -= data.capacity();
         Some(data)
@@ -191,7 +229,11 @@ fn lock_spares(spares: &Mutex<Spares>) -> MutexGuard<'_, Spares> {
 }
 
 fn take_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
-    let data = SPARES.with(|spares| lock_spares(spares).take(size))?;
+    let fast = reuse::mode().spares();
+    let data = SPARES.with(|spares| {
+        let mut held = lock_spares(spares);
+        if fast { held.take_using::<true>(size) } else { held.take(size) }
+    })?;
     // Never spend an output the cache would refuse for its slack.
     (data.capacity() <= limit).then_some(data)
 }
@@ -219,13 +261,18 @@ fn insert_and_collect(
 ) {
     debug_assert!(retired.is_empty());
     let _ = retired.try_reserve_exact(MAX_ENTRIES);
+    let entries = reuse::mode().entries();
     let mut shard = bucket.lock().unwrap_or_else(|e| e.into_inner());
     // Recheck late decodes under the lock. Leave oversized shards for the
     // pressure worker so a completing request never performs the sweep.
     let policy = pressure();
     let limit = policy.limit(limit);
     if policy == ZlibReclaim::Off || (limit != 0 && shard.used <= limit) {
-        shard.insert(key, decoded.clone(), limit, retired);
+        if entries && policy == ZlibReclaim::Off {
+            shard.insert_using::<true>(key, decoded.clone(), limit, retired);
+        } else {
+            shard.insert(key, decoded.clone(), limit, retired);
+        }
         drop(shard);
         if policy == ZlibReclaim::Off && decoded.capacity() <= limit && prefetch::enabled() {
             prefetch::publish(key);
@@ -629,6 +676,10 @@ impl Miss {
         RETIRED.with_borrow_mut(|retired| {
             let releases = RELEASES.load(Relaxed);
             insert_and_collect(shard(&key), key, &decoded, limit, retired);
+            // Empty retirement has nothing for the worker pool to retain.
+            if retired.is_empty() && reuse::mode().spares() {
+                return;
+            }
             // A buffer still being copied or written to disk is freed by its
             // last owner instead.
             keep_spares(releases, retired.drain(..).filter_map(Arc::into_inner));
