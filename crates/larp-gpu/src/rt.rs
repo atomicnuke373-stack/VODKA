@@ -10199,17 +10199,29 @@ mod meshlet_bounds_tests {
 
     #[test]
     fn decode_and_positions_enforce_bounds_and_nan_sanitize_on_gpu() {
-        use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, pass};
-        use windows::Win32::Graphics::Direct3D12::*;
-        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
-
         let Some(host) = crate::host::host() else {
             eprintln!("skipped: no host GPU here");
             return;
         };
-        let decode = pass(&host.device, "test decode", DECODE, &DECODE_ROOT)
+        verify_geometry(&host.device);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 WARP, run alone"]
+    fn warp_checks_geometry_inputs() {
+        let device = crate::device_test::warp().expect("D3D12 WARP device");
+        verify_geometry(&device);
+        eprintln!("WARP geometry inputs verified with bounds and output guards");
+    }
+
+    fn verify_geometry(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device) {
+        use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, pass};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let decode = pass(device, "test decode", DECODE, &DECODE_ROOT)
             .expect("DECODE PSO");
-        let positions = pass(&host.device, "test positions", POSITIONS, &POSITIONS_ROOT)
+        let positions = pass(device, "test positions", POSITIONS, &POSITIONS_ROOT)
             .expect("POSITIONS PSO");
 
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
@@ -10217,24 +10229,20 @@ mod meshlet_bounds_tests {
             ..Default::default()
         };
         // SAFETY: standalone D3D12 objects created on the live host device for this test.
-        let (queue, alloc, list, fence): (
+        let (queue, alloc, list): (
             ID3D12CommandQueue,
             ID3D12CommandAllocator,
             ID3D12GraphicsCommandList,
-            ID3D12Fence,
         ) = unsafe {
-            let q = host.device.CreateCommandQueue(&queue_desc).unwrap();
-            let a = host
-                .device
+            let q = device.CreateCommandQueue(&queue_desc).unwrap();
+            let a = device
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .unwrap();
-            let l: ID3D12GraphicsCommandList = host
-                .device
+            let l: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
                 .unwrap();
             l.Close().unwrap();
-            let f = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-            (q, a, l, f)
+            (q, a, l)
         };
 
         let make_buf = |heap_type: D3D12_HEAP_TYPE,
@@ -10257,17 +10265,36 @@ mod meshlet_bounds_tests {
             let mut out: Option<ID3D12Resource> = None;
             // SAFETY: valid buffer creation parameters.
             unsafe {
-                host.device
+                device
                     .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
                     .unwrap();
             }
             out.unwrap()
         };
 
-        let mut fence_val = 0u64;
-        let mut dispatch = |p: &Pass, srvs: u32, input: &[u8], constants: &[u32], out_len: usize| -> Vec<u8> {
-            let in_size = input.len().max(256) as u64;
-            let out_size = out_len.max(256) as u64;
+        let mut dispatched = 0usize;
+        let mut dispatch = |p: &Pass, srvs: u32, groups: u32, input: &[u8], constants: &[u32], out_len: usize| -> Vec<u8> {
+            // A lost last-group guard must fail the byte check without letting
+            // a lane run off the end of a root descriptor. Back the full
+            // launch, including unused lanes, with initialized storage.
+            let lanes = groups as usize * 64;
+            let (input_span, output_span) = if std::ptr::eq(p, &positions) {
+                let stride = constants[1] as usize;
+                let bias = constants[2] as usize;
+                assert!(stride >= 8);
+                (bias + 32 + lanes * stride, lanes * 12)
+            } else if std::ptr::eq(p, &decode) {
+                // Each lane decodes one pair. The input already contains
+                // sentinel words after the declared stream.
+                (input.len(), lanes * 12)
+            } else {
+                let width = constants[8] as usize;
+                let bias = constants[9] as usize;
+                (bias + lanes * 3 * width, 12 + lanes * 36)
+            };
+            // A halfword at the end still uses its complete aligned dword.
+            let in_size = input.len().max(input_span).max(256).next_multiple_of(4) as u64;
+            let out_size = (out_len.max(output_span) + 64).max(256) as u64;
             let upload = make_buf(
                 D3D12_HEAP_TYPE_UPLOAD,
                 in_size,
@@ -10324,7 +10351,7 @@ mod meshlet_bounds_tests {
                     list.SetComputeRootShaderResourceView(slot, upload.GetGPUVirtualAddress());
                 }
                 list.SetComputeRootUnorderedAccessView(srvs + 1, output.GetGPUVirtualAddress());
-                list.Dispatch(1, 1, 1);
+                list.Dispatch(groups, 1, 1);
                 list.ResourceBarrier(&[crate::host::transition(
                     &output,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -10333,24 +10360,24 @@ mod meshlet_bounds_tests {
                 list.CopyBufferRegion(&readback, 0, &output, 0, out_size);
                 list.Close().unwrap();
 
-                let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
-                queue.ExecuteCommandLists(&[Some(cmd)]);
-                fence_val += 1;
-                queue.Signal(&fence, fence_val).unwrap();
-                while fence.GetCompletedValue() < fence_val {
-                    std::thread::yield_now();
-                }
+                let (readback, ..) = crate::device_test::submit(
+                    device, &queue, &alloc, &list,
+                    (readback, upload, poison, output, p.root.clone(), p.pso.clone()),
+                );
+                dispatched += 1;
 
                 let mut rptr = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut rptr)).unwrap();
-                let mut res = vec![0u8; out_len];
-                std::ptr::copy_nonoverlapping(rptr.cast::<u8>(), res.as_mut_ptr(), out_len);
+                let bytes = std::slice::from_raw_parts(rptr.cast::<u8>(), out_size as usize);
+                let res = bytes[..out_len].to_vec();
+                let untouched = bytes[out_len..].iter().all(|&b| b == 0xee);
                 readback.Unmap(0, None);
+                assert!(untouched, "output exceeded {out_len} bytes for {constants:?}");
                 res
             }
         };
         let mut run_pass = |p: &Pass, input: &[u8], constants: &[u32], out_len: usize| {
-            dispatch(p, 1, input, constants, out_len)
+            dispatch(p, 1, 1, input, constants, out_len)
         };
         let run_decode = |run: &mut dyn FnMut(&Pass, &[u8], &[u32], usize) -> Vec<u8>,
                           ib: &[u8],
@@ -10420,6 +10447,12 @@ mod meshlet_bounds_tests {
         assert_eq!(
             run_decode(&mut run_pass, &valid_buf, valid_len, 4, 2, true, 50),
             vec![30, 20, 10, 40, 30, 20]
+        );
+
+        // An odd count must clear the unused half of the final pair.
+        assert_eq!(
+            run_decode(&mut run_pass, &valid_buf, valid_len, 4, 1, false, 50),
+            vec![10, 20, 30, 0, 0, 0]
         );
 
         // 2. Hostile header: blocks exceeds ib_bytes.
@@ -10520,11 +10553,43 @@ mod meshlet_bounds_tests {
             assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
         }
 
+        // Exercise both edges of a workgroup with a nonzero header offset,
+        // distinct coordinates, a padded stride and all component orders.
+        for (step, vertices) in [63u32, 64, 65, 127, 128, 129].into_iter().enumerate() {
+            let mode = step as u32 % 3;
+            let bias = 4 + 4 * step;
+            let stride = 12usize;
+            let mut data = vec![0xa5u8; bias + 32 + stride * vertices as usize];
+            let header = build_pos([0.0; 3], [1.0; 3]);
+            data[bias..bias + 32].copy_from_slice(&header[..32]);
+            data[bias + 12..bias + 16].copy_from_slice(&mode.to_le_bytes());
+            let mut expected = Vec::new();
+            for i in 0..vertices {
+                let x = i + 1;
+                let y = i * 263 + 4;
+                let z = 501 - i;
+                let at = bias + 32 + stride * i as usize;
+                data[at..at + 4].copy_from_slice(&((x << 8) | (y & 255)).to_le_bytes());
+                data[at + 4..at + 8].copy_from_slice(&((z << 16) | (y >> 8)).to_le_bytes());
+                let xyz = match mode {
+                    0 => [z, y, x],
+                    1 => [y, z, x],
+                    _ => [x, y, z],
+                };
+                expected.extend(xyz.map(|n| (n as f32).to_bits()));
+            }
+            let actual = dispatch(
+                &positions, 1, vertices.div_ceil(64), &data,
+                &[vertices, stride as u32, bias as u32, 0], expected.len() * 4,
+            );
+            assert_eq!(to_u32s(actual), expected, "{vertices} vertices, mode {mode}");
+        }
+
         // TRIANGLES reads the index and vertex streams through aliased root SRVs.
         // The two triangles alternate halfword alignment. Poison the unused fourth
         // component and include an out-of-range index (clamped to the last vertex).
         use super::{TRIANGLES, TRIANGLES_ROOT};
-        let triangles = pass(&host.device, "test triangle copies", TRIANGLES, &TRIANGLES_ROOT).expect("TRIANGLES PSO");
+        let triangles = pass(device, "test triangle copies", TRIANGLES, &TRIANGLES_ROOT).expect("TRIANGLES PSO");
         for (format, one) in [(10, 0x3c00u16), (11, 0xffff), (13, 0x7fff)] {
             for (vbias, ibias, index_size) in [(0, 0, 2), (2, 2, 2), (2, 4, 4), (0, 0, 0)] {
                 let mut input = [0xa5u8; 96];
@@ -10545,10 +10610,11 @@ mod meshlet_bounds_tests {
                 let constants = [
                     2, 0, 0, 1, format, 8, 8, vbias as u32, index_size as u32, ibias as u32, 0, 0, 64, 0, 0, 0,
                 ];
-                let actual = dispatch(&triangles, TRIANGLES_ROOT.srvs, &input, &constants, expected.len() * 4);
+                let actual = dispatch(&triangles, TRIANGLES_ROOT.srvs, 1, &input, &constants, expected.len() * 4);
                 assert_eq!(to_u32s(actual), expected, "format {format}, biases {vbias}/{ibias}, indices {index_size}");
             }
         }
+        assert_eq!(dispatched, 33);
     }
 }
 #[cfg(test)]
@@ -11918,7 +11984,6 @@ mod cpu_overhaul_tests {
             }).unwrap();
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(kind).unwrap();
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, kind, &allocator, None).unwrap();
-            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             let gpu = output.gpu();
             list.CopyBufferRegion(gpu, 0, &poison, 0, bytes);
             list.ResourceBarrier(&[transition(gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON)]);
@@ -11929,12 +11994,11 @@ mod cpu_overhaul_tests {
             list.ResourceBarrier(&[transition(gpu, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             output.finish(&list, slots, |_| {});
             list.Close().unwrap();
-            let commands = [Some(list.cast::<ID3D12CommandList>().unwrap())];
-            for replay in 1..=2 {
-                queue.ExecuteCommandLists(&commands);
-                queue.Signal(&fence, replay).unwrap();
-                fence.SetEventOnCompletion(replay, Default::default()).unwrap();
-                assert_eq!(fence.GetCompletedValue(), replay);
+            for _ in 0..2 {
+                crate::device_test::submit(
+                    &device, &queue, &allocator, &list,
+                    (poison.clone(), zeros.clone(), output.mapped.clone(), (*gpu).clone()),
+                );
                 let read = |slot| Structure::qword(&(output.mapped.clone(), slot));
                 assert_eq!(read(0), 0);
                 assert_eq!(read(1), value);

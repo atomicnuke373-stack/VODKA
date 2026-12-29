@@ -112,3 +112,13 @@ cargo test --locked -p larp-gpu --lib --features compiler-trials detile_gpu::tes
 Require one test passed and `detile parity warp=true cases=66 writes=132`. A missing WARP device, failed shader compile, failed fence or one differing byte fails the test. Zero matching tests is inconclusive. It checks all three passes on eleven layouts through both the ordinary and grouped upload paths. The first scratch write has its own readback and the final texture must match the second write. Row padding is excluded. Each case uses new input bytes to expose stale output.
 
 Run the separate hardware test with the debug layer enabled on each supported GPU. The software check provides no information about physical adapter frame times, memory pressure or visual parity in motion.
+
+### Geometry input readback
+
+The explicit WARP check exercises the same internal compute shaders as the GPU geometry test. It runs without the title or a DXR adapter. It checks 33 dispatches across index decoding, positions and triangle copies. Cases include an odd triangle count, padded input, component order, invalid positions, and vertex counts on both sides of 64 and 128. Bytes after each output must retain the original fill pattern.
+
+```powershell
+cargo test --locked -p larp-gpu --lib --features compiler-trials rt::meshlet_bounds_tests::warp_checks_geometry_inputs -- --ignored --exact --test-threads=1 --nocapture
+```
+
+Require one passed test and `WARP geometry inputs verified with bounds and output guards`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.

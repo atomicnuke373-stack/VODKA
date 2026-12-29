@@ -26961,26 +26961,16 @@ mod target_views_and_card_before_tests {
     fn standalone_card_checks_reuse_lists_of_the_submitting_queue_type() {
         use super::{CardChecks, Host, new_tail_list_if_needed};
         use crate::queues::{COMPUTE, GRAPHICS};
-        use std::time::{Duration, Instant};
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
-        use windows::core::Interface;
 
         let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
         let compute = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         // SAFETY: local WARP objects. Each pair stays alive until its queue
         // signals completion, before it can return to the pool.
         unsafe {
-            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
-                eprintln!("no WARP adapter: skipped");
-                return;
-            };
-            let mut device: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
+            let Some(device) = crate::device_test::warp() else {
                 eprintln!("no WARP device: skipped");
                 return;
-            }
-            let device = device.unwrap();
+            };
             let seed = Host::own_pair_for(&device, direct).unwrap();
             let graphics_list = seed.1.clone();
             let mut pool = CardChecks { direct: vec![seed], compute: Vec::new() };
@@ -27003,16 +26993,8 @@ mod target_views_and_card_before_tests {
                 pair.0.Reset().unwrap();
                 pair.1.Reset(&pair.0, None).unwrap();
                 pair.1.Close().unwrap();
-                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
-                submit.ExecuteCommandLists(&[Some(pair.1.cast().unwrap())]);
-                submit.Signal(&fence, 1).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while fence.GetCompletedValue() == 0 {
-                    assert!(Instant::now() < deadline, "standalone list timed out on {queue_type:?}");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                device.GetDeviceRemovedReason().unwrap();
-                assert_eq!(fence.GetCompletedValue(), 1);
+                // This closed list has no resource commands.
+                crate::device_test::submit(&device, &submit, &pair.0, &pair.1, ());
                 pool.push(pair);
             }
         }

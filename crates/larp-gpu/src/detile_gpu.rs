@@ -1012,24 +1012,17 @@ mod tests {
 
     fn verify_detile_output(warp: bool) {
         use windows::core::Interface;
-        use std::mem::ManuallyDrop;
-        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_0};
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM,
             DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC,
         };
-        use std::time::{Duration, Instant};
 
         // SAFETY: the device, queue, buffers and list live until the fence completes.
         unsafe {
             let mut device: Option<ID3D12Device> = None;
             let _debug = if warp {
-                let adapter = CreateDXGIFactory1::<IDXGIFactory4>()
-                    .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
-                    .expect("D3D12 WARP adapter");
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
-                    .expect("D3D12 WARP device");
+                device = Some(crate::device_test::warp().expect("D3D12 WARP device"));
                 None
             } else {
                 let mut debug = None;
@@ -1311,29 +1304,11 @@ mod tests {
                 )]);
                 list.CopyTextureRegion(&readback_location, 0, 0, 0, &texture_location, None);
                 list.Close().expect("close");
-                let fence: ID3D12Fence =
-                    device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
-                let commands = [Some(list.cast::<ID3D12CommandList>().expect("command list"))];
-                // This test runs alone. If signaling or waiting fails after
-                // submission, retain all referenced objects until process exit
-                // instead of unwinding them while the device may still read.
-                let submitted = ManuallyDrop::new((
-                    wave, texture, readback, alloc, list, pass.root.clone(), pass.pipeline.clone(),
-                    queue.clone(), fence.clone(), device.clone(),
-                ));
-                let start = Instant::now();
-                queue.ExecuteCommandLists(&commands);
-                queue.Signal(&fence, 1).expect("signal readback");
-                let completed = loop {
-                    let value = fence.GetCompletedValue();
-                    if value != 0 {
-                        break value;
-                    }
-                    assert!(start.elapsed() < Duration::from_secs(60), "readback fence timeout");
-                    std::thread::sleep(Duration::from_millis(1));
-                };
-                assert_eq!(completed, 1, "readback fence or device failure");
-                let (_, _, readback, ..) = ManuallyDrop::into_inner(submitted);
+                // Keep both inputs and scratch holds through the last copy.
+                let (readback, ..) = crate::device_test::submit(
+                    &device, &queue, &alloc, &list,
+                    (readback, wave, texture, pass.root.clone(), pass.pipeline.clone()),
+                );
 
                 let mut expected = vec![0u8; row_bytes * m.height as usize];
                 layout
