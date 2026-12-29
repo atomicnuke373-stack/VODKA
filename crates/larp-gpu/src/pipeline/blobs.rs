@@ -43,11 +43,12 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
+mod pending;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod reads;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
@@ -531,7 +532,7 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+    if pending::named(name).query(name, |_| ()).is_some() {
         return true;
     }
     let Some(dir) = entries() else { return false };
@@ -584,6 +585,10 @@ fn borrow_reads(value: Option<&str>, continuation: bool) -> bool {
 fn borrow_enabled() -> bool {
     static BORROW: OnceLock<bool> = OnceLock::new();
     *BORROW.get_or_init(|| {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if reads::striped() {
+            return true;
+        }
         let raw = std::env::var("LARP_PIPELINE_BLOB_READ").ok();
         let enabled = borrow_reads(raw.as_deref(), cfg!(feature = "continuation"));
         if enabled {
@@ -625,8 +630,8 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
-    if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(Storage::Shared(blob.clone()), BlobSource::Queued);
+    if let Some(blob) = pending::named(name).query(name, Arc::clone) {
+        return Found::Blob(Storage::Shared(blob), BlobSource::Queued);
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -785,7 +790,7 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
-static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+static QUEUED: pending::Queue = pending::Queue::new();
 
 /// Both a cached load and a fresh compilation can enter the driver compiler.
 /// Keep the guard inside the attempt so a refused load still takes the usual
@@ -1106,20 +1111,16 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
         return;
     }
     COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
-    let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
-    queued
-        .get_or_insert_with(HashMap::new)
-        .insert(name.to_owned(), Arc::clone(&blob));
-    COUNTS
-        .queue_peak
-        .fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    // Keep insertion and submission in the same order for jobs sharing a key.
-    let sent = send(Job::Entry {
-        name: name.to_owned(),
-        blob: Arc::clone(&blob),
-        replace,
+    let sent = pending::named(name).publish(name, &blob, || {
+        COUNTS
+            .queue_peak
+            .fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+        send(Job::Entry {
+            name: name.to_owned(),
+            blob: Arc::clone(&blob),
+            replace,
+        })
     });
-    drop(queued);
     if !sent {
         forget(name, &blob);
     }
@@ -1130,13 +1131,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
 /// which a replacement under the same name does not change.
 fn forget(name: &str, blob: &Arc<[u8]>) {
     QUEUED_BYTES.release(blob.len() as u64);
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && queued
-            .get(name)
-            .is_some_and(|entry| Arc::ptr_eq(entry, blob))
-    {
-        queued.remove(name);
-    }
+    pending::named(name).forget(name, blob);
     if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
         let (lock, done) = &FLUSH;
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1381,6 +1376,8 @@ pub(crate) fn end() {
     flush(Duration::from_secs(2));
     say("the end");
     crate::host::cache_statistics::report_play_cache("exit");
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    reads::report("exit");
 }
 
 /// Waits up to `limit` for the writers' queue to be empty.
@@ -1522,13 +1519,14 @@ mod tests {
         let code = windows::core::HRESULT(0x8004_7a01u32 as i32);
         let before = (LOADED.load(Relaxed), DISK_LOADED.load(Relaxed));
         let attempts = RefCell::new(Vec::new());
-        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
+        let blob: Arc<[u8]> = Arc::from([7u8]);
+        pending::named(name).publish(name, &blob, || ());
         let source = read(name);
         let result = pipeline(name, "compute", |attempt| {
             attempts.borrow_mut().push(attempt.cached.map(|bytes| bytes.to_vec()));
             Err(windows::core::Error::from(code))
         });
-        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        pending::named(name).forget(name, &blob);
         let refused = REFUSED.lock().unwrap().remove(&code.0);
         assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
         assert!(result.is_err());
@@ -1648,8 +1646,41 @@ mod tests {
         std::fs::remove_dir(root)
     }
 
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    #[test]
+    fn striped_and_combined_writers_flush_in_fresh_processes() -> std::io::Result<()> {
+        const CHILD: &str = "LARP_TEST_PIPELINE_STRIPES";
+        if let Ok(value) = std::env::var(CHILD) {
+            assert!(matches!(value.as_str(), "striped" | "combined"));
+            assert!(reads::striped());
+            assert!(borrow_enabled());
+            assert_eq!(reads::enabled(), value == "combined");
+            flush_fixture()?;
+            assert_eq!(QUEUED_BYTES.queued(), 0);
+            return Ok(());
+        }
+        for value in ["striped", "combined"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, value)
+                .env("LARP_PIPELINE_BLOB_READ", value)
+                .env("LARP_NO_MODS", "1")
+                .env("LARP_RT", "hardware")
+                .env_remove("VODKA_TEST_JOINT")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success() && stdout.contains("1 passed;"), "{stdout}{stderr}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn flush_waits_for_writes_on_every_shard() -> std::io::Result<()> {
+        flush_fixture()
+    }
+
+    fn flush_fixture() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("larp-blob-writers-{}", std::process::id()));
         std::fs::create_dir(&root)?;
         use_pipeline_cache(root.clone());
@@ -1678,6 +1709,11 @@ mod tests {
                 name.as_bytes()
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
+            assert!(pending::named(name).query(name, |_| ()).is_none());
+            let Found::Blob(owner, BlobSource::Disk) = read(name) else {
+                panic!("queued write was not readable on disk");
+            };
+            assert_eq!(owner.payload(), expected);
             assert!(on_disk(name));
             assert!(valid_payload(name));
             if name == last {

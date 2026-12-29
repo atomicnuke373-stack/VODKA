@@ -69,13 +69,37 @@ impl Drop for Held {
     }
 }
 
-fn choose(value: Option<&str>, allowed: impl FnOnce() -> bool) -> bool {
-    value == Some("reuse") && allowed()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    Reuse,
+    Striped,
+    Combined,
+}
+
+fn choose(value: Option<&str>, allowed: impl FnOnce() -> bool) -> Mode {
+    let mode = match value {
+        Some("reuse") => Mode::Reuse,
+        Some("striped") => Mode::Striped,
+        Some("combined") => Mode::Combined,
+        _ => return Mode::Off,
+    };
+    if allowed() { mode } else { Mode::Off }
 }
 
 pub(super) fn enabled() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| choose(std::env::var("LARP_PIPELINE_BLOB_READ").ok().as_deref(), || {
+    matches!(selected(), Mode::Reuse | Mode::Combined)
+}
+
+pub(super) fn striped() -> bool {
+    matches!(selected(), Mode::Striped | Mode::Combined)
+}
+
+// All producers, consumers and completion callbacks must agree for
+// the lifetime of the writer threads, including during shutdown.
+fn selected() -> Mode {
+    static SELECTED: OnceLock<Mode> = OnceLock::new();
+    *SELECTED.get_or_init(|| choose(std::env::var("LARP_PIPELINE_BLOB_READ").ok().as_deref(), || {
         cfg!(target_os = "windows") && !crate::host::on_wine()
             && std::env::var("LARP_NO_MODS").as_deref() == Ok("1")
             && std::env::var("LARP_RT").as_deref() == Ok("hardware")
@@ -110,6 +134,9 @@ mod counts {
 pub(super) fn report(checkpoint: &'static str) {
     if enabled() {
         counts::report(checkpoint);
+    }
+    if striped() {
+        super::pending::report(checkpoint);
     }
 }
 
@@ -183,11 +210,15 @@ mod tests {
 
     #[test]
     fn reuse_requires_an_explicit_supported_run() {
-        for input in [None, Some(""), Some("borrow"), Some("REUSE"), Some("reuse ")] {
-            assert!(!choose(input, || panic!("checked eligibility for a control")));
+        for input in [
+            None, Some(""), Some("borrow"), Some("REUSE"), Some("reuse "), Some("striped "), Some("Combined"),
+        ] {
+            assert_eq!(choose(input, || panic!("checked eligibility for a control")), Mode::Off);
         }
-        assert!(!choose(Some("reuse"), || false));
-        assert!(choose(Some("reuse"), || true));
+        for (input, mode) in [("reuse", Mode::Reuse), ("striped", Mode::Striped), ("combined", Mode::Combined)] {
+            assert_eq!(choose(Some(input), || false), Mode::Off);
+            assert_eq!(choose(Some(input), || true), mode);
+        }
     }
 
     #[test]

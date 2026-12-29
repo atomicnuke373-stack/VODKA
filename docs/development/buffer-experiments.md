@@ -151,6 +151,19 @@ A busy class uses a fresh allocation. Missing or oversized size hints and refuse
 
 In diagnostics compare the cumulative `pipeline blobs: read allocation trial` counters at the same checkpoint. `reused` and `fresh` count validated aligned bounded reads. `reused_bytes` includes headers. `bypassed` counts attempts on the whole-stream fallback, even if they subsequently fail. Compare separately with disk acceptances, failure counts, read time, startup time, frame time tails and peak system commit. Reuse alone cannot establish an improvement.
 
+### Separate pending pipeline writes
+
+Use the four modes of `LARP_PIPELINE_BLOB_READ` with the same restrictions as allocation reuse.
+
+| File buffer | Single pending map | Split pending map |
+| --- | --- | --- |
+| Retain this file only | `borrow` | `striped` |
+| Try bounded allocation reuse | `reuse` | `combined` |
+
+In the split case two bytes of the name select one of 128 buckets. Each bucket still matches full names. An empty bucket can answer a miss without taking its lock. A writer holds that lock through the send so that replacements reach the same writer in order. Completion and failed sends release their own byte charge and remove a pending entry only if it still belongs to that job. The writer threads, shared byte budget, maximum shutdown wait, disk index and file format stay the same. Warm entries remain valid.
+
+A split map can retain more empty table capacity. Compare system commit and startup time as well as throughput and slow frames. Check cold and warm preparation, concurrent replacements, a refused blob, play and a separate warm restart. Verify the writer queue drains and the last accepted replacement is readable. In diagnostics, `pipeline blobs: pending map trial` reports cumulative `empty_lookups`, `locks` and `busy` at each checkpoint. The last count means a lock was immediately unavailable. Keep timing runs free of diagnostic counters. Reject a speed claim if output, accepted pipelines, failure counts or cache reuse differ without explanation.
+
 ## Observing the Direct3D cache
 
 Set `LARP_LOG_D3D12_CACHE=1` only for a native development diagnostic run. The [ID3D12DeviceStatistics interface](https://microsoft.github.io/DirectX-Specs/d3d/D3D12DeviceCacheStatistics.html) is optional. VODKA asks the existing device during pipeline preparation and at startup, render-phase and exit checkpoints. No polling in the draw path, cache registration, shader downloads or changes to the driver. The flag uses the existing runtime-only log prefix.

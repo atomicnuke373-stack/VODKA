@@ -864,9 +864,29 @@ const boundaryChecks = [
         "extreme_addresses_and_unordered_owners_keep_the_exact_output",
     ]),
 ];
-const blobReadChecks = [
+const writerChecks = [
     ...core.filter(n => n.startsWith("pipeline::blobs::tests::")),
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
+    ...names("pipeline::blobs::tests", [
+        "flush_waits_for_writes_on_every_shard",
+        "only_pipeline_workers_wait_for_room",
+        "queue_cap_tightens_as_commit_headroom_drops",
+        "producers_wait_for_room_and_go_on_when_writers_drain",
+        "a_blob_over_the_cap_goes_alone_and_a_wait_is_bounded",
+        "the_list_is_saved_ahead_of_a_backlog_of_entries_and_once",
+        "writers_drain_producers_under_the_cap_and_stop_at_shutdown",
+    ]),
+];
+const blobReadChecks = [
+    ...writerChecks,
+    "pipeline::blobs::tests::striped_and_combined_writers_flush_in_fresh_processes",
+    ...names("pipeline::blobs::pending::tests", [
+        "routing_keeps_the_full_name_even_when_both_ends_collide",
+        "stale_and_failed_sends_cannot_remove_a_newer_identical_payload",
+        "the_only_live_name_is_published_before_the_channel_send",
+        "concurrent_replacements_follow_the_send_order_on_the_same_name",
+        "independent_names_can_publish_while_the_first_send_is_held",
+    ]),
     ...names("pipeline::blobs::reads::tests", [
         "reuse_requires_an_explicit_supported_run",
         "bins_bound_retained_capacity_and_take_the_smallest_fit",
@@ -1019,6 +1039,7 @@ export function plan() {
         suite("Pipeline file reads", gpu, "compiler-trials", blobReadChecks),
         suite("Pipeline file read diagnostics", gpu, "compiler-trials,diagnostics", blobReadChecks),
         suite("Streaming store diagnostics", "larp-hle", "diagnostics", recordReads),
+        suite("Pipeline queue continuation", gpu, "continuation", writerChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
