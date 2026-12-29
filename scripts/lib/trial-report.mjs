@@ -199,6 +199,14 @@ const chunkGroups = workerGroups.map(([key, active, other, checks = []]) =>
     key === "LARP_SNAPSHOT_SCATTER" ? [key, [...active, "SS_CHUNKS"], other, [...checks, ...chunkTotals]]
         : [key, active, other, checks]);
 export const chunkNames = Object.freeze([...workerNames, "SS_CHUNKS", ...chunkTotals]);
+const rtActive = ["RTP_LOCAL", "RTP_EMPTY", "RTP_LOAN"];
+const rtChecks = ["RTP_SHARED", "RTP_DRAIN", "RTP_FIT", "RTP_MISS", "RTP_MISS_BYTES",
+    "RTP_REFUSED", "RTP_ELIGIBLE", "RTP_EXTRA_BYTES", "RTP_RESERVED", "RTP_YIELD"];
+const transientGroups = [...chunkGroups, ["LARP_RT_TRANSIENT_POOL", rtActive, [], rtChecks]];
+export const transientNames = Object.freeze([...chunkNames,
+    "RTP_LOCAL", "RTP_SHARED", "RTP_EMPTY", "RTP_DRAIN", "RTP_FIT", "RTP_MISS", "RTP_MISS_BYTES",
+    "RTP_REFUSED", "RTP_ELIGIBLE", "RTP_LOAN", "RTP_EXTRA_BYTES", "RTP_RESERVED", "RTP_YIELD",
+    "DETAIL_CHOICES", "DETAIL_COARSER", "DETAIL_INVALID", "DETAIL_SAMPLES"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -232,6 +240,7 @@ const versions = new Map([
     schema(13, scatterNames, scatterGroups),
     schema(14, workerNames, workerGroups),
     schema(15, chunkNames, chunkGroups),
+    schema(16, transientNames, transientGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -497,6 +506,14 @@ function describe(values, { revision, fields, definitions }) {
             tableBytes: String(values.SS_CHUNK_ENTRIES * 8n), previousTableBytes: String(values.SS_CHUNK_SLOTS * 16n),
         };
     }
+    if (revision >= 16) {
+        report.transients = {
+            local: counts.RTP_LOCAL, shared: counts.RTP_SHARED, skipped: counts.RTP_EMPTY, drains: counts.RTP_DRAIN,
+            fits: counts.RTP_FIT, misses: counts.RTP_MISS, missBytes: counts.RTP_MISS_BYTES,
+            refused: counts.RTP_REFUSED, eligible: counts.RTP_ELIGIBLE, loans: counts.RTP_LOAN,
+            extraBytes: counts.RTP_EXTRA_BYTES, reserved: counts.RTP_RESERVED, yielded: counts.RTP_YIELD,
+        };
+    }
     return report;
 }
 
@@ -640,6 +657,15 @@ export function reader() {
                 format: "vodka-trials-" + version, phase, samples,
                 scored: false, hardwareVerified: false,
                 cumulative: describe(last, format), afterFirstSample: delta,
+                ...(format.revision >= 16 && phase === "play" ? {
+                    textureDetail: {
+                        status: last.DETAIL_COARSER ? "coarser" : last.DETAIL_INVALID ? "ineligible" :
+                            first.DETAIL_SAMPLES !== 1n || last.DETAIL_SAMPLES !== BigInt(samples) ||
+                            last.DETAIL_CHOICES === first.DETAIL_CHOICES ? "coverage" : "no-reduction-observed",
+                        choicesBetweenSamples: String(last.DETAIL_CHOICES - first.DETAIL_CHOICES),
+                        finalGuardVerified: false,
+                    },
+                } : {}),
             };
         },
     };

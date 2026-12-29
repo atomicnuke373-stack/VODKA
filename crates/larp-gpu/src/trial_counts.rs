@@ -17,6 +17,9 @@ fn requested(value: Option<&str>, trials: bool, continuation: bool) -> bool {
 pub fn configure() {
     let value = std::env::var("LARP_LOG_TRIAL_COUNTS").ok();
     if requested(value.as_deref(), cfg!(feature = "compiler-trials"), cfg!(feature = "continuation")) {
+        if std::env::var("VODKA_TEST_NATIVE_BANDS").as_deref() == Ok("1") {
+            DETAIL_INVALID.0.store(1, Relaxed);
+        }
         ENABLED.store(true, Relaxed);
     }
 }
@@ -116,6 +119,9 @@ counters! {
     CBV_LOCAL, CBV_CHECKED, CBV_REPEAT, CBV_WINDOW, CBV_INDEX, CBV_RECENT, CBV_REUSED, CBV_LEGACY, CBV_MISMATCH,
     TURN_HANDOFF, TURN_WIDE, TURN_SPREAD, TURN_ORIGINAL, TURN_RELEASE,
     SS_CHUNKS, SS_CHUNK_SLOTS, SS_CHUNK_ENTRIES, SS_CHUNK_GROUPS, SS_PREVIOUS_GROUPS,
+    RTP_LOCAL, RTP_SHARED, RTP_EMPTY, RTP_DRAIN, RTP_FIT, RTP_MISS, RTP_MISS_BYTES,
+    RTP_REFUSED, RTP_ELIGIBLE, RTP_LOAN, RTP_EXTRA_BYTES, RTP_RESERVED, RTP_YIELD,
+    DETAIL_CHOICES, DETAIL_COARSER, DETAIL_INVALID, DETAIL_SAMPLES,
 }
 
 #[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
@@ -167,7 +173,7 @@ pub(crate) fn split(parts: u32, grouped: bool) {
 }
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v15 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v16 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -177,6 +183,14 @@ fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
 
 fn report(phase: &str) {
     if ENABLED.load(Relaxed) {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if phase == "play" {
+            let (choices, reduced, invalid) = crate::cardmem::detail::interim();
+            DETAIL_CHOICES.0.store(choices, Relaxed);
+            DETAIL_COARSER.add(u64::from(reduced));
+            DETAIL_INVALID.add(u64::from(invalid));
+            DETAIL_SAMPLES.add(1);
+        }
         let sample = SERIAL.fetch_add(1, Relaxed) + 1;
         tracing::info!("{}", line(phase, sample, FIELDS));
     }
@@ -213,7 +227,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v15 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v16 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -228,7 +242,7 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v15 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v16 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
     }
@@ -282,7 +296,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 293);
+        assert_eq!(names.len(), 310);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }

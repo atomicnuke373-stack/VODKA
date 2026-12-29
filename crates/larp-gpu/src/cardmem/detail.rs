@@ -43,6 +43,14 @@ fn state() -> State {
     }
 }
 
+// Read the same sticky signal for interim trial diagnostics. Final
+// evidence still has to go through Guard::finish on the Play stream.
+#[cfg(all(feature = "diagnostics", not(feature = "continuation")))]
+pub(crate) fn interim() -> (u64, bool, bool) {
+    let s = state();
+    (s.choices, s.reduced, !s.hook || s.manual != 0 || s.budget != 0)
+}
+
 /// One per opted-in Play session. A supplied budget and the private
 /// donor trial cannot certify physical-card results.
 #[derive(Default)]

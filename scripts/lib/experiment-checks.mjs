@@ -334,6 +334,9 @@ const nodeSuites = [
         "v14 rejects mismatch evidence, malformed counters and mixed formats",
         "v15 tracks compact table work separately from wide fallback and bytes",
         "v15 refuses incomplete, inconsistent or mixed counter records",
+        "v16 separates shared samples, real drains and pool misses from work",
+        "v16 refuses incomplete, inconsistent or mixed counter records",
+        "v16 retains disqualifying texture observations across all samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -344,6 +347,7 @@ const nodeSuites = [
         "coverage separates requested shader variants, shared paths, checks and unrelated work",
         "complete comparisons preserve cache identity and separate work from requested options",
         "coverage requires current gameplay records and cannot treat a missing count as active",
+        "the complete RT pair keeps texture exclusions and separates work from requests",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -690,6 +694,30 @@ const snapshotChecks = [
 ];
 const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
 const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for six paths";
+const transientControl = names("rt::prebuilt_tests", [
+    "compact_segregation_and_transient_pool_default_on_with_explicit_opt_out",
+    "transient_spares_charge_capacity_per_kind_and_reuse_the_smallest_fit",
+    "pressure_or_reaching_the_reserve_drains_all_transient_kinds_and_blocks_returns",
+]);
+const transientTrial = [
+    ...transientControl,
+    ...names("rt::transient_reuse::tests", [
+        "require_exact_selection_and_unmodified_native_hardware",
+        "only_matching_refusals_can_lend_and_backing_returns_at_full_size",
+        "an_overlap_or_changed_request_breaks_the_sequence_and_a_real_fit_wins",
+        "the_smallest_candidate_needs_a_duplicate_and_two_ceiling_checks",
+        "overlap_keeps_room_for_a_small_return_without_allocating_it",
+        "short_bursts_cannot_trigger_loans_and_unused_priority_expires",
+        "one_loan_survives_a_drain_and_prevents_a_second_loan",
+        "reinsertion_during_release_invalidates_the_hint_before_unlock",
+        "concurrent_drains_and_returns_lose_no_buffers",
+    ]),
+    ...names("cardmem::rt_view::tests", [
+        "only_the_original_frame_sample_and_lease_are_valid",
+        "different_workers_cannot_seed_one_another",
+    ]),
+];
+
 const repairReadback = "host::fed_prelude_tests::warp_checks_mixed_snapshot_repairs_and_replay";
 const repairMarker = "WARP verified mixed and compact snapshots with replay on both queues";
 
@@ -1294,6 +1322,9 @@ export function plan() {
         suite("Barrier diagnostics", gpu, "compiler-trials,diagnostics", barrierTrial),
         suite("Snapshot repair replay", gpu, "compiler-trials", [repairReadback], repairMarker),
         suite("Snapshot diagnostic repair replay", gpu, "compiler-trials,diagnostics", [repairReadback], repairMarker),
+        suite("RT transient control", gpu, "continuation", transientControl),
+        suite("RT transient pool", gpu, "compiler-trials", transientTrial),
+        suite("RT transient diagnostics", gpu, "compiler-trials,diagnostics", transientTrial),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1214,15 +1214,77 @@ test("v15 refuses incomplete, inconsistent or mixed counter records", () => {
     }
 });
 
+function transients(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v16 phase=play sample=" + n + " ";
+    return prefix + transientNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v16 separates shared samples, real drains and pool misses from work", () => {
+    const key = "LARP_RT_TRANSIENT_POOL";
+    const before = { RTP_SHARED: 2, RTP_MISS: 9, RTP_MISS_BYTES: 9007199254740995n, RTP_REFUSED: 1 };
+    const after = {
+        ...before, RTP_LOCAL: 123, RTP_SHARED: 4, RTP_MISS: 10, RTP_MISS_BYTES: 9007199254806531n,
+        RTP_REFUSED: 6, RTP_EMPTY: 13, RTP_DRAIN: 1, RTP_FIT: 7, RTP_LOAN: 3, RTP_ELIGIBLE: 5, RTP_EXTRA_BYTES: 4, RTP_RESERVED: 1, RTP_YIELD: 2,
+    };
+    const r = read(transients(1, before) + transients(2, after));
+    assert.equal(r.format, "vodka-trials-v16");
+    assert.equal(r.hardwareVerified, false);
+    assert.equal(r.scored, false);
+    assert.deepEqual(r.afterFirstSample.work, [key]);
+    assert.deepEqual(r.afterFirstSample.transients, {
+        local: "123", shared: "2", skipped: "13", drains: "1", fits: "7", misses: "1",
+        missBytes: "65536", refused: "5", eligible: "5", loans: "3", extraBytes: "4", reserved: "1", yielded: "2",
+    });
+    assert.deepEqual(read(transients(1, before)).cumulative.observed, [key]);
+    assert.equal(r.cumulative.transients.missBytes, String(after.RTP_MISS_BYTES));
+    for (const name of ["RTP_EMPTY", "RTP_LOCAL", "RTP_LOAN"]) {
+        assert.deepEqual(read(transients(1, { [name]: 1 })).cumulative.work, [key]);
+    }
+    assert.equal(read(pieces(1)).cumulative.transients, undefined);
+});
+
+test("v16 refuses incomplete, inconsistent or mixed counter records", () => {
+    for (const key of [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH"]) {
+        assert.throws(() => read(transients(1) + transients(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [transients(1) + pieces(2), pieces(1) + transients(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of transientNames.slice(chunkNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(transients(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(transients(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(transients(1, { [key]: 1 }) + transients(2)), TrialError);
+    }
+});
+
+test("v16 retains disqualifying texture observations across all samples", () => {
+    const one = { DETAIL_SAMPLES: 1, DETAIL_CHOICES: 51 };
+    const two = { DETAIL_SAMPLES: 2, DETAIL_CHOICES: 52 };
+    const pair = extra => read(transients(1, { ...one, ...extra }) + transients(2, { ...two, ...extra }));
+    assert.deepEqual(pair({}).textureDetail, {
+        status: "no-reduction-observed", choicesBetweenSamples: "1", finalGuardVerified: false,
+    });
+    assert.equal(pair({ DETAIL_INVALID: 1 }).textureDetail.status, "ineligible");
+    assert.equal(pair({ DETAIL_COARSER: 1, DETAIL_INVALID: 1 }).textureDetail.status, "coarser");
+    assert.equal(read(transients(1, one)).textureDetail.status, "coverage");
+    assert.equal(read(transients(1, one) + transients(2, two).replace("DETAIL_CHOICES=52", "DETAIL_CHOICES=51")).textureDetail.status, "coverage");
+    assert.equal(read(transients(1, one) + transients(2, one)).textureDetail.status, "coverage");
+    assert.equal(read(pieces(1)).textureDetail, undefined);
+    assert.equal(read(transients(1).replace("phase=play", "phase=prepare")).textureDetail, undefined);
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...chunkNames].sort());
-    assert.ok(src.includes('"VODKA trials v15 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...transientNames].sort());
+    assert.ok(src.includes('"VODKA trials v16 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v15 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v16 phase=play sample=1 ";
     const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;

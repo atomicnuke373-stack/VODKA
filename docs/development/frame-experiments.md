@@ -884,3 +884,22 @@ Use the protected comparison workers for both arms. With `compiler-trials`, no `
 With 512 ranges left, a synthetic 64 KiB page of alternating bytes can reject the 513th range after 33 blocks of 32 bytes. The original scan builds all 32,768 ranges. A whole-page change is one range and still requires reading the entire page. This example describes work on CPU memory. It does not predict a frame rate or GPU memory savings.
 
 Keep the original retry, snapshot, failed-store and page ownership rules. Verify offsets on disjoint and adjacent updates, writes that the game already contains, partial pages, overlapping submissions, late returns and an exhausted budget. Compare the ordinary protected run, individual options and combined results with the same scene, queue settings and driver. Record pages, run counts, settle reasons, submission and relay times, allocations, frame tails and a separate visual review. No changes to game shaders, preparation keys or the driver cache.
+## Ray tracing transient buffers
+
+Recording a hardware ray tracing build uses separate scratch, decoded input and instance pools. A take or a return can revisit the same budget sample and repeatedly drain all three pools while they are empty. A full pool can also keep rejecting the same small size even when several larger spares sit idle.
+
+These are process-start choices for native Windows with `compiler-trials`, without `continuation`, with `LARP_RT=hardware` and `LARP_NO_MODS=1`. Leave the joint and earlier decode controls absent. Omitting `LARP_RT_TRANSIENT_POOL` keeps ordinary pooling. Its existing off values still disable pooling.
+
+| Value | Work enabled |
+| --- | --- |
+| `combined` | All three paths |
+| `locks` | Sample and empty checks |
+| `sample` | Reuse the thread's immutable memory figures only within the original frame, sample id and 50 ms window |
+| `empty` | Skip a repeated pressure drain after detaching all three pools under the lock |
+| `borrow` | Let a repeatedly refused small request use one idle duplicate in the same pool |
+
+A local sample cannot extend the shared deadline. Unknown or zero budgets go through the existing locked path. Pressure, headroom and the size class of the card are still consulted. Placements, reservations and the operating system's budget are untouched. Under pressure the pool limit stays zero. Every possible insertion invalidates the empty hint under the pool lock, including a return racing a release. Detached buffers are released outside that lock.
+
+A normal fit always wins. Eight alternating misses and refused returns of the same rounded size in a full pool qualify a repeated request. An intervening take, a mismatched return or an ordinary hit breaks that sequence. The smallest qualifying oversized spare must have a duplicate. Its size cannot exceed a quarter of the per-kind limit, the sum of qualifying refused requests, or the placed request plus 512 KiB. The whole capacity leaves the pool and follows the original list lifetime. A separate ticket allows at most one such loan per kind, including across drains, replays and cancellation. When a loan overlaps other activity, both the original spare and a smaller return might have fitted. In that case leave room for one matching smaller return for at most 64 subsequent return attempts. This holds no resource and expires on a drain. The normal return limits still apply. There is no promise of lower peak memory when other builds overlap.
+
+For the [paired checks](check-experiments.md#comparing-rt-pool-work), include quiet scenes, a size change, alternating short and long builds, concurrent returns, a sustained low budget and recovery. Repeat on physical 8 GB and larger cards. Compare GPU memory and host memory separately. Inspect matched frames and motion, especially for stale geometry, missing reflections, shadows and texture detail. Keep scored runs capture-free. These trials change no shader code, offline preparation, root signatures, cache keys, cache format, graphics settings or player defaults. Verify a warm restart independently.

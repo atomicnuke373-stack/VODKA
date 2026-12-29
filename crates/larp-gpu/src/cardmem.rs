@@ -50,6 +50,8 @@ use crate::hostmem::Pool;
 
 #[cfg(feature = "compiler-trials")]
 pub mod detail;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) mod rt_view;
 pub(crate) mod placeline;
 mod observed;
 pub use observed::observe_settings;

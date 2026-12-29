@@ -2,20 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { chunkNames, reader } from "../lib/trial-report.mjs";
+import { transientNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = chunkNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v15 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = transientNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v16 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
 
 test("scatter has a matched parent and cannot appear in the ordinary copy group", () => {
     const all = comparisons();
-    assert.deepEqual(all.map(p => p.factors), [0, 30, 0, 31, 0, 31, 0, 32, 0, 35]);
+    assert.deepEqual(all.map(p => p.factors), [0, 30, 0, 31, 0, 31, 0, 32, 0, 36]);
     for (const { name, matched } of all) {
         const arm = trialPlan(name);
         const baseline = trialPlan(matched);
@@ -44,6 +44,7 @@ test("scatter has a matched parent and cannot appear in the ordinary copy group"
         assert.equal(arm.timing.set.LARP_HEAP_SCATTER_GROUP, scatter && name.endsWith("combined") ? "mixed" : undefined);
         assert.equal(arm.timing.set.LARP_THIN_LARGEST_FIRST, name === "complete-combined" ? "reuse" : undefined);
         assert.equal(arm.timing.set.LARP_CBV_SCRATCH_REUSE, name === "complete-combined" ? "index" : undefined);
+        assert.equal(arm.timing.set.LARP_RT_TRANSIENT_POOL, name === "complete-combined" ? "combined" : undefined);
         const placed = direct && name.endsWith("combined");
         assert.equal(arm.timing.set.LARP_DIRECT_SLAB_FIT, placed ? "compact" : undefined);
         assert.equal(arm.timing.set.LARP_BARRIER_SEARCH, name.endsWith("combined") ? "combined" : undefined);
@@ -78,7 +79,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 618);
+    assert.equal(tried, 623);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -220,9 +221,31 @@ test("complete comparisons preserve cache identity and separate work from reques
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v14" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v15" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;
     assert.throws(() => trialCoverage("control", r), PlanError);
+});
+
+test("the complete RT pair keeps texture exclusions and separates work from requests", () => {
+    const key = "LARP_RT_TRANSIENT_POOL";
+    const arm = trialPlan("complete-combined");
+    assert.equal(arm.timing.set[key], "combined");
+    assert.deepEqual(arm.choices[key], ["omit", "locks", "sample", "empty", "borrow"]);
+    for (const p of ["combined", "direct-scatter-combined", "complete-control"]) {
+        assert.ok(trialPlan(p).diagnostics.unset.includes(key));
+    }
+    assert.throws(() => trialPlan("complete-combined/" + key + "/off"), PlanError);
+    const a = { DETAIL_COARSER: 1, DETAIL_CHOICES: 10, DETAIL_SAMPLES: 1, RTP_FIT: 8, RTP_SHARED: 1 };
+    const b = { ...a, DETAIL_SAMPLES: 2, DETAIL_CHOICES: 11, RTP_EMPTY: 1, RTP_LOCAL: 5, RTP_ELIGIBLE: 2 };
+    const seen = trialCoverage("complete-combined", report(a, b));
+    assert.deepEqual(seen.afterFirstSample.transientWork, {
+        local: true, skipped: true, loan: false, eligible: true,
+    });
+    assert.equal(seen.textureDetail.status, "coarser");
+    assert.equal(seen.scored, false);
+    assert.equal(seen.textureDetail.finalGuardVerified, false);
+    assert.deepEqual(trialCoverage("complete-control", report({ RTP_LOAN: 1 })).cumulative.otherWork, [key]);
+    assert.ok(trialCoverage("complete-combined", report({ RTP_FIT: 1 })).cumulative.observed.includes(key));
 });

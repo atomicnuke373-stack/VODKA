@@ -38,6 +38,7 @@ const settings = new Map([
     ["LARP_CBV_SCRATCH_REUSE", ["index", "index_local", "index_repeat", "window", "window_local", "window_repeat",
         "checked", "local", "repeat", "1"]],
     ["LARP_PSO_BIND_HANDOFF", ["spread", "wide", "1", "0"]],
+    ["LARP_RT_TRANSIENT_POOL", ["combined", "locks", "sample", "empty", "borrow"]],
 ]);
 
 export class PlanError extends Error {}
@@ -49,7 +50,7 @@ const logs = "LARP_LOG_TRIAL_COUNTS";
 const placement = "LARP_DIRECT_SLAB_FIT";
 const direct = "LARP_FED_DIRECT";
 const handoff = "LARP_PSO_BIND_HANDOFF";
-const workers = new Set(["LARP_THIN_LARGEST_FIRST", "LARP_CBV_SCRATCH_REUSE", handoff]);
+const workers = new Set(["LARP_THIN_LARGEST_FIRST", "LARP_CBV_SCRATCH_REUSE", handoff, "LARP_RT_TRANSIENT_POOL"]);
 const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS",
     "VODKA_TEST_SLAB_INDEX", "VODKA_TEST_NATIVE_BANDS", "VODKA_TEST_UPLOAD_SEARCH",
     "LARP_PSO_PREBIND", "LARP_PSO_BIND_TRACE_US", "LARP_THIN_TRACE_MS"];
@@ -176,6 +177,10 @@ function observations(plan, report) {
             seen: expected !== null && recorded.includes(expected),
         });
     }
+    result.transientWork = {
+        local: active("RTP_LOCAL"), skipped: active("RTP_EMPTY"),
+        loan: active("RTP_LOAN"), eligible: active("RTP_ELIGIBLE"),
+    };
     result.queueWork = {
         order: active("QUEUE_SORT"), rank: active("QUEUE_RANK"), lookup: active("QUEUE_LOOKUP"),
         stopped: active("QUEUE_STOP"), edge: active("QUEUE_FRONT") || active("QUEUE_BACK"),
@@ -200,14 +205,15 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v15" || report.phase !== "play") {
-        throw new PlanError("Use a v15 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v16" || report.phase !== "play") {
+        throw new PlanError("Use a v16 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.
     return {
         name, matched: plan.matched, samples: report.samples,
         scored: false, hardwareVerified: false, configurationVerified: false,
+        textureDetail: report.textureDetail,
         cumulative: observations(plan, report.cumulative),
         afterFirstSample: report.afterFirstSample && observations(plan, report.afterFirstSample),
     };

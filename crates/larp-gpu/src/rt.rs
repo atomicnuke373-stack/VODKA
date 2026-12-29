@@ -113,6 +113,8 @@ mod triangle_copies;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod live_work;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod transient_reuse;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 pub(crate) mod record_storage;
 mod prebuild;
 
@@ -830,11 +832,17 @@ fn transient_limit(tight: bool, pressure: u32, figures: Option<crate::cardmem::F
 struct TransientSpares<T> {
     buffers: Vec<(u64, T)>,
     bytes: u64,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    history: transient_reuse::History,
 }
 
 impl<T> TransientSpares<T> {
     const fn new() -> Self {
-        Self { buffers: Vec::new(), bytes: 0 }
+        Self {
+            buffers: Vec::new(), bytes: 0,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            history: transient_reuse::History::new(),
+        }
     }
 
     fn take(&mut self, need: u64) -> Option<(u64, T)> {
@@ -843,13 +851,21 @@ impl<T> TransientSpares<T> {
             .filter(|(_, (cap, _))| (need..=largest).contains(cap))
             .min_by_key(|(_, (cap, _))| *cap)
             .map(|(i, _)| i)?;
+        Some(self.remove(index))
+    }
+
+    fn remove(&mut self, index: usize) -> (u64, T) {
         let spare = self.buffers.swap_remove(index);
         self.bytes -= spare.0;
-        Some(spare)
+        spare
+    }
+
+    fn room(&self, cap: u64, limit: u64) -> bool {
+        self.buffers.len() < 32 && cap <= limit.saturating_sub(self.bytes)
     }
 
     fn put(&mut self, cap: u64, buffer: T, limit: u64) -> Option<T> {
-        if self.buffers.len() >= 32 || cap > limit.saturating_sub(self.bytes) {
+        if !self.room(cap, limit) {
             return Some(buffer);
         }
         self.bytes += cap;
@@ -867,13 +883,27 @@ struct TransientBuffer {
 type TransientPools<T> = [TransientSpares<T>; 3];
 static TRANSIENT_POOLS: Mutex<TransientPools<TransientBuffer>> = Mutex::new([const { TransientSpares::new() }; 3]);
 
-fn drain_transients<T>(pools: &Mutex<TransientPools<T>>, limit: u64, mut release: impl FnMut(Vec<(u64, T)>, u64)) {
+fn drain_transients<T>(
+    pools: &Mutex<TransientPools<T>>, limit: u64, hint: Option<&AtomicBool>,
+    mut release: impl FnMut(Vec<(u64, T)>, u64),
+) {
     if limit != 0 {
         return;
     }
+    if hint.is_some_and(|empty| empty.load(Ordering::Acquire)) {
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        crate::trial_counts::RTP_EMPTY.add(1);
+        return;
+    }
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    crate::trial_counts::RTP_DRAIN.add(1);
     let drained = {
         let mut pools = pools.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *pools, [const { TransientSpares::new() }; 3])
+        let drained = std::mem::replace(&mut *pools, [const { TransientSpares::new() }; 3]);
+        if let Some(empty) = hint {
+            empty.store(true, Ordering::Release);
+        }
+        drained
     };
     // Each kind has its own capacity limit. Offer them separately so
     // a combined drain above the queue limit needn't all fall back.
@@ -890,8 +920,17 @@ fn trim_transients() -> u64 {
     if !transient_pool_enabled() {
         return 0;
     }
-    let limit = transient_limit(tight_vram(), crate::cardmem::pressure_level(), crate::cardmem::figures());
-    drain_transients(&TRANSIENT_POOLS, limit, crate::host::release_later);
+    let tight = tight_vram();
+    let pressure = crate::cardmem::pressure_level();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let (figures, hint) = {
+        let policy = transient_reuse::mode();
+        (crate::cardmem::rt_view::figures(policy.sample), policy.hint())
+    };
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    let (figures, hint) = (crate::cardmem::figures(), None);
+    let limit = transient_limit(tight, pressure, figures);
+    drain_transients(&TRANSIENT_POOLS, limit, hint, crate::host::release_later);
     limit
 }
 
@@ -900,6 +939,8 @@ struct TransientUav {
     /// Zero for one-shot buffers, including allocations made under pressure.
     cap: u64,
     buffer: Option<TransientBuffer>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    loan: Option<transient_reuse::Loan<'static>>,
 }
 
 #[inline]
@@ -920,9 +961,20 @@ impl TransientUav {
         let limit = trim_transients();
         let poolable = poolable_request(need, floor, limit);
         if poolable {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let policy = transient_reuse::mode();
             let mut pools = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((cap, buffer)) = pools[kind as usize].take(need) {
-                return Some(Self { kind, cap, buffer: Some(buffer) });
+            let pool = &mut pools[kind as usize];
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let (spare, loan) = transient_reuse::take(pool, kind, need, limit, policy);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let spare = pool.take(need);
+            if let Some((cap, buffer)) = spare {
+                return Some(Self {
+                    kind, cap, buffer: Some(buffer),
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    loan,
+                });
             }
         }
         // Round only to the placement granularity already paid by heaps::buffer.
@@ -941,7 +993,11 @@ impl TransientUav {
         };
         let resource = buffer(cap, state, what)?;
         let buffer = TransientBuffer { resource, _bytes: CountedBytes::new(&TRANSIENT, cap) };
-        Some(Self { kind, cap: if poolable { cap } else { 0 }, buffer: Some(buffer) })
+        Some(Self {
+            kind, cap: if poolable { cap } else { 0 }, buffer: Some(buffer),
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            loan: None,
+        })
     }
 
     fn resource(&self) -> &ID3D12Resource {
@@ -964,8 +1020,15 @@ impl Drop for TransientUav {
         let excess = if limit == 0 {
             Some(buffer)
         } else {
-            TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner())[self.kind as usize]
-                .put(self.cap, buffer, limit)
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let policy = transient_reuse::mode();
+            let mut pools = TRANSIENT_POOLS.lock().unwrap_or_else(|e| e.into_inner());
+            let pool = &mut pools[self.kind as usize];
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let result = transient_reuse::put(pool, self.cap, buffer, limit, self.loan.is_some(), policy);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let result = pool.put(self.cap, buffer, limit);
+            result
         };
         if let Some(buffer) = excess {
             // One-shot buffers have no pool cap. Charge their actual
@@ -11160,14 +11223,14 @@ mod prebuilt_tests {
         for pool in pools.lock().unwrap().iter_mut() {
             assert_eq!(pool.put(limit, (), limit), None);
         }
-        drain_transients(&pools, limit, |_, _| panic!("released below pressure threshold"));
+        drain_transients(&pools, limit, None, |_, _| panic!("released below pressure threshold"));
         assert!(pools.lock().unwrap().iter().all(|p| p.bytes == limit));
         assert_eq!(transient_limit(false, 1, None), 0);
         f.used += 1;
         let near = transient_limit(true, 0, Some(f));
         assert_eq!(near, 0);
         let mut batches = 0;
-        drain_transients(&pools, near, |buffers, bytes| {
+        drain_transients(&pools, near, None, |buffers, bytes| {
             assert!(pools.try_lock().unwrap().iter().all(|p| p.buffers.is_empty()));
             assert_eq!(buffers, [(limit, ())]);
             assert_eq!(bytes, limit);
