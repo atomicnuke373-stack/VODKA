@@ -2630,7 +2630,7 @@ fn live_build(
         let (mut table, mut offsets) = (Vec::<u64>::with_capacity(cap * 2), Vec::<u32>::with_capacity(cap));
         // Each buffer's card addresses, scoped to this walk.
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        let mut seen_bufs = live_work::Resources::new(work.recent);
+        let mut seen_bufs = live_work::Resources::new(work.recent, work.guarded);
         #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         let mut seen_bufs: crate::host::FastMap<usize, (u64, u64)> = crate::host::FastMap::default();
         let mut outside = Outside::default();
@@ -11488,7 +11488,7 @@ mod prebuilt_tests {
         }
 
         let cache = RwLock::new(LiveCache::new());
-        let mode = || live_work::Mode { recent: true, arrays: !cfg!(feature = "diagnostics") };
+        let mode = || live_work::Mode { recent: true, guarded: true, arrays: !cfg!(feature = "diagnostics") };
         let control = live_build(22, &cache, |_, _| None, live_work::Mode::default);
         assert_eq!(control.table, expected);
         let mut words = Vec::new();

@@ -511,6 +511,10 @@ Rebuilding a ray tracing snapshot visits the map of bottom-level structures whil
 | `recent` | Track the last two distinct buffer identities in this walk. On the third distinct identity, seed the complete map before looking up further buffers |
 | `arrays` | Reuse bounded, empty CPU vectors after successful upload |
 | `combined` | Enable both, subject to the same ownership checks |
+| `adaptive` | Pause the two comparisons for long runs of new resources |
+| `guarded` | Use the adaptive check together with array reuse |
+
+The first two resources establish the inline entries. After eight consecutive misses against this pair, the adaptive path uses the full map directly. A previously held identity in that map resumes the shortcut on the same walk. A fixed timeout can miss the start of a new cluster. Compare new identities, alternating pairs, repeated three-buffer cycles and transitions into shared slabs separately.
 
 Always retain one reference per distinct resource in first-use order. Compare the entire pointer, including the upper bits. Every walk begins with fresh identities. The complete map stays authoritative after overflow. All per-structure leases, spans, offsets, submission checks and pool guards remain intact. Equal GPU addresses cannot substitute for equal resource identities.
 

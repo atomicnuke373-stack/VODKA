@@ -353,6 +353,8 @@ const workChecks = [
         "inline_buffers_and_overflow_preserve_retention_order_and_full_identity",
         "small_and_large_snapshots_reuse_only_empty_bounded_arrays",
         "refused_uploads_and_diagnostics_keep_independent_cpu_data",
+        "paused_walk_resumes_on_the_first_cached_identity",
+        "repeated_pauses_preserve_lookup_results_and_first_use_order",
         "a_sweep_moves_both_spares_away_with_the_stale_generation",
     ]),
 ];

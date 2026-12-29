@@ -7,14 +7,16 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Mode {
     pub(super) recent: bool,
+    pub(super) guarded: bool,
     pub(super) arrays: bool,
 }
 
 fn choose(value: &str, diagnostics: bool) -> Mode {
     Mode {
-        recent: matches!(value, "recent" | "combined"),
+        recent: matches!(value, "recent" | "combined" | "adaptive" | "guarded"),
+        guarded: matches!(value, "adaptive" | "guarded"),
         // Diagnostics consumes the CPU copy after a successful upload.
-        arrays: !diagnostics && matches!(value, "arrays" | "combined"),
+        arrays: !diagnostics && matches!(value, "arrays" | "combined" | "guarded"),
     }
 }
 
@@ -34,6 +36,7 @@ pub(super) fn mode() -> Mode {
 
 type Bounds = (u64, u64);
 type Hit = (usize, Bounds);
+const PAUSE: u8 = 8;
 
 /// The first two unique resources need no hash allocation. The first
 /// overflow seeds the complete map. Later evictions only lose a hint.
@@ -41,14 +44,16 @@ type Hit = (usize, Bounds);
 #[derive(Default)]
 pub(super) struct Resources {
     recent: bool,
+    guarded: bool,
+    misses: u8,
     first: Option<Hit>,
     second: Option<Hit>,
     seen: crate::host::FastMap<usize, Bounds>,
 }
 
 impl Resources {
-    pub(super) fn new(recent: bool) -> Self {
-        Self { recent, ..Self::default() }
+    pub(super) fn new(recent: bool, guarded: bool) -> Self {
+        Self { recent, guarded, ..Self::default() }
     }
 
     #[inline]
@@ -56,14 +61,33 @@ impl Resources {
         if !self.recent {
             return *self.seen.entry(key).or_insert_with(retain);
         }
+        // Only a seeded map can reach PAUSE. Stop rewriting both slots
+        // for streams of new resources. An occupied entry is a repeat and
+        // immediately makes the pair useful again, even late in the walk.
+        if self.misses == PAUSE {
+            use std::collections::hash_map::Entry;
+            match self.seen.entry(key) {
+                Entry::Vacant(slot) => return *slot.insert(retain()),
+                Entry::Occupied(slot) => {
+                    let bounds = *slot.get();
+                    if self.first.is_none_or(|(id, _)| id != key) {
+                        self.second = self.first.replace((key, bounds));
+                    }
+                    self.misses = 0;
+                    return bounds;
+                }
+            }
+        }
         if let Some((id, bounds)) = self.first
             && key == id
         {
+            self.misses = 0;
             return bounds;
         }
         if let Some((id, bounds)) = self.second
             && key == id
         {
+            self.misses = 0;
             std::mem::swap(&mut self.first, &mut self.second);
             return bounds;
         }
@@ -71,6 +95,9 @@ impl Resources {
             if self.seen.is_empty() {
                 self.seen.insert(a, aa);
                 self.seen.insert(b, bb);
+            }
+            if self.guarded {
+                self.misses += 1;
             }
             *self.seen.entry(key).or_insert_with(retain)
         } else {
@@ -157,12 +184,15 @@ mod tests {
             ("recent", true, false),
             ("arrays", false, true),
             ("combined", true, true),
+            ("adaptive", true, false),
+            ("guarded", true, true),
             ("1", false, false),
             ("", false, false),
             ("combined ", false, false),
         ] {
-            assert_eq!(choose(value, false), Mode { recent, arrays });
-            assert_eq!(choose(value, true), Mode { recent, arrays: false });
+            let guarded = matches!(value, "adaptive" | "guarded");
+            assert_eq!(choose(value, false), Mode { recent, guarded, arrays });
+            assert_eq!(choose(value, true), Mode { recent, guarded, arrays: false });
         }
     }
 
@@ -173,9 +203,9 @@ mod tests {
                 unique.push(key);
             }
         }
-        for recent in [false, true] {
+        for (recent, guarded) in [(false, false), (true, false), (true, true)] {
             let mut held = Vec::new();
-            let mut resources = Resources::new(recent);
+            let mut resources = Resources::new(recent, guarded);
             for &key in keys {
                 let result = resources.hold(key, || {
                     held.push(key);
@@ -205,11 +235,51 @@ mod tests {
         let same = [47; 513];
         check_resources(&same);
         check_resources(&(0..512).chain((0..512).rev()).collect::<Vec<_>>());
-        let mut walk = Resources::new(true);
+        let mut walk = Resources::new(true, false);
         let bounds = walk.hold(7, || (41, 91));
         assert_eq!(walk.hold(7, || panic!("already held")), bounds);
-        let mut next = Resources::new(true);
+        let mut next = Resources::new(true, false);
         assert_eq!(next.hold(7, || (92, 99)), (92, 99));
+    }
+
+    #[test]
+    fn paused_walk_resumes_on_the_first_cached_identity() {
+        for key in [0, 1, 155, 254, 255] {
+            let mut scan = Resources::new(true, true);
+            for k in 0..256 {
+                let want = (k as u64 * 17, 2048);
+                assert_eq!(scan.hold(k, || want), want);
+                assert_eq!(scan.misses, (k.saturating_sub(1)).min(PAUSE as usize) as u8);
+            }
+            assert_eq!(scan.seen.len(), 256);
+            assert_eq!(scan.first.unwrap().0, 1 + PAUSE as usize);
+            let want = (key as u64 * 17, 2048);
+            assert_eq!(scan.hold(key, || panic!("lost identity")), want);
+            assert_eq!(scan.first, Some((key, want)));
+            assert_eq!(scan.misses, 0);
+            assert_eq!(scan.hold(key, || panic!("duplicate retain")), want);
+            assert_eq!(scan.seen.len(), 256);
+        }
+    }
+
+    #[test]
+    fn repeated_pauses_preserve_lookup_results_and_first_use_order() {
+        let mut keys = Vec::new();
+        for start in (1..300).step_by(28) {
+            keys.extend(start..start + 27);
+            // Revisit a recent key, one from a previous run and the first.
+            keys.extend([start + 9, start + 8, start + 9, 1, 1, start + 9]);
+        }
+        check_resources(&keys);
+        for i in 0..=PAUSE as usize {
+            let mut scan = Resources::new(true, true);
+            for k in 0..2 + i {
+                scan.hold(k, || (k as u64, 0));
+            }
+            assert_eq!(scan.misses, i as u8);
+            assert_eq!(scan.hold(i, || panic!("repeated key")), (i as u64, 0));
+            assert_eq!(scan.misses, 0);
+        }
     }
 
     fn filled(work: &mut Spares, n: usize) -> Arrays {
