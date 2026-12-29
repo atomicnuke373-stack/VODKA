@@ -15,6 +15,9 @@
 //! Larger copies and failed placements fall back to committed buffers.
 //! Growth stays within twice the live bytes plus [`SLACK`] ([`may_grow`]).
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod binning;
+
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::{Acquire, AcqRel, Relaxed, Release}};
@@ -238,6 +241,8 @@ enum PoolKind {
 }
 
 struct ReuseHeap<H> {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    sample: binning::Sample,
     id: u64,
     heap: H,
     size: u64,
@@ -252,6 +257,14 @@ struct ReuseHeap<H> {
 }
 
 impl<H> ReuseHeap<H> {
+    #[inline]
+    fn rank(&self) -> u64 {
+        let free = self.free_bytes;
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let free = self.sample.rank(free);
+        free
+    }
+
     fn candidate(&self, bytes: u64, can_zero: bool) -> Option<u64> {
         if self.size - self.zeroed_hwm >= bytes {
             return Some(self.zeroed_hwm);
@@ -282,6 +295,8 @@ impl<H> ReuseHeap<H> {
     }
 
     fn take(&mut self, offset: u64, bytes: u64) -> bool {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        self.sample.record(bytes);
         let needs_zero = offset < self.zeroed_hwm;
         if needs_zero {
             let len = self.free.remove(&offset).unwrap();
@@ -352,7 +367,7 @@ impl Search {
             return heaps.iter_mut()
                 .filter(|h| h.free_bytes >= bytes)
                 .filter_map(|h| h.candidate(bytes, can_zero).map(|at| (h, at)))
-                .min_by_key(|(h, _)| h.free_bytes);
+                .min_by_key(|(h, _)| h.rank());
         }
 
         #[cfg(feature = "diagnostics")]
@@ -364,7 +379,7 @@ impl Search {
         let mut joined = None;
         let mut join_limit = u64::MAX;
         for h in heaps {
-            if h.free_bytes < bytes || h.free_bytes >= limit {
+            if h.free_bytes < bytes || h.rank() >= limit {
                 continue;
             }
             let tail = h.size - h.zeroed_hwm;
@@ -379,7 +394,7 @@ impl Search {
                 h.bounded_hole(bytes)
             };
             if let Some(at) = fit {
-                limit = h.free_bytes;
+                limit = h.rank();
                 best = Some((h, at));
                 if limit == bytes {
                     break;
@@ -403,6 +418,8 @@ impl Search {
 }
 
 struct ReuseSlabs<H> {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    sizing: binning::Mode,
     search: Search,
     prepare_clear: fn() -> bool,
     pools: Mutex<[Vec<ReuseHeap<H>>; 2]>,
@@ -413,7 +430,10 @@ struct ReuseSlabs<H> {
 static REUSE_SLABS: LazyLock<ReuseSlabs<ID3D12Heap>> = LazyLock::new(|| {
     let value = std::env::var("LARP_COPY_SLAB_SEARCH").ok();
     let search = Search::select(value.as_deref(), cfg!(feature = "continuation"));
-    ReuseSlabs::new(&COUNTS, tight_over_budget, search, || zero_source().is_some())
+    let slabs = ReuseSlabs::new(&COUNTS, tight_over_budget, search, || zero_source().is_some());
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let slabs = ReuseSlabs { sizing: binning::requested(search), ..slabs };
+    slabs
 });
 
 fn over_budget() -> bool {
@@ -436,7 +456,11 @@ fn growth_allowed(explicit: bool, cap: u64, may_grow: impl FnOnce(u64) -> bool) 
 
 impl<H> ReuseSlabs<H> {
     fn new(counts: &'static Counts, over_budget: fn() -> bool, search: Search, prepare_clear: fn() -> bool) -> Self {
-        Self { search, prepare_clear, pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget }
+        Self {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            sizing: binning::Mode::Off,
+            search, prepare_clear, pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget,
+        }
     }
 
     fn sweep(&self, idle: impl Fn(u64) -> bool) -> Vec<ReuseHeap<H>> {
@@ -494,6 +518,10 @@ impl<H: Clone> ReuseSlabs<H> {
         if hit.is_some() {
             return hit;
         }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let nominal = capacity;
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let capacity = self.sizing.capacity(&pools[pool as usize], bytes, nominal);
         if !may_grow(counts.live.load(Relaxed), counts.reserved.load(Relaxed), bytes, capacity)
             || !allow(capacity)
         {
@@ -523,7 +551,11 @@ impl<H: Clone> ReuseSlabs<H> {
         }
         counts.kept.fetch_add(capacity, Relaxed);
         book.published = true;
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        binning::published(self.sizing, nominal, capacity);
         pools[pool as usize].push(ReuseHeap {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            sample: binning::Sample::new(self.sizing, bytes, nominal, capacity),
             id: crate::host::fresh_id(), heap, size: capacity, zeroed_hwm: 0,
             free: BTreeMap::new(), hole_bound: 0, live_bytes: 0, free_bytes: capacity,
             empty_since: None, _book: book,
@@ -687,6 +719,8 @@ fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> Vec<Now<
 /// Called by the once-per-second host sweep. External resource references
 /// still retain their heap through poolheap::hold or their slot tag.
 pub(crate) fn sweep() {
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    binning::report();
     if !enabled() {
         return;
     }
@@ -737,6 +771,10 @@ pub(crate) fn log_mode() {
         tracing::info!(search = ?REUSE_SLABS.search, "perf: copy slab search (LARP_COPY_SLAB_SEARCH)");
     }
     bins_enabled();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if REUSE_SLABS.sizing != binning::Mode::Off {
+        tracing::info!(mode = ?REUSE_SLABS.sizing, active = enabled() && reuse_enabled(), "reusable copy slab sizing requested");
+    }
     budget_gate_enabled();
 }
 

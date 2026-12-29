@@ -1612,7 +1612,7 @@ mod tests {
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));
                 for value in ["0", "1", "auto", "dry", "16", "768", "sharp", "soft", "off", "local", "checked", "repeat",
-                    "signal", "bounded", "reclaim", "wide"] {
+                    "signal", "bounded", "reclaim", "wide", "short", "long"] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                     assert_eq!(base.identity(), changed.identity());

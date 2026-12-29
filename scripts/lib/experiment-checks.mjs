@@ -313,6 +313,35 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const binBase = [
+    ...names("ownedslab::tests", [
+        "class_and_capacity_follow_producer_size_and_slack",
+        "only_fresh_default_heaps_require_admission_and_failed_attachment_never_rewinds",
+        "competing_creators_publish_one_heap_and_release_loser_and_idle_heap_off_lock",
+        "concurrent_growth_cannot_oversubscribe_and_failure_rolls_back",
+        "parallel_churn_never_reuses_a_range_or_loses_capacity",
+        "replaced_heap_releases_after_unlock_even_when_growth_fails",
+        "failed_growth_preserves_outstanding_placements_and_allows_retry",
+        "disabled_copy_slabs_fall_back_without_allocating_or_consuming_a_range",
+        "shared_placements_match_the_committed_buffer_mapping_and_have_their_own_budget",
+        "tight_over_budget_still_grows_unless_explicitly_gated",
+    ]),
+    "pipeline::manifest::tests::nonrt_vram_switches_preserve_blob_and_manifest_identity",
+];
+const binChecks = [
+    ...binBase,
+    ...names("ownedslab::binning::tests", [
+        "bin_controls_keep_the_original_switch_and_exclude_tail_joins",
+        "every_class_keeps_the_same_number_of_full_slots",
+        "producer_thresholds_are_independent_and_only_affect_fresh_heaps",
+        "mixed_sizes_and_a_changed_budget_class_decline_shortening",
+        "nominal_ranking_preserves_ties_but_never_supplies_physical_space",
+        "no_clear_source_and_free_slots_preserve_original_capacity",
+        "refusal_driver_failure_and_racing_creation_balance_actual_bytes",
+        "mixed_evidence_is_sticky_and_placement_count_saturates",
+    ]),
+];
+
 const closeBase = [
     ...names("host::closing::tests", [
         "worker_close_is_default_and_can_be_rolled_back",
@@ -490,6 +519,9 @@ export function plan() {
         suite("Close worker control", gpu, "continuation", closeBase),
         suite("Close worker queue", gpu, "compiler-trials", closeChecks),
         suite("Close worker diagnostics", gpu, "compiler-trials,diagnostics", closeChecks),
+        suite("Copy slab size control", gpu, "continuation", binBase),
+        suite("Copy slab sizes", gpu, "compiler-trials", binChecks),
+        suite("Copy slab size diagnostics", gpu, "compiler-trials,diagnostics", binChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

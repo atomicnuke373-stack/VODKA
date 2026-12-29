@@ -1,8 +1,42 @@
 # Buffer experiments
 
-See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all twelve development settings.
+See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and development settings.
 
 These are development controls. The normal search stays selected when the variable is absent, unrecognized or the binary uses the continuation feature. Shared resources, bump placement, shader code and graphics settings stay unchanged. Each comparison starts a new process.
+
+## Reuse of equal-sized buffers
+
+[ENG-0004](../engineering/lessons.md#eng-0004--2026-12-16--v077-opt-in-ab-screen) reports lower peak VRAM and worse streaming tails with the previous size bins. Activation matters. In this source, `LARP_COPY_SLAB_BINS=1` controls the bump allocator. Ordinary local copies use reusable slots when enabled, bypassing that allocator. Reproduce the older comparison separately with `LARP_COPY_SLAB_REUSE=0` and bins unset versus `1`. Keep all normal graphics settings.
+
+The first model tried enlarging the bump bins on repeated demand. Fewer heap creations came at a cost in peak capacity. Borrowing another bin's untouched tail could also increase later heap creation. The next approach retains slot reuse and the existing separation by producer. It only reduces a *new* heap after observing the same aligned slot size across the entire current pool. It keeps the ordinary number of full slots of that size.
+
+Use a native Windows `compiler-trials` build without continuation, with `LARP_NO_MODS=1`, no joint comparisons and ordinary copy slabs and reuse enabled. Compare these values of `LARP_COPY_SLAB_BINS` with the original, ranked or bounded search. Keep the search fixed within a comparison. Joining a returned hole with a clean tail or rescuing a failed allocation disables this sizing trial.
+
+| Value | Reusable local heaps |
+| --- | --- |
+| Unset or `1` | Ordinary 4 or 8 MiB capacity |
+| `short` | Require at least 128 slot allocations across the current heaps of this producer |
+| `long` | Require at least 256 such allocations |
+
+An allocation is counted when the pool assigns a slot. It can still count if a later resource creation or attachment fails. At least two heaps must exist. All must have the same nominal capacity and have less than one requested slot free, including returned bytes. A width change disqualifies that heap even after the different slot returns. Check alignment and use the actual shortened capacity for reservations, admission, driver creation, placement, clearing, sweeping and release. Only the search ranking includes the omitted part so a smaller physical heap cannot jump an equal-occupancy tie. Existing resources keep their original offsets, sizes, lifetime tags and zeroing rules.
+
+For example, a 4 MiB heap holds five slots of 704 KiB with 576 KiB left over. The trial can create a 3,520 KiB heap holding the same five slots. It cannot predict a future switch to smaller requests. Stress that transition at speed, including a return to an old recording and an allocation while another thread creates a heap.
+
+### Evidence and limits
+
+The initial attempt to round every new heap down increased modeled peak memory in 14 of 100 workloads. Requiring uniform earlier heaps cut this to two, both at a size transition. Preserve nominal ordering and wait for sustained use before shortening.
+
+A later simulation used 480 workloads per arm, 1,130,880 requests each, with both heap sizes, three search modes, both producers, returned ranges, missing clear sources, growth refusals, mixed widths and phase changes. The peak proxy counts reserved heap bytes plus aligned live fallbacks. It excludes real driver overhead, references outside the fixture and other device allocations.
+
+| Sizing | Lower peak | Higher peak | Fresh heaps | Committed fallbacks | Shortened heaps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | Reference | Reference | 52,303 | 25,031 | 0 |
+| Short | 168 | 7 | 52,335 | 25,041 | 4,271 |
+| Long | 109 | 0 | 52,299 | 25,032 | 1,642 |
+
+Long still had six workloads with extra heap creation and two with extra fallback allocations. A shorter replay of the workload set also found a peak regression. The model does not establish a consistent memory win or a frame rate result. Keep both options experimental.
+
+Look for `reusable copy slab sizing requested` with an active path, then check `reusable copy slab sizing interval` in the separate diagnostic run. The interval counts published heaps, shortened heaps and total omitted capacity at publication. Omitted capacity is cumulative within the interval and does not measure peak savings. Without actual shortening, report the arm as unexercised. Check driver heap counts, total allocations, committed fallbacks, clear bytes, measured local and shared peaks, p99 and p99.9 during rapid streaming. Compare matched stills and motion on 8 GB and larger adapters before considering defaults. No shader or cache format changes.
 
 ## Reusing local heaps
 
