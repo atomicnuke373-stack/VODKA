@@ -813,6 +813,25 @@ const splitMarker = "WARP split dispatch verified 600 writer and 80 consumer cas
 const clampReadback = "indirect::single::readback::warp_matches_scalar_and_selected_clamps_to_groups_and_cpu";
 const clampMarker = "WARP clamp verified 414 cases on two queues for three paths";
 
+const buildControl = names("rt::build_batch_tests", [
+    "serial_builds_put_a_barrier_before_every_build_after_the_first",
+    "build_limit_counts_disjoint_builds_since_the_last_barrier",
+    "interleaved_scratch_and_results_end_the_batch",
+    "builds_share_an_end_barrier_until_result_scratch_or_level_changes",
+]);
+const buildOrder = [
+    ...buildControl,
+    ...names("rt::build_order::tests", [
+        "check_requires_diagnostics_and_all_choices_are_literal",
+        "short_batches_never_allocate_and_adjacent_runs_keep_the_host_cap",
+        "same_build_aliases_and_cross_lane_conflicts_preserve_every_wait",
+        "late_addresses_use_both_the_frozen_prefix_and_the_tree",
+        "comparison_mode_always_obeys_the_reference_even_on_disagreement",
+        "saturated_starts_and_duplicate_keys_follow_the_map_limit",
+        "disordered_padded_and_reused_ranges_match_the_reference_across_resets",
+    ]),
+];
+
 const refreshControl = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
     ...names("host::lazy_touch_and_submit_tests", [
@@ -1084,6 +1103,9 @@ export function plan() {
         suite("Card refresh continuation", gpu, "continuation", refreshControl),
         suite("Card refresh searches", gpu, "compiler-trials", refreshSearch),
         suite("Card refresh diagnostics", gpu, "compiler-trials,diagnostics", refreshSearch),
+        suite("Build ordering continuation", gpu, "continuation", buildControl),
+        suite("Build ordering", gpu, "compiler-trials", buildOrder),
+        suite("Build ordering diagnostics", gpu, "compiler-trials,diagnostics", buildOrder),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

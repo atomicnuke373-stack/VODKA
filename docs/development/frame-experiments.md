@@ -157,6 +157,17 @@ Use `LARP_CARD_REFRESH_SEARCH` on an independent native Windows hardware RT tria
 
 The trial borrows only the current snapshot. The original owner query still checks every accepted piece. The existing address checks, readback exclusions, pending GPU writes, copy order, stale check and CPU wait decisions remain in place. No extra table, GPU allocation or persistent cache is needed. Compare sparse, highly aliased and readback-heavy workloads, including repeated lists and overlap at the last byte. Check planning time, submission stalls and total frame time as well as matched visuals and the separate warm restart. Disallow a win on a mismatch, unexpected queue ordering or a change in required waits.
 
+## Ray-tracing build waits
+
+The recorder tests each result and scratch range against both sets of earlier ranges. This determines where GPU waits are needed. The CPU trial keeps small lists in order and leaves every barrier decision subject to the same host limit, serial override, level changes, half-open intervals and cross checks. It never moves a build. A destination and scratch address in the same build are checked against earlier rows only.
+
+- Leave `LARP_RT_BUILD_ORDER` unset for the two original trees. The options require a native Windows compiler-trials build without continuation, the hardware RT path, disabled mods and no competing joint or decode test.
+- `inline` keeps four intervals per set before moving that set to its tree. This targets small batches, including a four-build host cap. Keep the actual host limit unchanged.
+- `runs` also extends exactly touching ends and appends ordered ranges with gaps. After four intervals, a disordered insertion starts a tree. A prefix of more than 16 intervals stays in place and is checked alongside that tree to avoid migrating a long stream on a single late insertion. The batch limit counts separate build destinations even if ranges were joined.
+- Diagnostics-only `check` compares the runs proposal for each row with the original and always submits the original decision. Reject any mismatch and keep that run out of timing. Single-build calls skip all indices.
+
+Compare the same build addresses and wait positions first. Then measure recording time, allocation counts, GPU duration, sustained frame times and tails separately for short, ordered, scattered and overlapping workloads. Keep disordered cases in the comparison because checking two indices can cost more. Inspect matched frames and motion, including reflections, shadows and moving objects. This changes CPU tracking only. It leaves shader inputs, the preparation key and the cached program format intact.
+
 ## Command-list close queue
 
 [ENG-0004](../engineering/lessons.md#eng-0004--2026-12-16--v077-opt-in-ab-screen) recorded a slower streaming tail and lower mean frame rate with the older asynchronous close experiment. Check activation first. On this revision the recording worker usually closes the list. An asynchronous close needs eligible work parked for submission. A setting alone cannot prove the prior workload used the same path.

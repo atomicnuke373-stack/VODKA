@@ -101,6 +101,8 @@ mod decode_dispatch;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod packed_reads;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod build_order;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod input_writes;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod instance_search;
@@ -7499,8 +7501,11 @@ fn record_jobs(
         let post_gpu = post.as_ref().map_or(0, |p| p.gpu().GetGPUVirtualAddress());
         // Materialize inter-build waits only on a hazard, level change or batch limit.
         let inter_build = std::cell::OnceCell::new();
-        let mut batch = (descs.len() > 1)
+        let batch = (descs.len() > 1)
             .then(|| BuildBatch::configured(ready.rt_host.rt_max_concurrent_builds, serial_builds()));
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let batch = batch.map(build_order::Order::new);
+        let mut batch = batch;
         for ((desc, k, slot), (at, scratch_size, result_size)) in descs.iter_mut().zip(build_memory) {
             desc.ScratchAccelerationStructureData = match at {
                 Ok(title) => title,
