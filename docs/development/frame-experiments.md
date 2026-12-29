@@ -299,13 +299,25 @@ Run the separate hardware test with the debug layer enabled on each supported GP
 
 ### Geometry input readback
 
-The explicit WARP check exercises the same internal compute shaders as the GPU geometry test. It runs without the title or a DXR adapter. It checks 33 dispatches across index decoding, positions and triangle copies. Cases include an odd triangle count, padded input, component order, invalid positions, and vertex counts on both sides of 64 and 128. Bytes after each output must retain the original fill pattern.
+The explicit WARP check exercises the same internal compute shaders as the GPU geometry test. It runs without the title or a DXR adapter. It checks the original 33 dispatches across index decoding, positions and triangle copies. Each independent trial build also checks 60 triangle dispatches across three programs. Cases include an odd triangle count, padded input, component order, invalid positions, and vertex counts on both sides of 64 and 128. Bytes after each output must retain the original fill pattern.
 
 ```powershell
 cargo test --locked -p larp-gpu --lib --features compiler-trials rt::meshlet_bounds_tests::warp_checks_geometry_inputs -- --ignored --exact --test-threads=1 --nocapture
 ```
 
-Require one passed test and `WARP geometry inputs verified with bounds and output guards`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.
+Require one passed test and `WARP geometry inputs verified with 93 guarded dispatches including paired triangle copies`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.
+
+### Paired triangle copies
+
+This experiment changes one private compute pass used to fill the position pool for ray queries. Enable `LARP_RT_TRIANGLE_COPIES=pairs` or `shared` only in the independent Windows hardware RT trial with modifications disabled. Unset the switch for the control. The installed shader uses the same root signature, header, geometry order and 36 bytes per triangle as the original. It runs before the same acceleration structure builds, with the same waits. No ray, vertex, geometry, shadow or draw is dropped.
+
+For untransformed float3 positions with 16-bit indices, peel a leading triangle if the index address is two bytes off a dword boundary. At least 64 aligned pairs must remain. Fetch the six indices of each pair with one [Load3](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-byteaddressbuffer-load3). A final singleton uses the original index loads. Clamp each index before fetching raw position words. The shared variant also checks for matches with the first three indices before fetching the second triangle. Divergent branches and fewer active lanes can cost more than the reads saved. Keep both comparisons.
+
+Use the original dispatch for short, transformed, differently formatted or unsupported layouts. If compilation or PSO creation fails, prepare the original shader and pass the original constants. Select the work count and pairing flag together before calculating partial root updates. Confirm words 12 and 13 when crossing between paired and ordinary jobs. A successful setup message establishes availability only. In an unscored GPU capture check the position copy dispatches, the set flag in word 13 and the corresponding groups in X. Compare the number of eligible meshes, GPU time, actual bandwidth and register pressure. Never convert a count of shader loads to a frame-rate estimate.
+
+The WARP check compares the original pass and both variants to independent bytes on twenty meshes. It includes all even index offsets within 16 bytes, short and odd lists, different strides, shared corners, invalid indices, nonfinite payloads, signed zero, header gaps and guards beyond the last triangle. Repeat on NVIDIA and AMD, including an 8 GB card. Verify matching positions and ray-query results, then inspect shadows and reflections in stills and motion separately from timed runs.
+
+The pass is compiled during device setup. There is no change to translation, replacement programs, the position layout, driver blob keys or the offline job list. Changing the runtime switch in the same binary keeps manifest identity. Verify Full preparation and a separate warm restart on the actual package because a rebuild can affect startup identity.
 
 ## Repeated pipeline bookkeeping
 

@@ -103,6 +103,8 @@ mod input_writes;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod instance_search;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod triangle_copies;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod live_work;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 pub(crate) mod record_storage;
@@ -201,6 +203,8 @@ struct Copies {
     gpu: u64,
     /// Our pass that writes a bottom level's copy ([`TRIANGLES`]).
     triangles: Pass,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    triangle_mode: Option<triangle_copies::Mode>,
     /// Our pass that copies a range of the pool to another ([`COPY`]).
     copy: Pass,
     /// [`INSTANCES`], which also writes the instance array.
@@ -410,6 +414,9 @@ fn make_ready() -> Option<Ready> {
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let (triangles, triangle_mode) = triangle_copies::make(device)?;
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
@@ -439,6 +446,8 @@ fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     *ranges() = Some(Pool::new(size, sparse));
     Some(Copies {
         _pool: pool, gpu, triangles, copy, instances,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        triangle_mode,
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         instance_mode,
     })
@@ -8496,6 +8505,8 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: Vec<(usize,
                 0,
                 0,
             ];
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let (groups, constants) = triangle_copies::launch(copies.triangle_mode, groups, constants);
             #[cfg(feature = "compiler-trials")]
             let words = if narrow {
                 position_constants(&mut previous_constants, &constants)
@@ -10375,6 +10386,9 @@ mod meshlet_bounds_tests {
     fn warp_checks_geometry_inputs() {
         let device = crate::device_test::warp().expect("D3D12 WARP device");
         verify_geometry(&device);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        eprintln!("WARP geometry inputs verified with 93 guarded dispatches including paired triangle copies");
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         eprintln!("WARP geometry inputs verified with bounds and output guards");
     }
 
@@ -10454,7 +10468,10 @@ mod meshlet_bounds_tests {
             } else {
                 let width = constants[8] as usize;
                 let bias = constants[9] as usize;
-                (bias + lanes * 3 * width, 12 + lanes * 36)
+                let lanes = if constants[13] == 1 { 2 * lanes + 2 } else { lanes };
+                let header = (constants[3] as usize + 2) * 4;
+                let first = constants[1] as usize;
+                (bias + lanes * 3 * width, header + (first + lanes) * 36)
             };
             // A halfword at the end still uses its complete aligned dword.
             let in_size = input.len().max(input_span).max(256).next_multiple_of(4) as u64;
@@ -10778,6 +10795,12 @@ mod meshlet_bounds_tests {
                 assert_eq!(to_u32s(actual), expected, "format {format}, biases {vbias}/{ibias}, indices {index_size}");
             }
         }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        {
+            super::triangle_copies::readback(device, &triangles, &mut dispatch);
+            assert_eq!(dispatched, 93);
+        }
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         assert_eq!(dispatched, 33);
     }
 }

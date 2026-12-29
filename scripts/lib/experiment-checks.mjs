@@ -786,6 +786,21 @@ const splitMarker = "WARP split dispatch verified 600 writer and 80 consumer cas
 const clampReadback = "indirect::single::readback::warp_matches_scalar_and_selected_clamps_to_groups_and_cpu";
 const clampMarker = "WARP clamp verified 414 cases on two queues for three paths";
 
+const pairChecks = [
+    "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
+    "rt::triangles_shader_tests::triangles_shader_hoists_transform_loads_and_compiles",
+    "rt::position_constants_first_bind_repeats_and_all_change_masks",
+    ...names("rt::triangle_copies::tests", [
+        "only_explicit_triangle_modes_with_a_working_program_can_pair",
+        "paired_source_keeps_one_header_and_the_original_fallback",
+        "unsupported_layouts_and_zero_sized_inputs_keep_every_original_word",
+        "each_lane_reads_aligned_pairs_and_leaves_at_most_two_singletons",
+        "launches_step_after_the_group_limit_and_fit_the_pool",
+        "partial_position_updates_clear_both_dispatch_words",
+    ]),
+];
+const geometryMarker = "WARP geometry inputs verified with 93 guarded dispatches including paired triangle copies";
+const geometryTest = "rt::meshlet_bounds_tests::warp_checks_geometry_inputs";
 const warp = [
     ["Indirect geometry", "rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues",
         "WARP decoder dispatch verified for 992 direct and 352 indirect outputs"],
@@ -793,8 +808,7 @@ const warp = [
         "WARP texture paging verified on two queues with six waits"],
     ["Texture uploads", "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte",
         "detile parity warp=true cases=66 writes=132"],
-    ["Geometry bounds", "rt::meshlet_bounds_tests::warp_checks_geometry_inputs",
-        "WARP geometry inputs verified with bounds and output guards"],
+    ["Geometry bounds", geometryTest, geometryMarker],
     ["Compact geometry", "rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs",
         "WARP compact positions verified for four input paths and four reuse policies"],
 ];
@@ -916,6 +930,9 @@ export function plan() {
         suite("Returned slots diagnostics", gpu, "compiler-trials,diagnostics", slotChecks),
         suite("Scan fence", gpu, "compiler-trials", [scanFence], scanFenceMarker),
         suite("Scan fence diagnostics", gpu, "compiler-trials,diagnostics", [scanFence], scanFenceMarker),
+        suite("Triangle copies", gpu, "compiler-trials", pairChecks),
+        suite("Triangle copy diagnostics", gpu, "compiler-trials,diagnostics", pairChecks),
+        suite("Geometry readback diagnostics", gpu, "compiler-trials,diagnostics", [geometryTest], geometryMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
