@@ -18,13 +18,13 @@ The first command only prints the plan and works on other platforms. The second 
 | Stage | Required result |
 | --- | --- |
 | Diagnostic tools | 11 pipeline tests, 5 PresentMon tests and 5 verification tests |
-| Default | 45 GPU library tests and 8 streaming tests |
-| Continuation | 58 GPU library tests and 8 streaming tests |
-| Combined development build | 78 GPU library tests |
+| Default | 47 GPU library tests and 8 streaming tests |
+| Continuation | 60 GPU library tests and 8 streaming tests |
+| Combined development build | 86 GPU library tests |
 | WARP | Three separate exact tests with their completion messages |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 200 Rust test executions including repeated controls, 21 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 212 Rust test executions including repeated controls, 21 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -32,7 +32,7 @@ The [software readback tests](frame-experiments.md#software-direct-readback) che
 
 Build one private `compiler-trials` binary without `continuation` and record its digest. Use exactly this binary for both arms with isolated saves and settings. Start each arm in a fresh process on the same adapter. For both arms use hardware RT, all original shadows and graphics, native 3440 × 1440, no mods, no upscaling and no frame generation. Verify the internal render resolution and output mode. Use `LARP_RT=hardware` and `LARP_NO_MODS=1` in both arms. Leave joint, packing, tracing, counter collection and observation switches unset.
 
-For the control, leave every switch below unset. For the first combined comparison use all ten values. These values define an unscored starting configuration.
+For the control, leave every switch below unset. For the first combined comparison use all eleven values. These values define an unscored starting configuration.
 
 | Switch | Combined value | Compare if this factor regresses |
 | --- | --- | --- |
@@ -45,6 +45,7 @@ For the control, leave every switch below unset. For the first combined comparis
 | `LARP_ROOT_CONSTANT_SCAN` | `both` | `index`, `groups` |
 | `LARP_PSO_HOLD_REUSE` | `repeat` | `eager` on short and long lists |
 | `LARP_INFLATE_REUSE` | `both` | `entries`, `spares` |
+| `LARP_RESIDENCY_TRACKING` | `combined` | `drain`, `split`, `timeline`, `probe` |
 | `LARP_DETILE_GROUP` | `format` | `tile`, ordinary and grouped copies |
 
 1. Confirm the trial build and actual paths in a separate diagnostic run. Distinguish an exercised feature, a supported but unused path, an unsupported fallback and missing evidence. A selected switch alone cannot show which path ran.
@@ -53,4 +54,4 @@ For the control, leave every switch below unset. For the first combined comparis
 4. Review matched reference, control and candidate images plus separate motion clips. Inspect textures, shadows, lighting, reflections, geometry and motion. Test NVIDIA RTX and AMD RX 6000 or later, including an 8 GB device. If necessary, test reduced resolution on the constrained device as a separate comparison with unchanged quality settings.
 5. If any result regresses, remove one factor at a time from the same complete group to locate interactions. Test the implicated alternatives with the remaining factors fixed. Repair the cause, repeat the focused test and the combined comparison, and keep the failed runs. Require credible speed and visual evidence before proposing a default change.
 
-The ten development switches affect runtime behavior only. Keep the same prepared programs and driver for warm comparisons. A separate executable can change startup identity. Never reuse evidence from a different build as if it tested this one.
+The eleven development switches affect runtime behavior only. Keep the same prepared programs and driver for warm comparisons. A separate executable can change startup identity. Never reuse evidence from a different build as if it tested this one.

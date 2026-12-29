@@ -7,6 +7,9 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod tracking;
+
 // Committed read-only textures can be created before paging completes.
 // Submitted lists wait on the GPU. A descriptor rewritten in place may
 // already be visible to an earlier list, so its writer waits on the CPU.
@@ -28,9 +31,11 @@ struct Pending {
 
 struct Paging {
     /// Fences whose last signal came, for the next enqueue (one fence per
-    /// enqueue in flight: the paging queue need not signal them in order).
+    /// independent enqueue in flight, with no assumed completion order).
     free: Vec<PagingFence>,
     pending: Vec<Pending>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    tracking: tracking::State,
 }
 
 // VODKA owns one device for the lifetime of the process.
@@ -38,6 +43,8 @@ static DEVICE: OnceLock<Option<ID3D12Device3>> = OnceLock::new();
 static PAGING: Mutex<Paging> = Mutex::new(Paging {
     free: Vec::new(),
     pending: Vec::new(),
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    tracking: tracking::State::new(),
 });
 
 /// Entries in [`Paging::pending`]: 0 lets [`gate`] and [`settle`] go by
@@ -134,12 +141,17 @@ pub(crate) fn texture_heap_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
         if !crate::perf_flags::async_resident() {
             return None;
         }
-        device
+        let paging = device
             .cast::<ID3D12Device3>()
             .map_err(|err| {
                 tracing::info!(%err, "ID3D12Device3 unavailable, using synchronous texture residency");
             })
-            .ok()
+            .ok();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if paging.is_some() {
+            tracking::prepare(device);
+        }
+        paging
     });
     if paging.is_some() {
         D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT
@@ -160,7 +172,13 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     };
     // Creation and enqueue can enter the driver. Keep them out of the lock
     // used by queue submission. The caller has yet to publish the texture.
-    let free = paging().free.pop();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if let Some(trial) = tracking::active()
+        && let Some(result) = trial.enqueue(paging_device, &pageable, resource)
+    {
+        return result;
+    }
+    let free = take_free().filter(|f| f.value < u64::MAX - 1);
     let mut f = match free {
         Some(f) => f,
         // SAFETY: a plain creation.
@@ -179,12 +197,8 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
     let mut p = paging();
     if let Err(e) = asked {
         p.free.push(f);
-        ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-        static SAID: AtomicBool = AtomicBool::new(false);
-        if !SAID.swap(true, Ordering::Relaxed) {
-            tracing::info!(error = %e, "residency: EnqueueMakeResident refused; that texture made resident at its creation (said once)");
-        }
-        return false;
+        drop(p);
+        return refused(e);
     }
     f.value = value;
     p.pending.push(Pending {
@@ -193,10 +207,47 @@ pub(crate) fn enqueue(device: &ID3D12Device, resource: &ID3D12Resource) -> bool 
         value,
         waited: Vec::new(),
     });
-    PENDING.store(p.pending.len() as u64, Ordering::Release);
-    TIMING[T_PEAK_PENDING].fetch_max(p.pending.len() as u64, Ordering::Relaxed);
-    ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    published(&p);
     true
+}
+
+fn refused(e: windows::core::Error) -> bool {
+    ASYNC_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(error = %e, "residency: EnqueueMakeResident refused; that texture made resident at its creation (said once)");
+    }
+    false
+}
+
+fn take_free() -> Option<PagingFence> {
+    let mut p = paging();
+    if let Some(free) = p.free.pop() {
+        return Some(free);
+    }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if let Some(trial) = tracking::active()
+        && let Some(done) = trial.probe(&mut p)
+    {
+        drop(p);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("texture paging fence recovered before creation"));
+        return Some(PagingFence { fence: done.fence, value: done.value });
+    }
+    None
+}
+
+fn publish_count(p: &Paging) -> u64 {
+    let count = p.pending.len();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let count = count + p.tracking.count();
+    PENDING.store(count as u64, Ordering::Release);
+    count as u64
+}
+
+fn published(p: &Paging) {
+    TIMING[T_PEAK_PENDING].fetch_max(publish_count(p), Ordering::Relaxed);
+    ASYNC_COUNTS[0].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Takes the entries whose fence came out of the table, their fences back
@@ -205,18 +256,24 @@ fn prune(p: &mut Paging, retired: &mut Vec<ID3D12Resource>) {
     let mut i = 0;
     while i < p.pending.len() {
         // SAFETY: a plain query (`u64::MAX` once the device is removed).
-        if unsafe { p.pending[i].fence.GetCompletedValue() } >= p.pending[i].value {
+        let completed = unsafe { p.pending[i].fence.GetCompletedValue() };
+        if completed >= p.pending[i].value {
             let done = p.pending.swap_remove(i);
             retired.push(done.resource);
             p.free.push(PagingFence {
                 fence: done.fence,
-                value: done.value,
+                // Discard an unusable fence after take_free releases the lock.
+                value: completed,
             });
         } else {
             i += 1;
         }
     }
-    PENDING.store(p.pending.len() as u64, Ordering::Release);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if let Some(trial) = tracking::active() {
+        trial.prune(&mut p.tracking, retired);
+    }
+    publish_count(p);
 }
 
 /// Submit a host command list batch behind pending texture paging work.
@@ -247,6 +304,28 @@ fn wait_once<F: Clone, E>(
     Ok(true)
 }
 
+fn queue_wait(
+    queue: &ID3D12CommandQueue, key: usize, fence: &ID3D12Fence, value: u64,
+    waited: &mut Vec<usize>, fallback: &mut Vec<(ID3D12Fence, u64)>,
+) {
+    let submit = || {
+        // SAFETY: our queue and a fence of ours.
+        unsafe { queue.Wait(fence, value) }
+    };
+    match wait_once(waited, key, fence, value, fallback, submit) {
+        Ok(true) => {
+            ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(false) => {}
+        Err(err) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
+            }
+        }
+    }
+}
+
 fn gate(queue: &ID3D12CommandQueue) {
     if PENDING.load(Ordering::Acquire) == 0 {
         return;
@@ -259,22 +338,11 @@ fn gate(queue: &ID3D12CommandQueue) {
     prune(&mut p, &mut retired);
     let mut fallback = Vec::new();
     for e in &mut p.pending {
-        let submit = || {
-            // SAFETY: our queue and a fence of ours.
-            unsafe { queue.Wait(&e.fence, e.value) }
-        };
-        match wait_once(&mut e.waited, key, &e.fence, e.value, &mut fallback, submit) {
-            Ok(true) => {
-                ASYNC_COUNTS[3].fetch_add(1, Ordering::Relaxed);
-            }
-            Ok(false) => {}
-            Err(err) => {
-                static SAID: AtomicBool = AtomicBool::new(false);
-                if !SAID.swap(true, Ordering::Relaxed) {
-                    tracing::warn!(error = %err, "residency: a queue could not be told to wait for a texture's residency (said once)");
-                }
-            }
-        }
+        queue_wait(queue, key, &e.fence, e.value, &mut e.waited, &mut fallback);
+    }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if let Some(trial) = tracking::active() {
+        trial.gate(&mut p.tracking, queue, key, &mut fallback);
     }
     drop(p);
     for (fence, value) in fallback {
@@ -295,10 +363,13 @@ pub(crate) fn settle(resource: &ID3D12Resource) {
     let wait = {
         let mut p = paging();
         prune(&mut p, &mut retired);
-        p.pending
+        let wait = p.pending
             .iter()
             .find(|e| e.resource.as_raw() as usize == key)
-            .map(|e| (e.fence.clone(), e.value))
+            .map(|e| (e.fence.clone(), e.value));
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let wait = wait.or_else(|| tracking::active()?.target(&p.tracking, key));
+        wait
     };
     if let Some((fence, value)) = wait {
         ASYNC_COUNTS[2].fetch_add(1, Ordering::Relaxed);

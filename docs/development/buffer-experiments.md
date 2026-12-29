@@ -1,6 +1,6 @@
 # Buffer experiments
 
-See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all ten development settings.
+See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all eleven development settings.
 
 These are development controls. The normal search stays selected when the variable is absent, unrecognized or the binary uses the continuation feature. Shared resources, bump placement, shader code and graphics settings stay unchanged. Each comparison starts a new process.
 
@@ -77,3 +77,22 @@ Set `LARP_COPY_SLAB_BATCH=observe` for eligible group counts with ordinary comma
 The owning resource tags keep every slot disjoint and pinned. Reject a destination equal to the source. No earlier commands are allowed on the copy list. No later command can be appended. The caller immediately executes this one list in a [separate submission](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12commandqueue-executecommandlists), preserving previous waits, destination lifetimes and the later upload boundary. Do not reuse this helper for dependent or aliasing work.
 
 Run `cargo test --locked -p larp-gpu --lib clear_batch::tests` with and without the continuation feature. On a native supporting device, run the ignored `batched_slab_clears_execute_before_readback_and_leave_a_live_pin_untouched` test alone with the native switch. It seeds a heap, requires one real batched dispatch and checks the cleared slots and a neighbouring live allocation. Check device diagnostics and the fallback on unsupported hardware. Compare copy list counts, command recording time, copy queue time and frame tails in matching scenes. Keep observer runs separate.
+
+## Texture paging
+
+The original path checks every outstanding independent fence before writing a descriptor or submitting a list. An optional shared fence can cover a series of requests. [D3D12 specifies ordered signals for successive EnqueueMakeResident requests](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12device3-enqueuemakeresident). A writer holds a dedicated lock through driver submission and publication, without holding the paging table during the driver call. Other writers try an independent path immediately.
+
+Use a native Windows `compiler-trials` build without continuation, with `LARP_NO_MODS=1`, no joint test and the ordinary asynchronous texture path. Keep all display and graphics settings unchanged.
+
+| LARP_RESIDENCY_TRACKING | Effect |
+| --- | --- |
+| unset | Existing per-texture waits and independent fences. |
+| probe | Before creating another independent fence, check at most one older entry. After repeated misses skip up to seven attempts. Reuse only an exact completed value. |
+| timeline | One ordered stream. Busy, unavailable or exhausted writers use the independent path. |
+| split | Two independent ordered streams for overlapping submissions. |
+| drain | Also check a stream after 16 consecutive requests without a completion query, before publishing the next request. Release retired resource holds outside both locks. |
+| combined | Use drain and apply probe to the independent path. |
+
+A queue needs the newest outstanding value from each stream. A descriptor writer waits for its specific resource. Every successful publication clears the previous tail's queue coverage. Failed waits keep a live fallback fence and remain retryable. Failed residency submissions use resident creation. Device removal is a failed test. No code depends on completion order between streams.
+
+In separate diagnostic runs, confirm the requested policy, available writer count and at least one actual use for each claimed stream. Probe recovery has its own first-use event. Include a serial burst, parallel loading, sparse uploads, descriptor replacement, scene transitions and forced queue failures on isolated test devices. Inspect command ordering and resource lifetime with the debug layer. Compare residency CPU wait time, inclusive gate time, submitted waits and peak pending textures. Do not add CPU wait time to inclusive gate time. Check system and video memory separately because releasing a hold does not prove the underlying texture was freed. Repeat with unchanged visuals on physical adapters. No new shader or pipeline cache identity is required.

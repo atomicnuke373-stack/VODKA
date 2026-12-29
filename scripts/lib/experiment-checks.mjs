@@ -5,6 +5,10 @@ function names(module, entries) {
 }
 
 const core = [
+    ...names("residency::tests", [
+        "failed_queue_wait_keeps_fallback_and_only_deduplicates_success",
+        "inclusive_gate_never_double_charges_the_fallback_to_a_hitch",
+    ]),
     ...names("ownedslab::tests", [
         "search_requires_an_explicit_development_choice",
         "same_heap_boundary_fit_requires_a_clear_and_returns_the_full_range",
@@ -97,6 +101,14 @@ const joint = [
 ];
 
 const trials = [
+    ...names("residency::tracking::tests", [
+        "explicit_native_unmodified_paging_trials_only",
+        "only_exact_reusable_signals_and_bounded_misses",
+        "burned_values_never_wrap_or_cross_streams",
+        "only_the_latest_successful_queue_wait_covers_a_prefix",
+        "delayed_publication_and_bursts_keep_every_live_hold",
+        "independent_completion_orders_match_each_stream_and_each_view",
+    ]),
     ...names("joint_gpu::retained::tests", [
         "explicit_native_development_only",
         "colliding_direct_slots_keep_the_newest_and_recover_older_disjoint_bytes",

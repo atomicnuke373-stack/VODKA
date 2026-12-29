@@ -1,6 +1,6 @@
 # Frame experiments
 
-See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all ten development settings.
+See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all eleven development settings.
 
 These switches are for a Windows development build. Leave them unset in controls. Change one factor for diagnosis, then compare the complete group against the same unchanged control. Never use a diagnostic trace as a scored run.
 
