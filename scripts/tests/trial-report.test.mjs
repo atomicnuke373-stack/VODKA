@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, footprintNames, recordNames, commandNames, holdNames, recoveryNames, loanNames, bindingNames, maskNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, footprintNames, recordNames, commandNames, holdNames, recoveryNames, loanNames, bindingNames, maskNames, stepNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1922,16 +1922,60 @@ test("v30 rejects failed comparisons and refuses mixed or damaged samples", () =
     }
 });
 
+function stepSample(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v31 phase=play sample=" + n + " ";
+    return prefix + stepNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v31 distinguishes completed release credits from eligible and pressured batches", () => {
+    const key = "LARP_UPLOAD_HOLDS";
+    const first = { RQ_CHECKED: 5, RQ_BATCHES: 2, RQ_STEPS: 2, RQ_BYTES: 9007199254740999n };
+    const r = read(stepSample(1, first) + stepSample(2, {
+        RQ_CHECKED: 8, RQ_BATCHES: 3, RQ_STEPS: 4, RQ_BYTES: first.RQ_BYTES + 8388608n, RQ_PRESSURE: 2,
+    }));
+    assert.equal(r.format, "vodka-trials-v31");
+    assert.equal(r.scored, false);
+    assert.equal(r.hardwareVerified, false);
+    assert.deepEqual(r.afterFirstSample.releaseSteps, {
+        checked: "3", batches: "1", steps: "2", bytes: "8388608", pressure: "2", mismatch: "0",
+    });
+    assert.deepEqual(r.afterFirstSample.work, [key]);
+    assert.deepEqual(r.afterFirstSample.fallback, []);
+    assert.equal(r.cumulative.releaseSteps.bytes, String(first.RQ_BYTES + 8388608n));
+    const a = read(stepSample(1, { RQ_CHECKED: 2, RQ_PRESSURE: 2 })).cumulative;
+    assert.deepEqual(a.work, []);
+    assert.deepEqual(a.observed, [key]);
+    assert.equal(read(maskSample(1)).cumulative.releaseSteps, undefined);
+});
+
+test("v31 rejects failed comparisons and refuses mixed or damaged samples", () => {
+    for (const key of [...rejectedBuilds, "RQ_MISMATCH", "TM_MISMATCH", "PH_MISMATCH", "UH_MISMATCH", "DW_MISMATCH", "MR_MISMATCH", "FP_MISMATCH", "CR_MISMATCH", "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"]) {
+        assert.throws(() => read(stepSample(1, { [key]: 1 })), TrialError);
+        assert.throws(() => read(stepSample(1) + stepSample(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [stepSample(1) + maskSample(2), maskSample(1) + stepSample(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of stepNames.slice(maskNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(stepSample(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(stepSample(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(stepSample(1, { [key]: 1 }) + stepSample(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...maskNames].sort());
-    assert.ok(src.includes('"VODKA trials v30 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...stepNames].sort());
+    assert.ok(src.includes('"VODKA trials v31 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v30 phase=play sample=1 ";
-    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "FP_MISMATCH", "MR_MISMATCH", "DW_MISMATCH", "UH_MISMATCH", "PH_MISMATCH", "TM_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v31 phase=play sample=1 ";
+    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "FP_MISMATCH", "MR_MISMATCH", "DW_MISMATCH", "UH_MISMATCH", "PH_MISMATCH", "TM_MISMATCH", "RQ_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));

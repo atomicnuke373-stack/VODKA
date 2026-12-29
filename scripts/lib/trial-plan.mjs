@@ -47,7 +47,7 @@ const settings = new Map([
     ["LARP_COMPACT_LOOKUP", ["combined", "buckets", "recent"]],
     ["LARP_MIP_FOOTPRINTS", ["combined", "exact", "layers"]],
     ["LARP_MIP_RECORDS", ["combined", "compact", "reuse", "scan", "bands"]],
-    ["LARP_UPLOAD_HOLDS", ["combined", "refs", "small", "move", "widths"]],
+    ["LARP_UPLOAD_HOLDS", ["staged", "combined", "busy", "refs", "small", "move", "widths"]],
 ]);
 
 export class PlanError extends Error {}
@@ -220,6 +220,9 @@ function observations(plan, report) {
     result.compactLookupWork = {
         indexed: active("CR_INDEXED"), repeated: active("CR_REPEATED"), checked: active("CR_CHECKED"),
     };
+    result.releaseWork = {
+        checked: active("RQ_CHECKED"), staged: active("RQ_STEPS"), pressure: active("RQ_PRESSURE"),
+    };
     result.textureSearchWork = {
         requested: active("TM_REQUESTS"), skipped: active("TM_SKIP"), audited: active("TM_AUDIT"),
     };
@@ -270,8 +273,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v30" || report.phase !== "play") {
-        throw new PlanError("Use a v30 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v31" || report.phase !== "play") {
+        throw new PlanError("Use a v31 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

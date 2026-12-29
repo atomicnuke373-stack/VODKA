@@ -371,6 +371,8 @@ const nodeSuites = [
         "v29 rejects failed writes and refuses mixed or damaged samples",
         "v30 separates proposed heap misses from actual search skips",
         "v30 rejects failed comparisons and refuses mixed or damaged samples",
+        "v31 distinguishes completed release credits from eligible and pressured batches",
+        "v31 rejects failed comparisons and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -396,6 +398,7 @@ const nodeSuites = [
         "the worker comparison preserves local reuse and distinguishes transfers from checks",
         "the fused comparison keeps the two-set control and identifies actual paired work",
         "heap search coverage distinguishes checked misses from work avoided",
+        "partial release coverage retains the full-batch comparison and separates pressure",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -843,6 +846,28 @@ const maskTrial = names("texheap::budget_reads::tests", [
         "every_change_forgets_fragmentation_and_bounds_a_full_word",
         "mask_audits_and_actual_skips_are_distinct",
 ]);
+const releaseControl = names("host::scratch_pool_tests", [
+        "the_release_backlog_is_bounded_in_bytes_and_batches_and_never_blocks_its_caller",
+        "one_oversized_heap_can_wait_only_on_an_empty_queue",
+        "a_large_trim_queues_individual_items_that_fit_even_after_a_refusal",
+        "a_disconnected_release_queue_returns_ownership_and_refunds_bytes",
+        "release_later_overflow_waits_for_the_outer_lock_and_allows_reentry",
+        "small_uploads_are_counted_by_the_allocations_they_hold",
+        "a_failing_host_releases_nothing_and_holds_nobody_up",
+        "pressure_bounds_what_a_pool_may_park",
+]);
+const releaseTrial = [...releaseControl, ...names("host::release_steps::tests", [
+        "only_charged_groups_can_return_partial_credit",
+        "first_credit_waits_for_the_destructor_and_the_last_for_the_outer_worker",
+        "the_busy_arm_checks_live_headroom_and_never_spends_another_batch",
+        "pressure_stops_subsequent_credits_even_if_the_next_sample_is_calm",
+        "uneven_returns_drop_once_in_order_and_preserve_reentrant_charges",
+        "a_rejected_batch_never_refunds_and_waits_for_the_outer_release_scope",
+        "unrelated_owners_and_single_returns_keep_their_original_charge",
+        "the_credit_path_stops_dropping_after_a_device_failure",
+])];
+const releaseWarp = "host::release_steps::tests::warp_checks_both_typed_release_batches";
+const releaseMarker = "WARP verified staged release for three scratch and three constant buffers";
 const maskWarp = "texheap::budget_reads::tests::warp_reopens_a_fragmented_heap_after_a_cached_miss";
 const maskMarker = "WARP verified fragmented texture heap reuse in four search modes";
 const budgetReadWarp = "texheap::budget_reads::tests::warp_checks_each_placement_and_release_against_full_budget_counts";
@@ -1015,7 +1040,7 @@ const uploadHoldTrial = [
     ]),
 ];
 const uploadHoldWarp = "host::upload_holds::tests::warp_owns_first_upload_and_scratch_references_after_sources_drop";
-const uploadHoldMarker = "WARP verified 174 upload and output reference pairs";
+const uploadHoldMarker = "WARP verified 232 upload and output reference pairs";
 
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
@@ -1718,6 +1743,11 @@ export function plan() {
         suite("Texture search diagnostics", gpu, "compiler-trials,diagnostics", maskTrial),
         suite("Texture search WARP", gpu, "compiler-trials", [maskWarp], maskMarker),
         suite("Texture search WARP diagnostics", gpu, "compiler-trials,diagnostics", [maskWarp], maskMarker),
+        suite("Release control", gpu, "continuation", releaseControl),
+        suite("Release steps", gpu, "compiler-trials", releaseTrial),
+        suite("Release diagnostics", gpu, "compiler-trials,diagnostics", releaseTrial),
+        suite("Release WARP", gpu, "compiler-trials", [releaseWarp], releaseMarker),
+        suite("Release WARP diagnostics", gpu, "compiler-trials,diagnostics", [releaseWarp], releaseMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

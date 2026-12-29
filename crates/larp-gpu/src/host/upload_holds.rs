@@ -9,6 +9,7 @@ pub(super) struct Mode {
     early: bool,
     inline: bool,
     pub(super) transfer: bool,
+    pub(super) release: super::release_steps::Mode,
     omit: bool,
 }
 
@@ -19,7 +20,15 @@ fn select(raw: Option<&str>, allowed: impl FnOnce() -> bool) -> Mode {
         Some("small") => { mode.early = true; mode.inline = true; }
         Some("move") => mode.transfer = true,
         Some("widths") => mode.omit = true,
-        Some("combined") => mode = Mode { early: true, inline: true, transfer: true, omit: true },
+        Some("combined" | "staged" | "busy") => {
+            use super::release_steps::Mode as Release;
+            let release = match raw {
+                Some("staged") => Release::Staged,
+                Some("busy") => Release::Busy,
+                _ => Release::Off,
+            };
+            mode = Mode { early: true, inline: true, transfer: true, omit: true, release };
+        }
         _ => return Mode::default(),
     }
     if allowed() { mode } else { Mode::default() }
@@ -160,8 +169,8 @@ mod tests {
     use std::cell::Cell;
     use std::sync::Arc;
 
-    fn modes() -> [Mode; 6] {
-        [None, Some("refs"), Some("small"), Some("move"), Some("widths"), Some("combined")]
+    fn modes() -> [Mode; 8] {
+        [None, Some("refs"), Some("small"), Some("move"), Some("widths"), Some("combined"), Some("staged"), Some("busy")]
             .map(|v| select(v, || true))
     }
 
@@ -176,9 +185,17 @@ mod tests {
             ("move", [false, false, true, false]),
             ("widths", [false, false, false, true]),
             ("combined", [true; 4]),
+            ("staged", [true; 4]),
+            ("busy", [true; 4]),
         ] {
             let m = select(Some(name), || true);
             assert_eq!([m.early, m.inline, m.transfer, m.omit], expected);
+            use super::super::release_steps::Mode as Release;
+            assert_eq!(m.release, match name {
+                "staged" => Release::Staged,
+                "busy" => Release::Busy,
+                _ => Release::Off,
+            });
             assert_eq!(select(Some(name), || false), Mode::default());
         }
     }
@@ -360,7 +377,7 @@ mod tests {
                 checked += count;
             }
         }
-        assert_eq!(checked, 174);
-        eprintln!("WARP verified 174 upload and output reference pairs");
+        assert_eq!(checked, 232);
+        eprintln!("WARP verified 232 upload and output reference pairs");
     }
 }

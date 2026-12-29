@@ -1072,9 +1072,25 @@ Use a native Windows `compiler-trials` build without `continuation`, with `LARP_
 | `move` | Transfer the owned upload buffer directly when consuming a drained texture event. Keep the event with no upload empty. |
 | `widths` | Omit only the local, unused width totals from grouping. |
 | `combined` | Use early inline selection, direct ownership transfer and the reduced queries together. |
+| `staged` | Include the combined work and return completed release bytes in steps. |
+| `busy` | Also require the release queue to be at least half full before each early return. |
 
 Source and scratch output lists remain separate, in first-seen order. Each list lasts one submission. All original operations own their resources throughout recording. A scratch output keeps the first matching allocation alive alongside its resource. An ordinary event hands over its owned reference after recording finishes, including when no footprint was available. A request with no buffer adds no owner. The submission notification, completion tracking, target invalidation and actual release budget are unchanged.
 
 Diagnostics compare each admission against a separate set and keep the control decision. The release step checks the selected identities before passing the list to the existing retirement path. Any discrepancy invalidates the log. The WARP fixture checks distinct resources and ownership transfer, including empty events, repeated keys and a move beyond the inline capacity. It drops the original owners, inspects each retained width and identity, then releases the source list and rechecks the independent output list. It does not measure queue completion.
 
 Compare a single upload, repeated copies in one arena, interleaved arenas, all-distinct uploads and a streaming burst under memory pressure. Include coalesced and separate submissions, partial textures, GPU detile fallback, missing textures and a repeated address on a later submission. Measure CPU command recording and retirement, queue waits, frame-time tails, host allocation peaks and device memory separately. Fewer references or queries alone cannot establish lower VRAM use or faster gameplay. Require matched frames, motion, a clean debug layer and a separate warm restart. This change leaves the shaders, preparation inputs and pipeline keys unchanged. A new executable can still affect the startup manifest.
+
+### Returning space to the release queue
+
+The release worker can spend time inside a driver's final resource release. The ordinary worker charges a whole group against its 64 MiB backlog until the last destructor returns. A caller whose next group cannot fit has to release it locally after leaving any protected scope. A driver delay at that point can delay the frame.
+
+Keep the independent upload guards above. Run the same scene with `LARP_UPLOAD_HOLDS=combined`, `staged` and `busy`. Each of the latter two includes the same upload reference and width work as `combined`. Only the retirement of already eligible scratch chunks and constant slabs changes. The sender uses its normal queue with a single reservation for the whole group. The capacity, maximum batch count and rule for a single oversized batch stay in force. The queue cannot admit a new buffer on the strength of a destructor still in progress.
+
+- `staged` returns credit in steps of at least 4 MiB once those destructors have returned. The last bytes stay charged until final cleanup.
+- `busy` also requires at least half the backlog limit to be charged at the decision point.
+- A target or over-budget signal stops further partial refunds for that batch. Single items, oversized groups, unrecognised batches and refused sends keep their ordinary accounting. The worker retains its device failure policy.
+
+A released reference does not guarantee that a GPU allocation has left residency. Measure both the bytes still awaiting release and actual local memory. Inspect `released_by_callers`, slow release batches, creation stalls, memory pressure and the 1% lows. Include a retry at the 8 GB budget with the original texture detail. Watch for increased queued bytes if new work fills the available space. Keep the full-batch control whenever the additional traffic harms tail latency or memory. The change leaves fences, GPU commands, shader cache formats and persistent preparation inputs alone.
+
+The focused tests pause a destructor, simulate pressure and nested admissions, check the pending-byte balance, and exercise queue refusal in a release scope. The separate WARP check retires real buffers through both typed paths without rendering a frame. Timing and motion comparisons still require hardware.

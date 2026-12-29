@@ -49,6 +49,8 @@ mod refresh_search;
 mod heap_groups;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod upload_holds;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod release_steps;
 mod fedscatter;
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod twins27;
@@ -6966,6 +6968,9 @@ fn return_card_constants(record: &Recording) {
     if !slabs.is_empty() {
         return_card_const_slabs(slabs, &CARD_CONST_SPARE, crate::frame::current(), |gone| {
             let bytes = gone.iter().fold(0u64, |sum, g| sum.saturating_add(g.1));
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            release_steps::submit(gone, bytes);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
             release_later(gone, bytes);
         });
     }
@@ -7426,10 +7431,15 @@ impl ReleaseQueue {
             .name("larp-release".into())
             .spawn(move || {
                 while let Ok((gone, bytes)) = rx.recv() {
-                    if stopped.load(Ordering::Acquire) {
+                    let due = if stopped.load(Ordering::Acquire) {
                         std::mem::forget(gone);
+                        bytes
                     } else {
                         let start = scratch_demand::enabled().then(std::time::Instant::now);
+                        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                        let (gone, due) = release_steps::settle(gone, bytes, most, pending, stopped);
+                        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                        let due = bytes;
                         drop(gone);
                         if let Some(start) = start {
                             let us = start.elapsed().as_micros() as u64;
@@ -7437,8 +7447,9 @@ impl ReleaseQueue {
                                 tracing::info!(frame = crate::frame::current(), bytes, us, "slow release batch");
                             }
                         }
-                    }
-                    pending.fetch_sub(bytes, Ordering::Release);
+                        due
+                    };
+                    pending.fetch_sub(due, Ordering::Release);
                 }
             })
             .inspect_err(|e| tracing::warn!(error = %e, "could not start the release thread"))
@@ -8144,6 +8155,9 @@ fn give_chunks(chunks: &mut Vec<(Chunk, u64)>) {
 fn give_chunks_to<T: Send + 'static>(chunks: &mut Vec<(T, u64)>, pool: &Mutex<Spare<T>>, alive: &[AtomicU64; 8]) {
     give_chunks_at(chunks, pool, alive, crate::frame::current(), |gone| {
         let bytes = gone.iter().fold(0u64, |sum, g| sum.saturating_add(g.1));
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        release_steps::submit(gone, bytes);
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         release_later(gone, bytes);
     });
 }
