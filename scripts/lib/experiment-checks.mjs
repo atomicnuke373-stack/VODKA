@@ -369,7 +369,7 @@ const heapReadback = "host::heap_groups::readback::warp_compares_guarded_heap_up
 const heapMarker = "WARP heap scatter verified 65943 entries and guards for eight paths plus two schedule probes";
 
 const mergeBase = [
-    "pipeline::manifest::tests::runtime_changes_reuse_entries_but_description_inputs_do_not",
+    "pipeline::manifest::tests::runtime_switches_preserve_blob_and_manifest_identity",
     ...names("shadow::changed_run_avx2_tests", [
         "changed_runs_preserve_boundaries_and_unequal_lengths",
         "changed_runs_handle_whole_blocks_and_dense_transitions",
@@ -391,7 +391,7 @@ const scanBase = [
         "gathered_steps_match_recorded_order_and_blocking_across_repeated_lists",
         "repeated_list_waits_before_its_first_cpu_fill",
     ]),
-    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    "pipeline::manifest::tests::runtime_switches_preserve_blob_and_manifest_identity",
     ...names("shadow::wide_pool_tests", [
         "wide_for_each_handles_empty_single_and_large_batches",
         "wide_for_each_supports_concurrent_callers_without_losing_items",
@@ -418,7 +418,7 @@ const scanChecks = [
 ];
 
 const returnBase = [
-    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    "pipeline::manifest::tests::runtime_switches_preserve_blob_and_manifest_identity",
     ...names("host::lazy_touch_and_submit_tests", [
         "declared_writes_dedup_matches_linear_reference",
         "owner_queries_match_individual_scans_on_overlapping_flights",
@@ -440,7 +440,7 @@ const returnChecks = [
 ];
 
 const rangeBase = [
-    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    "pipeline::manifest::tests::runtime_switches_preserve_blob_and_manifest_identity",
     ...names("shadow::range_bookkeeping_tests", [
         "pending_matches_a_list_searched_from_the_start",
         "flights_free_the_same_ranges_in_the_same_order_as_a_plain_map",
@@ -463,7 +463,7 @@ const rangeChecks = [
 ];
 
 const workBase = [
-    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
     "rt::prebuilt_tests::unconfirmed_names_miss_without_disturbing_sorted_lookups",
     "rt::build_batch_tests::instance_upload_reuses_only_the_same_snapshot_and_retries_failure",
     ...names("rt::cpu_overhaul_tests", [
@@ -489,7 +489,7 @@ const workResources = "rt::prebuilt_tests::warp_keeps_snapshot_arrays_and_holds_
 const workMarker = "WARP snapshot storage verified for three resources and separate fallback tables";
 
 const instanceBase = [
-    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
     "rt::generation_tests::only_instance_tables_can_await_a_foreign_first_build",
     "rt::prebuilt_tests::unconfirmed_names_miss_without_disturbing_sorted_lookups",
     ...names("rt::build_batch_tests", [
@@ -582,6 +582,30 @@ const snapshotChecks = [
 const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
 const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for six paths";
 
+const slotBase = [
+    "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
+    ...names("ownedslab::tests", [
+        "rank_ties_follow_vector_order_and_ignore_fragmented_exact_totals",
+        "clear_creation_releases_the_lock_and_rechecks_the_old_choice",
+        "reused_slot_queues_zero_and_virgin_slot_does_not",
+        "slot_only_returns_after_last_ref_drop_and_coalesces_off_lock",
+        "fullest_heap_first_drains_sparse_heaps_and_releases_empty_off_lock",
+        "reuse_growth_rolls_back_failure_and_losing_creator_off_lock",
+        "owned_and_uploaded_never_share_a_heap",
+        "budget_gate_only_checks_new_heap_growth",
+    ]),
+];
+const slotChecks = [
+    ...slotBase,
+    ...names("ownedslab::slot_return::tests", [
+        "position_hints_require_an_explicit_unmodified_trial",
+        "repair_uses_full_identity_even_when_the_tag_and_position_collide",
+        "fresh_heap_and_old_slots_survive_both_swap_removal_and_idle_sweeps",
+        "tracked_keys_follow_moves_recycle_holes_and_allow_an_untracked_slot",
+        "over_budget_spare_removal_updates_the_surviving_position",
+        "parallel_returns_leave_each_reusable_range_with_exactly_one_owner",
+    ]),
+];
 const binBase = [
     ...names("ownedslab::tests", [
         "class_and_capacity_follow_producer_size_and_slack",
@@ -834,6 +858,9 @@ export function plan() {
         suite("Merge runs control", gpu, "continuation", mergeBase),
         suite("Merge runs", gpu, "compiler-trials", mergeChecks),
         suite("Merge runs diagnostics", gpu, "compiler-trials,diagnostics", mergeChecks),
+        suite("Returned slots control", gpu, "continuation", slotBase),
+        suite("Returned slots", gpu, "compiler-trials", slotChecks),
+        suite("Returned slots diagnostics", gpu, "compiler-trials,diagnostics", slotChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

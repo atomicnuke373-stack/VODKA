@@ -17,6 +17,12 @@
 
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod binning;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod slot_return;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+use slot_return::HeapList;
+#[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+type HeapList<H> = Vec<ReuseHeap<H>>;
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -243,6 +249,8 @@ enum PoolKind {
 struct ReuseHeap<H> {
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     sample: binning::Sample,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    return_key: u32,
     id: u64,
     heap: H,
     size: u64,
@@ -422,7 +430,7 @@ struct ReuseSlabs<H> {
     sizing: binning::Mode,
     search: Search,
     prepare_clear: fn() -> bool,
-    pools: Mutex<[Vec<ReuseHeap<H>>; 2]>,
+    pools: Mutex<[HeapList<H>; 2]>,
     counts: &'static Counts,
     over_budget: fn() -> bool,
 }
@@ -432,7 +440,14 @@ static REUSE_SLABS: LazyLock<ReuseSlabs<ID3D12Heap>> = LazyLock::new(|| {
     let search = Search::select(value.as_deref(), cfg!(feature = "continuation"));
     let slabs = ReuseSlabs::new(&COUNTS, tight_over_budget, search, || zero_source().is_some());
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    let slabs = ReuseSlabs { sizing: binning::requested(search), ..slabs };
+    let slabs = {
+        let returns = slot_return::requested();
+        ReuseSlabs {
+            sizing: binning::requested(search),
+            pools: Mutex::new([HeapList::new(returns), HeapList::new(returns)]),
+            ..slabs
+        }
+    };
     slabs
 });
 
@@ -459,7 +474,7 @@ impl<H> ReuseSlabs<H> {
         Self {
             #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
             sizing: binning::Mode::Off,
-            search, prepare_clear, pools: Mutex::new([Vec::new(), Vec::new()]), counts, over_budget,
+            search, prepare_clear, pools: Mutex::new([HeapList::default(), HeapList::default()]), counts, over_budget,
         }
     }
 
@@ -467,6 +482,9 @@ impl<H> ReuseSlabs<H> {
         let mut gone = Vec::new();
         let Ok(mut pools) = self.pools.try_lock() else { return gone };
         for pool in pools.iter_mut() {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            pool.sweep(&idle, &mut gone);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
             gone.extend(pool.extract_if(.., |h| h.empty_since.is_some_and(&idle)));
         }
         gone
@@ -486,14 +504,14 @@ impl<H: Clone> ReuseSlabs<H> {
         let lock = || self.pools.lock().unwrap_or_else(|e| e.into_inner());
         let mut clear_available = can_zero;
         let mut checked = false;
-        let mut place = |mut pools: std::sync::MutexGuard<'static, [Vec<ReuseHeap<H>>; 2]>,
+        let mut place = |mut pools: std::sync::MutexGuard<'static, [HeapList<H>; 2]>,
                          search: Search, fresh_only: bool| {
             loop {
                 let heaps = &mut pools[pool as usize];
                 let candidates = if fresh_only {
                     std::slice::from_mut(heaps.last_mut().expect("just published"))
                 } else {
-                    heaps.as_mut_slice()
+                    &mut heaps[..]
                 };
                 let Some((h, offset)) = search.pick(candidates, bytes, clear_available) else {
                     return (pools, None);
@@ -510,7 +528,11 @@ impl<H: Clone> ReuseSlabs<H> {
                 }
                 let needs_zero = h.take(offset, bytes);
                 counts.live.fetch_add(bytes, Relaxed);
-                let slot = Slot { slabs: self, pool, heap: h.heap.clone(), heap_id: h.id, offset, bytes, needs_zero };
+                let slot = Slot {
+                    slabs: self, pool, heap: h.heap.clone(), heap_id: h.id, offset, bytes, needs_zero,
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    hint: h.return_key,
+                };
                 return (pools, Some(slot));
             }
         };
@@ -556,6 +578,8 @@ impl<H: Clone> ReuseSlabs<H> {
         pools[pool as usize].push(ReuseHeap {
             #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
             sample: binning::Sample::new(self.sizing, bytes, nominal, capacity),
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            return_key: u32::MAX,
             id: crate::host::fresh_id(), heap, size: capacity, zeroed_hwm: 0,
             free: BTreeMap::new(), hole_bound: 0, live_bytes: 0, free_bytes: capacity,
             empty_since: None, _book: book,
@@ -573,6 +597,8 @@ struct Slot<H: 'static> {
     pool: PoolKind,
     heap: H,
     heap_id: u64,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    hint: u32,
     offset: u64,
     bytes: u64,
     needs_zero: bool,
@@ -582,7 +608,11 @@ impl<H> Drop for Slot<H> {
     fn drop(&mut self) {
         let mut pools = self.slabs.pools.lock().unwrap_or_else(|e| e.into_inner());
         let heaps = &mut pools[self.pool as usize];
-        let Some(index) = heaps.iter().position(|h| h.id == self.heap_id) else { return };
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let index = heaps.find(self.heap_id, self.hint);
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let index = heaps.iter().position(|h| h.id == self.heap_id);
+        let Some(index) = index else { return };
         heaps[index].give(self.offset, self.bytes);
         self.slabs.counts.live.fetch_sub(self.bytes, Relaxed);
         if heaps[index].live_bytes != 0 {
@@ -599,7 +629,8 @@ impl<H> Drop for Slot<H> {
         // cardmem outside the pool lock to preserve lock ordering.
         let mut pools = self.slabs.pools.lock().unwrap_or_else(|e| e.into_inner());
         let heaps = &mut pools[self.pool as usize];
-        let spare = heaps.iter().position(|h| h.live_bytes == 0).map(|i| heaps.swap_remove(i));
+        let index = heaps.iter().position(|h| h.live_bytes == 0);
+        let spare = index.map(|i| heaps.swap_remove(i));
         drop(pools);
         drop(spare);
     }
@@ -721,6 +752,8 @@ fn trim_idle<H>(slabs: &Mutex<Slabs<H>>, idle: impl Fn(u64) -> bool) -> Vec<Now<
 pub(crate) fn sweep() {
     #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
     binning::report();
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    slot_return::report();
     if !enabled() {
         return;
     }
@@ -774,6 +807,13 @@ pub(crate) fn log_mode() {
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     if REUSE_SLABS.sizing != binning::Mode::Off {
         tracing::info!(mode = ?REUSE_SLABS.sizing, active = enabled() && reuse_enabled(), "reusable copy slab sizing requested");
+    }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    {
+        let mode = REUSE_SLABS.pools.lock().unwrap_or_else(|e| e.into_inner())[0].mode();
+        if mode != slot_return::Mode::Off {
+            tracing::info!(?mode, active = enabled() && reuse_enabled(), "reusable copy slab return requested");
+        }
     }
     budget_gate_enabled();
 }

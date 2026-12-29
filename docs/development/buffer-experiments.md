@@ -38,6 +38,23 @@ Long still had six workloads with extra heap creation and two with extra fallbac
 
 Look for `reusable copy slab sizing requested` with an active path, then check `reusable copy slab sizing interval` in the separate diagnostic run. The interval counts published heaps, shortened heaps and total omitted capacity at publication. Omitted capacity is cumulative within the interval and does not measure peak savings. Without actual shortening, report the arm as unexercised. Check driver heap counts, total allocations, committed fallbacks, clear bytes, measured local and shared peaks, p99 and p99.9 during rapid streaming. Compare matched stills and motion on 8 GB and larger adapters before considering defaults. No shader or cache format changes.
 
+## Returning a reusable buffer
+
+A buffer's final release returns its slot to the heap that allocated it. Finding that heap originally takes a search under the pool lock. A sweep can shift many heaps. Removing an empty heap can also move the last heap into its position.
+
+In a development build with `compiler-trials`, no `continuation`, `LARP_NO_MODS=1` and no joint profile, hold the reusable slab and search settings fixed. Change only `LARP_COPY_SLAB_RETURN`.
+
+| Choice | Lookup on release |
+| --- | --- |
+| Unset | Scan the current pool for the full heap ID |
+| `hint` | Try the position recorded at allocation |
+| `cached` | Also try a recent correction for a moved heap. Each pool caches eight positions |
+| `tracked` | Store a stable key on each heap. Update the key's position during existing sweeps and removals |
+
+Every shortcut still needs the same full heap ID in the right pool, under the existing lock. A miss always uses the original search. The tracked table keeps one 32-bit word per key, with spare vector capacity. It recycles keys after the heap becomes empty and leaves a heap untracked if table growth fails. The return path never allocates a new key. The ordering of candidate heaps, clears, allocation limits, COM reference lifetime and release outside the lock are unchanged.
+
+For a diagnostic run, check `reusable copy slab returns this interval`. Separate direct hits, cached corrections and scans. A hit means less searching. It does not measure elapsed time or memory savings. Test the initial growth, long sessions, frequent object retirement and level changes. Compare CPU time while holding the lock, stalls, total driver allocations, peak local and shared memory, and a separate visual review. The tracked table adds bookkeeping when a heap moves. Keep it only with an end-to-end improvement. The trial changes no shader or warm-up identity.
+
 ## Reusing local heaps
 
 A request for 1 MiB can fail in a 4 MiB heap containing 3 MiB of live data, a returned 512 KiB and an untouched 512 KiB tail. The two adjacent regions are large enough together. Reusing them requires clearing the entire buffer before its first use. An ordinary fit anywhere in the same pool still wins.

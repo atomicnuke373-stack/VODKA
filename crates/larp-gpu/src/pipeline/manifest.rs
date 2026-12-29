@@ -229,7 +229,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Runtime allocation, read ownership and recording never change a description.
     "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_INFLATE_REUSE", "LARP_DETILE_GROUP",
     "LARP_PSO_HOLD_REUSE", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
-    "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS", "LARP_PIPELINE_BLOB_READ",
+    "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS", "LARP_PIPELINE_BLOB_READ",
     "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
     "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
@@ -1561,7 +1561,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
-            "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS",
+            "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS",
             "LARP_PIPELINE_BLOB_READ", "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_INFLATE_REUSE",
             "LARP_DETILE_GROUP", "LARP_PSO_HOLD_REUSE", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
         ] {
@@ -1569,6 +1569,7 @@ mod tests {
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
                 for value in [
                     "0", "1", "rank", "bound", "join", "rescue", "observe", "borrow", "native",
+                    "hint", "cached", "tracked",
                     "direct", "spill", "adaptive", "compact", "index", "groups", "both", "entries", "spares", "scratch",
                     "tile", "format", "eager", "repeat", "changed", "span", "word",
                     "probe", "timeline", "split", "drain", "combined", "paired", "roots",
