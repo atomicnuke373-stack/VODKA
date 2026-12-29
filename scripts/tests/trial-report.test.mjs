@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -216,15 +216,111 @@ test("v2 rejects missing fields and mixed or reset runs", () => {
     }
 });
 
+function memory(n, values = {}, phase = "play") {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v3 phase=" + phase + " sample=" + n + " ";
+    return prefix + recordingNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v3 distinguishes new, reused and refused scratch from decoder work", () => {
+    const log = memory(1, { SCRATCH_NEW_SMALL: 2, SCRATCH_NEW_FULL: 1, SCRATCH_SPARE_FULL: 1 }) +
+        memory(2, { SCRATCH_NEW_SMALL: 3, SCRATCH_NEW_FULL: 2, SCRATCH_SPARE_FULL: 3,
+            SCRATCH_SPARE_SMALL: 2, SCRATCH_FAILED_SMALL: 7, SCRATCH_FAILED_FULL: 5 });
+    const result = read(log, 1);
+    assert.equal(result.format, "vodka-trials-v3");
+    assert.deepEqual(result.cumulative.work, []);
+    assert.deepEqual(result.cumulative.fallback, []);
+    assert.equal(result.cumulative.unseen.length, 15);
+    assert.equal(result.cumulative.recording.scratch.newBytes, "9175040");
+    assert.deepEqual(result.afterFirstSample.recording.scratch, {
+        newBytes: "4456448", reusedBytes: "8912896", totalAcquiredBytes: "13369344",
+        newFullChunks: "1", reusedFullChunks: "2", failedSmall: "7", failedFull: "5",
+    });
+    assert.equal(result.hardwareVerified, false);
+    assert.equal(result.scored, false);
+});
+
+test("v3 counts observed placement, hints and capacity without inferring timing", () => {
+    const result = read(memory(1, { RT_POOL_READY: 1, RT_ARGUMENT_ACTIVE_BYTES: 48 }, "prepare") +
+        memory(2, {
+            RT_INDEX_ROWS: 11, RT_POSITION_ROWS: 7,
+            RT_ARGUMENT_ACTIVE_BYTES: 432, RT_ARGUMENT_EARLIER_BYTES: 384, RT_ARGUMENT_GROW_BYTES: 96,
+            RT_GUIDE_READ: 7, RT_GUIDE_WRITE: 13, RT_GUIDE_MISS: 20, RT_GUIDE_UNUSED: 6,
+            RT_GUIDE_EXTRA: 9, RT_GUIDE_REFUSED: 2,
+            RT_POOL_READY: 4, RT_POOL_READY_BYTES: "9007199254740993", RT_POOL_SHORT: 19, RT_POOL_BYPASS: 2,
+            SPLIT_GROUP_FOUR: 2,
+        }, "prepare"));
+    const later = result.afterFirstSample;
+    assert.equal(result.phase, "prepare");
+    assert.equal(later.indirectUploadBytes, "864");
+    assert.equal(later.split.callsAvoided, "14");
+    assert.deepEqual(later.recording.arguments, {
+        earlierBytes: "384", activeBytes: "384", growthPolicyBytes: "96",
+    });
+    assert.deepEqual(later.recording.overflow, {
+        recordedSlots: "20", skippedReads: "20", skippedWrites: "6", coveredOperations: "46",
+        ordinaryOperations: "9", refusedReservations: "2",
+    });
+    assert.deepEqual(later.recording.cpu, {
+        ready: "3", short: "19", bypassed: "2", coveredRequestBytes: "9007199254740993",
+    });
+});
+
+test("v3 never mixes incomplete samples with older writers", () => {
+    assert.equal(recordingNames.length, 86);
+    assert.equal(new Set(recordingNames).size, 86);
+    assert.deepEqual(recordingNames.slice(0, allNames.length), allNames);
+    for (const legacy of [sample, next]) {
+        assert.equal(Object.hasOwn(read(legacy(1)).cumulative, "recording"), false);
+        assert.throws(() => read(legacy(1) + memory(2)), TrialError);
+        assert.throws(() => read(memory(1) + legacy(2)), TrialError);
+    }
+    const max = (1n << 64n) - 1n;
+    const fields = Object.fromEntries(recordingNames.map(name => [name, max]));
+    const full = read(memory(1, fields)).cumulative.recording;
+    assert.equal(full.scratch.totalAcquiredBytes, String(2n * max * (262144n + 4194304n)));
+    assert.equal(full.overflow.coveredOperations, String(4n * max));
+    for (const name of recordingNames) {
+        const text = memory(1);
+        const field = " " + name + "=0";
+        assert.throws(() => read(text.replace(field, "")), TrialError);
+        assert.throws(() => read(text.replace(field, field + field)), TrialError);
+        assert.throws(() => read(memory(1, { [name]: max + 1n })), TrialError);
+        assert.throws(() => read(memory(1, { [name]: 1 }) + memory(2)), TrialError);
+    }
+});
+
+test("v3 notices planning and refusal before the first completed command", () => {
+    const reuse = "LARP_RT_DECODE_REUSE";
+    const dispatch = "LARP_RT_DECODE_DISPATCH";
+    const plans = read(memory(1, { RT_POOL_SHORT: 4, RT_ARGUMENT_GROW_BYTES: 384 })).cumulative;
+    assert.deepEqual(plans.observed, [reuse, dispatch]);
+    assert.deepEqual(plans.work, []);
+    assert.deepEqual(plans.fallback, []);
+    for (const key of ["RT_POOL_READY", "RT_POOL_SHORT", "RT_POOL_READY_BYTES"]) {
+        assert.deepEqual(read(memory(1, { [key]: 1 })).cumulative.observed, [reuse]);
+    }
+    for (const key of ["RT_GUIDE_EXTRA", "RT_GUIDE_REFUSED", "RT_POOL_BYPASS"]) {
+        const failed = read(memory(1) + memory(2, { [key]: 1, RT_POOL_SHORT: 4 })).afterFirstSample;
+        assert.deepEqual(failed.fallback, [reuse]);
+        assert.deepEqual(failed.work, []);
+        assert.deepEqual(failed.observed, []);
+        assert.equal(failed.unseen.includes(reuse), false);
+    }
+    const partial = read(memory(1, { RT_GUIDE_REFUSED: 1, RT_GUIDE_READ: 3 })).cumulative;
+    assert.deepEqual(partial.work, [reuse]);
+    assert.deepEqual(partial.fallback, [reuse]);
+    assert.deepEqual(partial.observed, []);
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual(keys.sort(), [...allNames].sort());
-    assert.ok(src.includes('"VODKA trials v2 phase={phase} sample={sample}"'));
+    assert.deepEqual(keys.sort(), [...recordingNames].sort());
+    assert.ok(src.includes('"VODKA trials v3 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v2 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v3 phase=play sample=1 ";
     const log = prefix + keys.map((k, i) => k + "=" + i).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(i));

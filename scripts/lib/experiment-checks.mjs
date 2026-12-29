@@ -235,6 +235,10 @@ const nodeSuites = [
         "v2 separates observation and execution across all fifteen switches",
         "each split issue contributes one complete route to call totals",
         "v2 rejects missing fields and mixed or reset runs",
+        "v3 distinguishes new, reused and refused scratch from decoder work",
+        "v3 counts observed placement, hints and capacity without inferring timing",
+        "v3 never mixes incomplete samples with older writers",
+        "v3 notices planning and refusal before the first completed command",
         "published Rust field names and the reader agree",
     ]],
     ["experiment-checks", [
@@ -393,6 +397,7 @@ export function plan() {
             "requires_explicit_diagnostics_and_independent_trials",
             "totals_hold_concurrent_updates_and_are_never_drained",
             "split_counts_keep_routes_and_part_counts_together",
+            "each_chunk_attempt_has_one_size_and_outcome",
             "every_field_has_a_unique_stable_integer_slot",
         ])),
         suite("Prebuild control", gpu, "continuation", prebuildBase),

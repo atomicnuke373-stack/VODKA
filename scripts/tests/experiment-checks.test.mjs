@@ -18,7 +18,7 @@ function complete(step) {
 
 test("all selectors are literal, bounded, isolated and checked", () => {
     const suites = plan().filter(step => step.kind === "rust");
-    assert.deepEqual(suites.map(s => s.expected.length), [47, 8, 60, 8, 94, 4, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7]);
+    assert.deepEqual(suites.map(s => s.expected.length), [47, 8, 60, 8, 94, 5, 9, 16, 19, 22, 29, 29, 14, 17, 17, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 4, 7, 7, 7, 7]);
     for (const step of suites) {
         const { args, expected, marker } = step;
         assert.ok(args.includes("--lib") && args.includes("--locked") && args.includes("--exact"));
@@ -102,7 +102,7 @@ test("reject every interrupted or failed process", () => {
 
 test("Node suites must exercise all tests", () => {
     const steps = plan().filter(s => s.kind === "node");
-    assert.deepEqual(steps.map(s => s.expected.length), [13, 7, 12, 5]);
+    assert.deepEqual(steps.map(s => s.expected.length), [13, 7, 16, 5]);
     function report(names) {
         const results = names.map((name, i) => "ok " + (i + 1) + " - " + name);
         return [...results, "# tests " + names.length, "# pass " + names.length,

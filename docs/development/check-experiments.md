@@ -17,11 +17,11 @@ The first command only prints the plan and works on other platforms. The second 
 
 | Stage | Required result |
 | --- | --- |
-| Diagnostic tools | 13 pipeline tests, 7 PresentMon tests, 12 counter reader tests and 5 verification tests |
+| Diagnostic tools | 13 pipeline tests, 7 PresentMon tests, 16 counter reader tests and 5 verification tests |
 | Default | 47 GPU library tests and 8 streaming tests |
 | Continuation | 60 GPU library tests and 8 streaming tests |
 | Combined development build | 94 GPU library tests |
-| Trial counters | 4 diagnostic tests for opt-in behavior, concurrent updates, dispatch routes and log layout |
+| Trial counters | 5 diagnostic tests for opt-in behavior, concurrent updates, scratch outcomes, dispatch routes and log layout |
 | Ray-tracing sizes | 9 control tests, 16 trial tests and 19 diagnostic tests on the same cache and fallback paths |
 | Pipeline first use | 14 continuation controls and 17 tests in each trial build |
 | Indirect arguments | 22 continuation tests, 29 trial tests and 29 trial tests with diagnostics |
@@ -31,7 +31,7 @@ The first command only prints the plan and works on other platforms. The second 
 | WARP | Nine separate runs with their exact completion messages, including both builds of the clamp and split tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 438 Rust test executions including repeated controls, 37 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 439 Rust test executions including repeated controls, 41 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -39,7 +39,7 @@ The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-contr
 
 Use a separate, unscored `compiler-trials,diagnostics` build with the same switches as the trial and `LARP_LOG_TRIAL_COUNTS=1`. Keep this variable unset for performance runs. These counters are absent from a build without diagnostics. The release policy cannot enable them. They run only in the CLI process, without any background service.
 
-Look for `VODKA trials v2` in the private log. A successful device preparation checkpoint and each periodic gameplay report emit cumulative, process-wide integer totals. Start a fresh process for each arm and keep each process log separate. Compare the latest totals in a log, never the sum of its lines. Each field is read independently. A worker can straddle two adjacent samples. A truncated log, missing sample or unfinished preparation needs another run. A zero means no observation by that checkpoint. It cannot prove a missing feature or a failure.
+Look for `VODKA trials v3` in the private log. A successful device preparation checkpoint and each periodic gameplay report emit cumulative, process-wide integer totals. Start a fresh process for each arm and keep each process log separate. Compare the latest totals in a log, never the sum of its lines. Each field is read independently. A worker can straddle two adjacent samples. A truncated log, missing sample or unfinished preparation needs another run. A zero means no observation by that checkpoint. It cannot prove a missing feature or a failure.
 
 | Path | What the counts mean |
 | --- | --- |
@@ -67,17 +67,30 @@ With one completed plain-text diagnostic log containing the standard INFO target
 node scripts/trial-report.mjs trial.log
 ```
 
-The reader checks all 67 unsigned counters in every v2 record, beginning with sample one. It also accepts a separate log from the v1 writer with 44 counters, validating and excluding its optional clamp and split summaries. Versions cannot be mixed. Earlier releases of the reader rejected those summaries as unexpected records. It rejects decreases, dropped-event notices, missing sequence numbers, mixed phases and unterminated lines. It can only cover the last complete sample in the file. Confirm normal exit separately. Use a single UTF-8 log up to 512 MiB, with lines no longer than 1,048,576 characters. Keep the original log private.
+The reader checks all 86 unsigned counters in every v3 record, beginning with sample one. It retains the v2 reader for separate logs with 67 counters. It also accepts a separate log from the v1 writer with 44 counters, validating and excluding its optional clamp and split summaries. Versions cannot be mixed. Earlier releases of the reader rejected those summaries as unexpected records. It rejects decreases, dropped-event notices, missing sequence numbers, mixed phases and unterminated lines. It can only cover the last complete sample in the file. Confirm normal exit separately. Use a single UTF-8 log up to 512 MiB, with lines no longer than 1,048,576 characters. Keep the original log private.
 
 - `cumulative` shows the most recent totals. `afterFirstSample` subtracts the first checkpoint to help separate initial setup from later work. It is null for a single sample.
-- `work` lists paths with observed activity. `fallback` lists paths with fallback observations, including modes that also did some work. In v2, `observed` lists paths with only checks or preparation counts and no recorded use or fallback. `unseen` lists switches with none of those observations. When a switch is unseen, check the requested value, feature set, adapter support and the workload.
+- `work` lists paths with observed activity. `fallback` lists paths with fallback observations, including modes that also did some work. In v2 and v3, `observed` lists paths with only checks or preparation counts and no recorded use or fallback. `unseen` lists switches with none of those observations. When a switch is unseen, check the requested value, feature set, adapter support and the workload.
 - Counts and indirect upload bytes are decimal strings to preserve 64-bit integers. The report contains no source log lines, paths, shader names or device identifiers. Check only for evidence that an arm ran. Do not deduce which modes were selected from the counters.
 
 Use these observations to choose focused follow-ups. Counts alone cannot establish saved time, peak memory, driver completion or output quality. The logging key already belongs to the runtime-only prefix. It changes no shader or cache format.
 
+### Distinguish scratch demand from actual allocation
+
+Only v3 has a `recording` section. Keep the rendering groups separate. Ordinary list activity alone does not show that any RT trial ran. Supply the same diagnostic settings to the unmodified comparison and each experiment. A pool request or an argument reservation alone is an observation. Replayed hints count as activity. Hint refusals, untracked overflow work and oversized CPU bypasses count as fallback, even when other commands succeeded.
+
+| Section | How to read it |
+| --- | --- |
+| `scratch` | All recording lists. A small chunk is 256 KiB and a full chunk is 4 MiB. New and spare counts refer to successful acquisitions. Failures have their own counters. The byte totals are cumulative traffic through the pool. Independent large allocations and the peak number of simultaneous buffers are outside this total. |
+| `arguments` | Actual argument bytes granted in an earlier chunk, the active chunk or the separate growth comparison. A reservation in growth mode can fit existing space. It does not necessarily allocate a chunk. The reservation and the final command can straddle a sample. |
+| `overflow` | The decoder's second walk. Recorded slot uses and skipped reads or writes count as covered operations. Ordinary operations count replay beyond the bounded sequence. A failed hint reservation leaves the compact calculation active without these hints. Use the full-key hit counts to check whether an output was reused. |
+| `cpu` | Empty CPU vectors with sufficient capacity, empty or short spares requiring reservation, and oversized requests sent directly to ordinary storage. Covered request bytes sum element sizes for requests that fit. They do not measure saved memory. |
+
+Check new full chunks separately from reused full chunks. When new allocations fall and requests rise, inspect pool residency, actual local and shared memory peaks and allocation time on the same driver. Check input and output parity before using timing. Do not estimate a frame rate or 8 GB compatibility from these counters.
+
 ### Interpret split calls
 
-The [split command experiment](frame-experiments.md#group-split-dispatches) writes one route and size per issued batch. A prepared record that fails to bind contributes no issued work. The v2 `split` section counts explicit `ExecuteIndirect` and root writes. It excludes the writer, signature setup, words per write, state changes and work inside the driver.
+The [split command experiment](frame-experiments.md#group-split-dispatches) writes one route and size per issued batch. A prepared record that fails to bind contributes no issued work. In v2 and v3 the `split` section counts explicit `ExecuteIndirect` and root writes. It excludes the writer, signature setup, words per write, state changes and work inside the driver.
 
 | Active parts | Ordinary calls | Grouped calls | Late fallback calls |
 | --- | --- | --- | --- |

@@ -17,9 +17,23 @@ impl<T: Copy + 'static, const MAX: usize> Storage<T, MAX> {
     pub(crate) fn new(home: Option<&'static Slot<T>>, requested: usize) -> Self {
         // An exceptional batch must not consume and then discard the
         // normal spare. It keeps the ordinary fallible allocation path.
+        #[cfg(feature = "diagnostics")]
+        let requested_pool = home.is_some();
         let home = home.filter(|_| (1..=MAX).contains(&requested));
         let mut values = home.and_then(|slot| slot.try_with(Cell::take).ok()).unwrap_or_default();
         values.clear();
+        #[cfg(feature = "diagnostics")]
+        if requested_pool {
+            use crate::trial_counts as counts;
+            if home.is_none() {
+                counts::RT_POOL_BYPASS.add(1);
+            } else if values.capacity() >= requested {
+                counts::RT_POOL_READY.add(1);
+                counts::RT_POOL_READY_BYTES.add((requested * std::mem::size_of::<T>()) as u64);
+            } else {
+                counts::RT_POOL_SHORT.add(1);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if values.capacity() >= requested && requested != 0 {
             static FIRST: std::sync::Once = std::sync::Once::new();

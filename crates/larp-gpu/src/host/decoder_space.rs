@@ -112,10 +112,14 @@ impl Scratch {
         let buffer = chunk.buffer.clone();
         if index == self.current {
             self.used = end;
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::RT_ARGUMENT_ACTIVE_BYTES.add(words as u64 * 4);
         } else {
             debug_assert_eq!(index, self.decoder_gap.index);
             debug_assert!(index < self.current);
             self.decoder_gap.used = end;
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::RT_ARGUMENT_EARLIER_BYTES.add(words as u64 * 4);
         }
         Some((buffer, at, address as *mut u8))
     }

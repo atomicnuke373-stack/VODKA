@@ -8057,13 +8057,22 @@ fn take_chunk(host: &Host, request: ScratchRequest) -> Option<(Chunk, u64)> {
         scratch_demand::observe(request, size);
     }
     if let Some(chunk) = spare {
+        #[cfg(all(feature = "diagnostics", feature = "compiler-trials", not(feature = "continuation")))]
+        crate::trial_counts::scratch(size == SCRATCH_FIRST, crate::trial_counts::ChunkSource::Spare).add(1);
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
         ALIVE[4].fetch_sub(size, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
         return Some((chunk, size));
     }
     let begin = audit.then(std::time::Instant::now);
-    let (buffer, data) = scratch_buffer(host, size)?;
+    let fresh = scratch_buffer(host, size);
+    #[cfg(all(feature = "diagnostics", feature = "compiler-trials", not(feature = "continuation")))]
+    {
+        use crate::trial_counts::{ChunkSource, scratch};
+        let source = if fresh.is_some() { ChunkSource::New } else { ChunkSource::Failed };
+        scratch(size == SCRATCH_FIRST, source).add(1);
+    }
+    let (buffer, data) = fresh?;
     if let Some(begin) = begin {
         scratch_demand::made(begin, size);
     }
@@ -20991,6 +21000,8 @@ impl HostList {
         }
         if space == DecoderSpace::Grow {
             let (buffer, offset, _, data) = self.scratch_words(words)?;
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::RT_ARGUMENT_GROW_BYTES.add(words as u64 * 4);
             return Some((buffer.to_owned(), offset, data));
         }
         if !self.has_dirty(DIRTY_SCRATCH) {

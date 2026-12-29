@@ -51,10 +51,34 @@ const expanded = [
         "PREBUILD_KEY_NEW", "PREBUILD_KEY_REUSED"], ["PREBUILD_COPIES"]],
 ];
 
+const currentGroups = expanded.map(([key, work, fallback, observed = []]) => {
+    if (key === "LARP_RT_DECODE_REUSE") {
+        // A pooled forecast can return before any GPU allocation changes.
+        // Give it observation credit without asserting command activity.
+        return [key,
+            [...work, "RT_GUIDE_READ", "RT_GUIDE_WRITE", "RT_GUIDE_MISS", "RT_GUIDE_UNUSED"],
+            [...fallback, "RT_GUIDE_EXTRA", "RT_GUIDE_REFUSED", "RT_POOL_BYPASS"],
+            [...observed, "RT_POOL_READY", "RT_POOL_SHORT", "RT_POOL_READY_BYTES"]];
+    }
+    if (key === "LARP_RT_DECODE_DISPATCH") {
+        return [key, work, fallback,
+            [...observed, "RT_ARGUMENT_EARLIER_BYTES", "RT_ARGUMENT_ACTIVE_BYTES", "RT_ARGUMENT_GROW_BYTES"]];
+    }
+    return [key, work, fallback, observed];
+});
+
 export const names = Object.freeze(groups.flatMap(([, active, fallback]) => [...active, ...fallback]));
 export const allNames = Object.freeze(expanded.flatMap(([, active, fallback, observed = []]) =>
     [...active, ...fallback, ...observed]));
-const versions = new Map([["v1", new Set(names)], ["v2", new Set(allNames)]]);
+export const recordingNames = Object.freeze([...allNames,
+    "SCRATCH_SPARE_SMALL", "SCRATCH_SPARE_FULL", "SCRATCH_NEW_SMALL", "SCRATCH_NEW_FULL",
+    "SCRATCH_FAILED_SMALL", "SCRATCH_FAILED_FULL",
+    "RT_ARGUMENT_EARLIER_BYTES", "RT_ARGUMENT_ACTIVE_BYTES", "RT_ARGUMENT_GROW_BYTES",
+    "RT_GUIDE_READ", "RT_GUIDE_WRITE", "RT_GUIDE_MISS", "RT_GUIDE_UNUSED",
+    "RT_GUIDE_EXTRA", "RT_GUIDE_REFUSED",
+    "RT_POOL_READY", "RT_POOL_SHORT", "RT_POOL_BYPASS", "RT_POOL_READY_BYTES",
+]);
+const versions = new Map([["v1", new Set(names)], ["v2", new Set(allNames)], ["v3", new Set(recordingNames)]]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
 const tag = "VODKA trials";
@@ -89,12 +113,49 @@ function splitCalls(values) {
     };
 }
 
+// The original groups still describe rendering activity. Report the extra
+// CPU and scratch observations separately. An unrelated scratch allocation
+// must never count as execution of a decoder or as a frame-time result.
+function recording(values) {
+    const small = 256n * 1024n, full = 4n * 1024n * 1024n;
+    const acquired = values.SCRATCH_NEW_SMALL * small + values.SCRATCH_NEW_FULL * full;
+    const spare = values.SCRATCH_SPARE_SMALL * small + values.SCRATCH_SPARE_FULL * full;
+    const slots = values.RT_GUIDE_READ + values.RT_GUIDE_WRITE;
+    const skipped = values.RT_GUIDE_MISS + values.RT_GUIDE_UNUSED;
+    return {
+        scratch: {
+            newBytes: String(acquired), reusedBytes: String(spare),
+            totalAcquiredBytes: String(acquired + spare),
+            newFullChunks: String(values.SCRATCH_NEW_FULL),
+            reusedFullChunks: String(values.SCRATCH_SPARE_FULL),
+            failedSmall: String(values.SCRATCH_FAILED_SMALL), failedFull: String(values.SCRATCH_FAILED_FULL),
+        },
+        arguments: {
+            earlierBytes: String(values.RT_ARGUMENT_EARLIER_BYTES),
+            activeBytes: String(values.RT_ARGUMENT_ACTIVE_BYTES),
+            growthPolicyBytes: String(values.RT_ARGUMENT_GROW_BYTES),
+        },
+        overflow: {
+            recordedSlots: String(slots), skippedReads: String(values.RT_GUIDE_MISS),
+            skippedWrites: String(values.RT_GUIDE_UNUSED), coveredOperations: String(slots + skipped),
+            ordinaryOperations: String(values.RT_GUIDE_EXTRA),
+            refusedReservations: String(values.RT_GUIDE_REFUSED),
+        },
+        cpu: {
+            ready: String(values.RT_POOL_READY), short: String(values.RT_POOL_SHORT),
+            bypassed: String(values.RT_POOL_BYPASS),
+            coveredRequestBytes: String(values.RT_POOL_READY_BYTES),
+        },
+    };
+}
+
 function describe(values, fields, extended) {
     const work = [];
     const fallback = [];
     const unseen = [];
     const observed = [];
-    for (const [key, active, other, checks = []] of (extended ? expanded : groups)) {
+    const definitions = fields === recordingNames ? currentGroups : extended ? expanded : groups;
+    for (const [key, active, other, checks = []] of definitions) {
         const hit = active.some(name => values[name] > 0n);
         const missed = other.some(name => values[name] > 0n);
         if (hit) work.push(key);
@@ -107,7 +168,10 @@ function describe(values, fields, extended) {
     const rows = values.RT_INDEX_ROWS + values.RT_POSITION_ROWS;
     const counts = Object.fromEntries(fields.map(name => [name, values[name].toString()]));
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
-    return extended ? { ...totals, observed, split: splitCalls(values) } : totals;
+    if (!extended) return totals;
+    const report = { ...totals, observed, split: splitCalls(values) };
+    if (fields === recordingNames) report.recording = recording(values);
+    return report;
 }
 
 // The file logger uses the plain tracing timestamp, padded INFO and
@@ -206,8 +270,8 @@ export function reader() {
         finish() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
-            const extended = version === "v2";
-            const fields = extended ? allNames : names;
+            const extended = version !== "v1";
+            const fields = version === "v3" ? recordingNames : extended ? allNames : names;
             const delta = samples < 2 ? null :
                 describe(Object.fromEntries(fields.map(name => [name, last[name] - first[name]])), fields, extended);
             return {

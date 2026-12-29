@@ -64,6 +64,34 @@ counters! {
     SPLIT_LATE_TWO, SPLIT_LATE_THREE, SPLIT_LATE_FOUR, SPLIT_LATE_FIVE, SPLIT_LATE_SIX,
     PREBUILD_PROJECT, PREBUILD_COPIES, PREBUILD_AVOIDED_BYTES,
     PREBUILD_KEY_NEW, PREBUILD_KEY_REUSED,
+    SCRATCH_SPARE_SMALL, SCRATCH_SPARE_FULL, SCRATCH_NEW_SMALL, SCRATCH_NEW_FULL,
+    SCRATCH_FAILED_SMALL, SCRATCH_FAILED_FULL,
+    RT_ARGUMENT_EARLIER_BYTES, RT_ARGUMENT_ACTIVE_BYTES, RT_ARGUMENT_GROW_BYTES,
+    RT_GUIDE_READ, RT_GUIDE_WRITE, RT_GUIDE_MISS, RT_GUIDE_UNUSED,
+    RT_GUIDE_EXTRA, RT_GUIDE_REFUSED,
+    RT_POOL_READY, RT_POOL_SHORT, RT_POOL_BYPASS, RT_POOL_READY_BYTES,
+}
+
+#[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
+#[derive(Clone, Copy)]
+pub(crate) enum ChunkSource {
+    Spare,
+    New,
+    Failed,
+}
+
+// One counter per completed attempt, including failed requests. The
+// recorded capacity is traffic through the list pool, never peak VRAM.
+#[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
+pub(crate) fn scratch(small: bool, source: ChunkSource) -> &'static Counter {
+    match (small, source) {
+        (true, ChunkSource::Spare) => &SCRATCH_SPARE_SMALL,
+        (false, ChunkSource::Spare) => &SCRATCH_SPARE_FULL,
+        (true, ChunkSource::New) => &SCRATCH_NEW_SMALL,
+        (false, ChunkSource::New) => &SCRATCH_NEW_FULL,
+        (true, ChunkSource::Failed) => &SCRATCH_FAILED_SMALL,
+        (false, ChunkSource::Failed) => &SCRATCH_FAILED_FULL,
+    }
 }
 
 // Each issue adds to exactly one slot. Sampling several running workers
@@ -93,7 +121,7 @@ pub(crate) fn split(parts: u32, grouped: bool) {
 }
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v2 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v3 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -139,7 +167,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v2 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v3 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -154,7 +182,7 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v2 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v3 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
     }
@@ -182,6 +210,24 @@ mod tests {
     }
 
     #[test]
+    fn each_chunk_attempt_has_one_size_and_outcome() {
+        let mut seen = std::collections::BTreeSet::new();
+        for small in [false, true] {
+            for (outcome, tag) in [
+                (ChunkSource::New, "NEW"), (ChunkSource::Spare, "SPARE"), (ChunkSource::Failed, "FAILED"),
+            ] {
+                let slot = scratch(small, outcome);
+                let (_, counter) = FIELDS.iter()
+                    .find(|(name, _)| *name == format!("SCRATCH_{tag}_{}", if small { "SMALL" } else { "FULL" }))
+                    .unwrap();
+                assert!(std::ptr::eq(slot, *counter));
+                assert!(seen.insert(std::ptr::from_ref(slot)));
+            }
+        }
+        assert_eq!(seen.len(), 6);
+    }
+
+    #[test]
     fn every_field_has_a_unique_stable_integer_slot() {
         let mut names = std::collections::BTreeSet::new();
         let mut slots = std::collections::BTreeSet::new();
@@ -190,7 +236,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 67);
+        assert_eq!(names.len(), 86);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }

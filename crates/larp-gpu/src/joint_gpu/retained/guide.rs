@@ -35,7 +35,11 @@ impl Guide {
             return None;
         }
         let mut ops = Storage::new(home, LIMIT);
-        ops.try_reserve_exact(LIMIT).ok()?;
+        if ops.try_reserve_exact(LIMIT).is_err() {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::RT_GUIDE_REFUSED.add(1);
+            return None;
+        }
         Some(Self { ops, next: None, trim: matches!(mode, Mode::Guided | Mode::Pooled) })
     }
 
@@ -84,6 +88,23 @@ impl Guide {
     }
 
     pub(super) fn action(&mut self, saving: bool) -> Action {
+        let action = self.choose(saving);
+        #[cfg(feature = "diagnostics")]
+        if self.next.is_some() {
+            use crate::trial_counts as counts;
+            let counter = match (saving, action) {
+                (true, Action::Slot(_)) => &counts::RT_GUIDE_WRITE,
+                (false, Action::Slot(_)) => &counts::RT_GUIDE_READ,
+                (true, Action::Skip) => &counts::RT_GUIDE_UNUSED,
+                (false, Action::Skip) => &counts::RT_GUIDE_MISS,
+                (_, Action::Hash) => &counts::RT_GUIDE_EXTRA,
+            };
+            counter.add(1);
+        }
+        action
+    }
+
+    fn choose(&mut self, saving: bool) -> Action {
         let Some(next) = self.next.as_mut() else { return Action::Hash };
         let Some(&op) = self.ops.get(*next) else { return Action::Hash };
         #[cfg(feature = "diagnostics")]
