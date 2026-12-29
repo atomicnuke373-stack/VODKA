@@ -222,6 +222,9 @@ Use the independent, unmodified native hardware RT build described above. Set `L
 | `both` | Both decoders, each checked independently |
 | `dense` | Both decoders, at least 32 calls per phase |
 | `tail` | Issue a direct prefix when only the last eight or more calls fit |
+| `slack` | Use only space left behind when the list moved on to another chunk |
+| `reuse` | Prefer that space if an entire selected suffix fits there, otherwise try the active chunk |
+| `guarded` | Same choice with only the first eighth of the active chunk eligible |
 | `grow` | Same threshold as both, but allow the ordinary list scratch allocator to acquire another chunk |
 
 Only phases with up to 1,024 original requests can collect work. Check available list space before reserving a CPU vector, except in the growth comparison. If even the minimum group cannot fit, issue work directly. The number of requests can exceed actual calls because the decoder reuses results. Check the actual calls and the live upload cursor before recording. Reserve 48 argument bytes per grouped call. In the normal trial the entire batch must fit in the current list scratch chunk. A failed fit never advances that chunk. Filling it can still make a later allocation grow, so check total memory per list. Track both system memory and local memory. The growth comparison can cost a new 4 MiB chunk and should be measured separately.
@@ -230,15 +233,33 @@ The two command signatures use the actual decoder roots. Each record carries the
 
 The first version could reserve temporary CPU storage even with no upload space. Compare `both` with `tail` to isolate the effect of using the last gap in a chunk. In the latter mode the allocator must grant the final group before the first direct call. A refusal leaves the entire phase direct. No direct calls follow the indirect group. Check for higher upload traffic and earlier growth in the next phase alongside any CPU change.
 
+### Preserve upload space for later allocations
+
+The three additional policies use the same direct prefix and final group as `tail`. When an ordinary request moves on, record the larger of the previous free range and the newly skipped range. Keep only the chunk index, capacity and cursor. Reset them before returning any chunk to the pool. Recheck the index, mapping, capacity and aligned range in the same session as reservation. Never merge ranges across buffers. A list can have no active chunk immediately after moving on.
+
+In `slack`, neither the active cursor nor the sequence of ordinary allocations changes. Short lists may get no groups. In `guarded`, the active limit is an absolute offset of 32 KiB for a 256 KiB chunk or 512 KiB for a 4 MiB chunk. Ordinary work can already have consumed that allowance. This restriction reduces the risk of early growth but cannot eliminate it. Use `reuse` to test the same placement without that limit. All three remain development comparisons. The extra index and cursors exist only in the independent trial build.
+
+In an allocation model, writing arguments from the opposite end reduced padding but did little for chunk demand. A separate synthetic set with 6,144 lists and 196,996 decoder phases gave these counts. The comparison uses the same ordinary requests with grouping off. The middle column counts lists that held more chunks than that control. It does not count new driver allocations or measure simultaneous VRAM use.
+
+| Placement | Lists with extra chunks | Commands in groups |
+| --- | ---: | ---: |
+| `tail` | 247 | 11,536,686 |
+| Opposite end, model only | 247 | 11,538,762 |
+| `reuse` | 226 | 11,540,126 |
+| `guarded` | 7 | 5,842,771 |
+| `slack` | 0 | 2,163,945 |
+
+Check actual command coverage, memory pressure and CPU and GPU times together. Compare against both direct recording and `tail`. Check a short list, consecutive rotations, late reservation failure, reset and reuse of the same list, and upload and GPU upload heaps. Verify every ordinary destination and transform on control and `slack`. No throughput or frame-rate conclusion follows from the model.
+
 ### Verify dispatch and fallback
 
-Run the combined checks and require `WARP decoder dispatch verified for 208 direct and 80 indirect outputs`. For a focused repeat use the following command.
+Run the combined checks and require `WARP decoder dispatch verified for 496 direct and 176 indirect outputs`. For a focused repeat use the following command.
 
 ```powershell
 cargo test --locked --jobs 2 -p larp-gpu --lib --features compiler-trials -- --exact --ignored --no-capture --test-threads=1 rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues
 ```
 
-The software test compares each half of a readback with a CPU reference on direct and compute queues. It checks twelve grouped commands, four direct commands followed by eight grouped commands and a late allocation refusal with all twelve commands issued directly. Direct replay uses the incremental span writer. Inspect all padding and guard bytes. A separate test checks the compact cursor, including the minimum group sizes. The isolated WARP test uses a private upload buffer. Production scratch lifetime, cold costs, real queue pressure and acceleration structures require physical tests.
+The software test compares each half of a readback with a CPU reference on direct and compute queues. It exercises the production range selector against a private mapped upload buffer. It checks twelve grouped commands, four direct commands followed by eight grouped commands, and complete replay after another reservation consumes the active or skipped range. It checks the argument pointer and offset before writing, and confirms that the allowed range is exhausted. Direct replay uses the incremental span writer. Inspect all padding and guard bytes. A separate test checks the compact cursor, including the minimum group sizes. The isolated WARP test uses a private upload buffer. Production scratch lifetime, cold costs, real queue pressure and acceleration structures require physical tests.
 
 Confirm successful signatures and actual grouped use for both constant counts in an unscored run. Compare short and long geometry batches, frequent reuse, sparse misses, many distinct meshes and a full scratch chunk. Check direct fallback, duplicate outputs, GPU validation messages, time inside preparation, decoder GPU time and per-list memory. Verify matched geometry, shadows and reflections before attributing any change to performance. A lower count of CPU API calls alone cannot predict frame rate. No translation, shader cache, prepared description or startup database format changes are required.
 

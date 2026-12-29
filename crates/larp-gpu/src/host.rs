@@ -27,6 +27,10 @@ use crate::hostmem::Pool;
 pub(crate) mod cache_statistics;
 pub(crate) mod clear_batch;
 mod cardwait;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) mod decoder_space;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) use decoder_space::DecoderSpace;
 mod ending;
 mod hitch_detail;
 #[cfg(feature = "compiler-trials")]
@@ -6766,6 +6770,8 @@ unsafe impl Send for Chunk {}
 #[derive(Default)]
 struct Scratch {
     chunks: Vec<(Chunk, u64)>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    decoder_gap: decoder_space::Gap,
     current: usize,
     used: u64,
 }
@@ -19581,6 +19587,10 @@ impl HostList {
         if dirty & DIRTY_SCRATCH != 0 {
             let mut chunks = self.record.session().scratch(|scratch| {
                 (scratch.current, scratch.used) = (0, 0);
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                {
+                    scratch.decoder_gap = Default::default();
+                }
                 std::mem::take(&mut scratch.chunks)
             });
             // No submission reads these chunks. Return them off the list lock;
@@ -20931,6 +20941,12 @@ impl HostList {
             // A 256-byte allocation may follow a 16-byte one.
             let mut at = s.used.next_multiple_of(align);
             while s.current < s.chunks.len() && at + len > s.chunks[s.current].1 {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                if s.chunks[s.current].0.data != 0 {
+                    // Nothing else will allocate from this chunk again.
+                    // Remember the old cursor before resetting it.
+                    s.decoder_gap.remember(s.current, s.used, s.chunks[s.current].1);
+                }
                 (s.current, s.used) = (s.current + 1, 0);
                 at = 0;
             }
@@ -20959,46 +20975,28 @@ impl HostList {
     /// cannot fit. Do not reserve anything until the actual miss count
     /// is known. decoder_arguments checks the live cursor again.
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    pub(crate) fn decoder_argument_room(&self) -> u64 {
+    pub(crate) fn decoder_argument_room(&self, space: DecoderSpace) -> u64 {
         if !self.has_dirty(DIRTY_SCRATCH) {
             return 0;
         }
-        self.record.session().scratch(|s| {
-            let Some((chunk, size)) = s.chunks.get(s.current) else { return 0 };
-            if chunk.data == 0 {
-                return 0;
-            }
-            let Some(at) = s.used.checked_next_multiple_of(16) else { return 0 };
-            size.saturating_sub(at)
-        })
+        self.record.session().scratch(|s| s.decoder_room(space))
     }
 
-    /// A read-only indirect argument range held by this list. The usual
-    /// trial can use only the current chunk. A failed fit must not advance
-    /// to another chunk or allocate. The separate growth trial uses the
-    /// ordinary scratch allocator and its usual pressure policy.
+    /// A read-only indirect argument range held by this list. Only the
+    /// growth comparison may advance the list or allocate a new chunk.
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-    pub(crate) fn decoder_arguments(&self, words: usize, grow: bool) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    pub(crate) fn decoder_arguments(&self, words: usize, space: DecoderSpace) -> Option<(ID3D12Resource, u64, *mut u8)> {
         if words == 0 || words > 12 * 1024 {
             return None;
         }
-        if grow {
+        if space == DecoderSpace::Grow {
             let (buffer, offset, _, data) = self.scratch_words(words)?;
             return Some((buffer.to_owned(), offset, data));
         }
         if !self.has_dirty(DIRTY_SCRATCH) {
             return None;
         }
-        self.record.session().scratch(|s| {
-            let (chunk, size) = s.chunks.get(s.current)?;
-            let (at, end) = decoder_argument_range(s.used, *size, words)?;
-            if chunk.data == 0 {
-                return None;
-            }
-            let address = chunk.data.checked_add(at as usize)?;
-            s.used = end;
-            Some((chunk.buffer.clone(), at, address as *mut u8))
-        })
+        self.record.session().scratch(|s| s.reserve_decoder(space, words))
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

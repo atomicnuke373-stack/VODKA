@@ -309,6 +309,12 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const decoderSpace = names("host::decoder_space::tests", [
+    "remember_only_the_largest_valid_skipped_range",
+    "each_group_uses_one_range_and_preserves_the_other_cursor",
+    "guarded_staging_leaves_room_for_ordinary_allocations",
+    "stale_or_short_room_cannot_change_list_state",
+]);
 const splitReadback = "indirect::packed::readback::warp_checks_split_writers_and_constant_dispatch_consumers";
 const splitMarker = "WARP split dispatch verified 600 writer and 80 consumer cases on both queues";
 const clampReadback = "indirect::single::readback::warp_matches_scalar_and_selected_clamps_to_groups_and_cpu";
@@ -316,7 +322,7 @@ const clampMarker = "WARP clamp verified 414 cases on two queues for three paths
 
 const warp = [
     ["Indirect geometry", "rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues",
-        "WARP decoder dispatch verified for 208 direct and 80 indirect outputs"],
+        "WARP decoder dispatch verified for 496 direct and 176 indirect outputs"],
     ["Texture waits", "residency::tracking::tests::warp_observes_successive_texture_waits_on_two_queues",
         "WARP texture paging verified on two queues with six waits"],
     ["Texture uploads", "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte",
@@ -380,6 +386,8 @@ export function plan() {
         suite("Split commands", gpu, "compiler-trials", [splitReadback], splitMarker),
         suite("Split command diagnostics", gpu, "compiler-trials,diagnostics", [splitReadback], splitMarker),
         ...warp.map(([title, name, marker]) => suite(title, gpu, "compiler-trials", [name], marker)),
+        suite("Decoder upload space", gpu, "compiler-trials", decoderSpace),
+        suite("Decoder upload diagnostics", gpu, "compiler-trials,diagnostics", decoderSpace),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

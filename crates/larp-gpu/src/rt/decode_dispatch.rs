@@ -5,6 +5,7 @@
 use std::sync::Once;
 use windows::Win32::Graphics::Direct3D12::*;
 
+use crate::host::DecoderSpace;
 use super::{HostList, Pass, decoded_indices, decoded_positions, input_writes};
 
 const MAX: usize = 1024;
@@ -16,7 +17,7 @@ struct Policy {
     indices: bool,
     positions: bool,
     min: usize,
-    grow: bool,
+    space: DecoderSpace,
     tail: bool,
 }
 
@@ -24,15 +25,20 @@ fn select(value: &str, native: bool, hardware: bool, unmodified: bool, mixed: bo
     if !native || !hardware || !unmodified || mixed {
         return None;
     }
-    let (indices, positions, min, grow) = match value {
-        "indices" => (true, false, 8, false),
-        "positions" => (false, true, 8, false),
-        "both" | "tail" => (true, true, 8, false),
-        "dense" => (true, true, 32, false),
-        "grow" => (true, true, 8, true),
+    use DecoderSpace::*;
+    let (indices, positions, min, space) = match value {
+        "indices" => (true, false, 8, Current),
+        "positions" => (false, true, 8, Current),
+        "both" | "tail" => (true, true, 8, Current),
+        "dense" => (true, true, 32, Current),
+        "grow" => (true, true, 8, Grow),
+        "slack" => (true, true, 8, Slack),
+        "reuse" => (true, true, 8, Reuse),
+        "guarded" => (true, true, 8, Guarded),
         _ => return None,
     };
-    Some(Policy { indices, positions, min, grow, tail: value == "tail" })
+    let tail = matches!(value, "tail" | "slack" | "reuse" | "guarded");
+    Some(Policy { indices, positions, min, space, tail })
 }
 
 fn policy() -> Option<Policy> {
@@ -114,11 +120,13 @@ impl Programs {
     }
 
     pub(super) fn indices(&self, list: &HostList, jobs: &[super::Job]) -> Option<Batch<'_, 5>> {
-        Batch::start(self.indices.as_ref()?, jobs.iter().map(|j| j.decodes.len()), || list.decoder_argument_room())
+        let program = self.indices.as_ref()?;
+        Batch::start(program, jobs.iter().map(|j| j.decodes.len()), || list.decoder_argument_room(program.policy.space))
     }
 
     pub(super) fn positions(&self, list: &HostList, jobs: &[super::Job]) -> Option<Batch<'_, 4>> {
-        Batch::start(self.positions.as_ref()?, jobs.iter().map(|j| j.positions.len()), || list.decoder_argument_room())
+        let program = self.positions.as_ref()?;
+        Batch::start(program, jobs.iter().map(|j| j.positions.len()), || list.decoder_argument_room(program.policy.space))
     }
 }
 
@@ -182,7 +190,7 @@ fn capacity(mut counts: impl Iterator<Item = usize>, min: usize) -> Option<usize
 }
 
 fn staging_limit(policy: Policy, room: impl FnOnce() -> u64) -> Option<usize> {
-    if policy.grow {
+    if policy.space == DecoderSpace::Grow {
         return Some(MAX);
     }
     let records = (room() / u64::from(STRIDE)).min(MAX as u64) as usize;
@@ -227,8 +235,8 @@ impl<'a, const N: usize> Batch<'a, N> {
         // SAFETY: decoder_arguments grants an exclusive list-owned range
         // for the requested words. Ready holds the matching program.
         let grouped = unsafe {
-            self.record(&list.list, inputs, |words, grow| {
-                let range = list.decoder_arguments(words, grow);
+            self.record(&list.list, inputs, |words, space| {
+                let range = list.decoder_arguments(words, space);
                 #[cfg(feature = "diagnostics")]
                 if range.is_none() {
                     crate::trial_counts::RT_ALLOC_REFUSED.add(1);
@@ -262,7 +270,7 @@ impl<'a, const N: usize> Batch<'a, N> {
     /// The caller must end the phase here and discard the input tracker.
     unsafe fn record(
         &self, list: &ID3D12GraphicsCommandList, inputs: &mut Option<input_writes::Inputs<N>>,
-        reserve: impl FnOnce(usize, bool) -> Option<(ID3D12Resource, u64, *mut u8)>,
+        reserve: impl FnOnce(usize, DecoderSpace) -> Option<(ID3D12Resource, u64, *mut u8)>,
     ) -> usize {
         let policy = self.program.policy;
         let count = suffix(policy, self.calls.len(), self.limit);
@@ -270,7 +278,7 @@ impl<'a, const N: usize> Batch<'a, N> {
             // SAFETY: the caller holds this live list.
             && matches!(unsafe { list.GetType() }, D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE)
         {
-            reserve(count * WORDS, policy.grow)
+            reserve(count * WORDS, policy.space)
         } else {
             None
         };
@@ -316,13 +324,20 @@ mod tests {
 
     #[test]
     fn require_an_independent_native_decoder_and_bounded_requests() {
-        for name in ["indices", "positions", "both", "dense", "grow", "tail"] {
+        for name in ["indices", "positions", "both", "dense", "grow", "tail", "slack", "reuse", "guarded"] {
             let p = select(name, true, true, true, false).unwrap();
             assert_eq!(p.min, if name == "dense" { 32 } else { 8 });
             assert_eq!(p.indices, name != "positions");
             assert_eq!(p.positions, name != "indices");
-            assert_eq!(p.grow, name == "grow");
-            assert_eq!(p.tail, name == "tail");
+            let space = match name {
+                "slack" => DecoderSpace::Slack,
+                "reuse" => DecoderSpace::Reuse,
+                "guarded" => DecoderSpace::Guarded,
+                "grow" => DecoderSpace::Grow,
+                _ => DecoderSpace::Current,
+            };
+            assert_eq!(p.space, space);
+            assert_eq!(p.tail, matches!(name, "tail" | "slack" | "reuse" | "guarded"));
             for skip in 0..4 {
                 assert!(select(name, skip != 0, skip != 1, skip != 2, skip == 3).is_none());
             }
@@ -358,6 +373,11 @@ mod tests {
                 let partial = if valid { misses.min(room) } else { 0 };
                 assert_eq!(suffix(both, misses, limit.unwrap_or(0)), full);
                 assert_eq!(suffix(tail, misses, limit.unwrap_or(0)), partial);
+                for mode in ["slack", "reuse", "guarded"] {
+                    let p = select(mode, true, true, true, false).unwrap();
+                    assert_eq!(staging_limit(p, || bytes), limit);
+                    assert_eq!(suffix(p, misses, limit.unwrap_or(0)), partial);
+                }
             }
         }
     }
@@ -454,17 +474,22 @@ mod tests {
             "full" => ("both", COUNT, COUNT),
             "tail" => ("tail", 8, 8),
             "refuse" => ("tail", 8, 0),
+            "slack" => ("slack", 8, 8),
+            "reuse" => ("reuse", 8, 8),
+            "guarded" => ("guarded", 8, 8),
+            "stale" => ("slack", 8, 0),
             _ => unreachable!(),
         };
         let program = Program::<N>::make(device, pass, select(policy, true, true, true, false).unwrap())
             .expect("decoder command signature");
-        let mut batch = Batch::start(&program, [COUNT].into_iter(), || (room * 48) as u64).unwrap();
         assert_eq!((input.len(), roots.len(), expected.len()), (BYTES, COUNT, BYTES));
         const OFFSET: usize = 16;
         let in_buffer = buffer(BYTES, D3D12_HEAP_TYPE_UPLOAD);
         let poison = buffer(BYTES * 2, D3D12_HEAP_TYPE_UPLOAD);
         let output = buffer(BYTES * 2, D3D12_HEAP_TYPE_DEFAULT);
-        let args = buffer(OFFSET + room * STRIDE as usize, D3D12_HEAP_TYPE_UPLOAD);
+        let visible = OFFSET + room * STRIDE as usize;
+        let width = if mode == "guarded" { 8 * visible } else { visible };
+        let args = buffer(width, D3D12_HEAP_TYPE_UPLOAD);
         let readback = buffer(BYTES * 2, D3D12_HEAP_TYPE_READBACK);
 
         // SAFETY: every source and destination span is backed through the
@@ -488,6 +513,15 @@ mod tests {
             list.ResourceBarrier(&[transition(
                 &output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )]);
+            let mut argument_ptr = std::ptr::null_mut();
+            args.Map(0, None, Some(&mut argument_ptr)).unwrap();
+            let skipped = matches!(mode, "slack" | "reuse" | "stale");
+            let mut staging = crate::host::decoder_space::Fixture::new(
+                &args, argument_ptr.cast(), OFFSET as u64, skipped,
+            );
+            let space = program.policy.space;
+            assert_eq!(staging.room(space), (room * STRIDE as usize) as u64);
+            let mut batch = Batch::start(&program, [COUNT].into_iter(), || staging.room(space)).unwrap();
             list.SetComputeRootSignature(&pass.root);
             for (i, &(words, groups)) in roots.iter().enumerate() {
                 let source = in_buffer.GetGPUVirtualAddress() + (i * SLOT) as u64;
@@ -499,19 +533,30 @@ mod tests {
                 batch.push(source, out + BYTES as u64, words, groups);
             }
             assert!(eligible(&batch.calls, program.policy.min));
-            args.Map(0, None, Some(&mut ptr)).unwrap();
-            ptr.cast::<u8>().write_bytes(0, OFFSET);
+            argument_ptr.cast::<u8>().write_bytes(0, OFFSET);
+            if matches!(mode, "refuse" | "stale") {
+                // Consume this range after the hint but before the live
+                // reservation. The full phase must replay directly.
+                assert!(staging.reserve(space, room * WORDS).is_some());
+            }
             let pass_id = if N == 5 { input_writes::Pass::Indices } else { input_writes::Pass::Positions };
             let mut inputs = Some(input_writes::test_span::<N>(pass_id));
             let mut reserved = false;
-            let count = batch.record(&list, &mut inputs, |words, grow| {
+            let count = batch.record(&list, &mut inputs, |words, requested| {
                 assert_eq!(words, room * WORDS);
-                assert!(!grow);
+                assert_eq!(requested, space);
                 reserved = true;
-                (mode != "refuse").then(|| (args.clone(), OFFSET as u64, ptr.cast::<u8>().add(OFFSET)))
+                let result = staging.reserve(requested, words);
+                if let Some((_, at, data)) = result.as_ref() {
+                    assert_eq!(*at, OFFSET as u64);
+                    assert_eq!(*data, argument_ptr.cast::<u8>().add(OFFSET));
+                }
+                result
             });
             assert!(reserved);
             assert_eq!(count, grouped);
+            assert_eq!(staging.room(space), 0);
+            drop(staging);
             args.Unmap(0, None);
             list.ResourceBarrier(&[transition(
                 &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
@@ -594,11 +639,11 @@ mod tests {
             vr.push((position_key(n as u32, stride as u32, bias as u64), n.div_ceil(64) as u32));
         }
         for kind in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
-            for mode in ["full", "tail", "refuse"] {
+            for mode in ["full", "tail", "refuse", "slack", "reuse", "guarded", "stale"] {
                 verify(&device, &indices, kind, &ib, &ir, &decoded, mode);
                 verify(&device, &positions, kind, &vb, &vr, &xyz, mode);
             }
         }
-        eprintln!("WARP decoder dispatch verified for 208 direct and 80 indirect outputs");
+        eprintln!("WARP decoder dispatch verified for 496 direct and 176 indirect outputs");
     }
 }
