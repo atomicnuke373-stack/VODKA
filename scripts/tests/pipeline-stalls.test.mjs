@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { addBind, parseBind, selectKeys, MAX_KEYS } from "../lib/pipeline-stalls.mjs";
+import { addBind, addTiming, parseBind, selectKeys, MAX_KEYS } from "../lib/pipeline-stalls.mjs";
 
 const name = i => i.toString(16).padStart(32, "0");
 const a = name(10), b = name(11), c = name(12);
@@ -77,4 +77,64 @@ test("bounded profile matches the renderer input format", () => {
     assert.equal(chosen.value.length, 5 + 33 * MAX_KEYS - 1);
     assert.match(chosen.value, /^keys:[a-f0-9]{32}(,[a-f0-9]{32}){511}$/);
     for (const limit of [0, 1.25, 513, NaN]) assert.throws(() => selectKeys(runs, limit));
+});
+
+test("timing report separates the driver call from slow outer intervals", () => {
+    const groups = new Map();
+    const fastApi = line(a, 2300, "graphics", "concurrent_first").replace(" bind=", " api_us=7 bind=");
+    const slowApi = line(b, 750, "graphics", "concurrent_first") + " api_us=600";
+    const primed = line(c, 600, "compute", "first").replace("prewarmed=false", "prewarmed=true") + " api_us=500";
+    assert.equal(addTiming(groups, "PSO prebind: startup totals"), false);
+    assert.equal(addTiming(groups, line(b, 499) + " api_us=499"), false);
+    for (const row of [fastApi, slowApi, primed]) assert.equal(addTiming(groups, row), true);
+    assert.deepEqual(groups.get("graphics.concurrent_first"), {
+        calls: 2, prewarmed: 0, slowApi: 1, slowOuterOnly: 1,
+        elapsedUs: 3050, apiUs: 607, outsideApiUs: 2443,
+    });
+    assert.deepEqual(groups.get("compute.first"), {
+        calls: 1, prewarmed: 1, slowApi: 1, slowOuterOnly: 0,
+        elapsedUs: 600, apiUs: 500, outsideApiUs: 100,
+    });
+    assert.equal(groups.size, 2);
+    assert.equal(parseBind(fastApi), null);
+    assert.equal(parseBind(slowApi), null);
+    assert.throws(() => parseBind(primed));
+});
+
+test("never fabricate API time from old logs or invalid measurements", () => {
+    const groups = new Map();
+    const legacy = line(a, 710);
+    assert.deepEqual(parseBind(legacy), { key: a, us: 710 });
+    for (const row of [legacy, legacy + " api_us=711", legacy + " api_us=1 api_us=1",
+                       legacy + " api_us=-1", "[logging: dropped 1 event]"]) {
+        assert.throws(() => addTiming(groups, row));
+    }
+    assert.equal(groups.size, 0);
+    assert.equal(addTiming(groups, line(a, Number.MAX_SAFE_INTEGER) + " api_us=0"), true);
+    assert.throws(() => addTiming(groups, legacy + " api_us=700"));
+    assert.equal(groups.get("graphics.repeat").calls, 1);
+});
+
+test("a long guard delay alone cannot add a pipeline to the selection", () => {
+    const runs = ["one", "two"].map(id => {
+        const totals = new Map();
+        assert.equal(addBind(totals, line(a, 95000) + " api_us=3"), false);
+        assert.equal(addBind(totals, line(b, 900) + " api_us=500"), true);
+        return { id, totals };
+    });
+    assert.equal(selectKeys(runs).value, "keys:" + b);
+});
+
+test("a variant is reported separately and never trains the base description", () => {
+    const base = line(a, 3000) + " api_us=1100";
+    const variant = base + " variant=true";
+    assert.deepEqual(parseBind(base + " variant=false"), { key: a, us: 1100 });
+    assert.equal(parseBind(variant), null);
+    const groups = new Map();
+    assert.equal(addTiming(groups, variant), true);
+    assert.equal(groups.get("graphics.variant").apiUs, 1100);
+    assert.equal(groups.has("graphics.repeat"), false);
+    for (const suffix of [" variant=", " variant=0", " variant=true variant=false"]) {
+        assert.throws(() => parseBind(base + suffix));
+    }
 });

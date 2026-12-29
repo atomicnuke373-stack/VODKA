@@ -6,7 +6,7 @@ const maxRuns = 16;
 const maxKeysPerRun = 131072;
 const marker = /(?:^|\s)PSO bind: SetPipelineState(?:\s|$)/;
 const color = /\x1b\[[0-9;]*m/g;
-const field = /(?:^|\s)(elapsed_us|api_us|bind|kind|prewarmed|blob)=("[^"\r\n]*"|[^\s"]+)(?=\s|$)/g;
+const field = /(?:^|\s)(elapsed_us|api_us|bind|kind|prewarmed|variant|blob)=("[^"\r\n]*"|[^\s"]+)(?=\s|$)/g;
 const blob = /^[0-9a-f]{32}$/;
 
 function duration(value) {
@@ -16,10 +16,9 @@ function duration(value) {
     return n;
 }
 
-export function parseBind(line) {
-    if (line.includes("[logging: dropped ") || line.includes("PSO prebind:")) {
-        throw new Error("Use an unprimed control log without dropped events.");
-    }
+function event(line, training) {
+    if (line.includes("[logging: dropped ")) throw new Error("This log has dropped events.");
+    if (training && line.includes("PSO prebind:")) throw new Error("Use an unprimed control log.");
     if (!line.includes("SetPipelineState")) return null;
     line = line.replace(color, "");
     if (!marker.test(line)) return null;
@@ -32,17 +31,54 @@ export function parseBind(line) {
     if ((line.match(/(?:^|\s)api_us=/g)?.length ?? 0) !== Number("api_us" in row)) {
         throw new Error("Malformed API time.");
     }
+    if ((line.match(/(?:^|\s)variant=/g)?.length ?? 0) !== Number("variant" in row)
+        || ("variant" in row && !["true", "false"].includes(row.variant))) {
+        throw new Error("Malformed variant flag.");
+    }
     if (!blob.test(row.blob) || !["graphics", "compute"].includes(row.kind)
         || !["first", "concurrent_first", "repeat"].includes(row.bind)
         || !["true", "false"].includes(row.prewarmed)) {
         throw new Error("Incomplete or invalid bind record.");
     }
     const elapsed = duration(row.elapsed_us);
-    const us = row.api_us === undefined ? elapsed : duration(row.api_us);
-    if (us > elapsed) throw new Error("API time exceeds elapsed time.");
-    if (row.prewarmed === "true") throw new Error("Training needs unprimed control logs.");
-    if (row.kind !== "graphics" || row.bind === "concurrent_first" || us < MIN_US) return null;
-    return { key: row.blob, us };
+    const api = row.api_us === undefined ? null : duration(row.api_us);
+    if (api !== null && api > elapsed) throw new Error("API time exceeds elapsed time.");
+    const primed = row.prewarmed === "true";
+    if (training && primed) throw new Error("Training needs unprimed control logs.");
+    const variant = row.variant === "true";
+    return { key: row.blob, kind: row.kind, bind: row.bind, elapsed, api, primed, variant };
+}
+
+export function parseBind(line) {
+    const sample = event(line, true);
+    if (!sample || sample.variant || sample.kind !== "graphics" || sample.bind === "concurrent_first") return null;
+    const us = sample.api ?? sample.elapsed;
+    return us < MIN_US ? null : { key: sample.key, us };
+}
+
+// For separate, unscored diagnostic walks. Count recorded slow outer calls
+// even when the API finished quickly. The difference includes scheduling
+// and guard overhead and cannot establish either pure lock wait or GPU time.
+export function addTiming(groups, line) {
+    const sample = event(line, false);
+    if (!sample) return false;
+    if (sample.api === null) throw new Error("Timing reports require api_us on every bind.");
+    if (sample.elapsed < MIN_US) return false;
+    const label = sample.kind + "." + (sample.variant ? "variant" : sample.bind);
+    const group = groups.get(label) ?? {
+        calls: 0, prewarmed: 0, slowApi: 0, slowOuterOnly: 0,
+        elapsedUs: 0, apiUs: 0, outsideApiUs: 0,
+    };
+    if (!Number.isSafeInteger(group.elapsedUs + sample.elapsed)) throw new Error("Timing total is too large.");
+    group.calls++;
+    if (sample.primed) group.prewarmed++;
+    if (sample.api >= MIN_US) group.slowApi++;
+    else group.slowOuterOnly++;
+    group.elapsedUs += sample.elapsed;
+    group.apiUs += sample.api;
+    group.outsideApiUs += sample.elapsed - sample.api;
+    groups.set(label, group);
+    return true;
 }
 
 export function addBind(totals, line) {

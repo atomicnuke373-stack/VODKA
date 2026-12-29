@@ -2,6 +2,8 @@
 
 ## 0.9.4 - Public source preview
 
+- Added an optional check for threads queued behind the first pipeline bind. The first call remains protected. Each raw reflection variant now tracks its own first use. The `--timing` report compares the outer interval with time inside the API.
+- The update wizard checks both original files before offering to restore a previous version.
 - Added optional startup warm-up for a bounded set of graphics pipelines selected from local control logs. Repeated descriptions share one attempt. The ordinary launch remains unchanged.
 - Restored first-use protection when the scratch command list fails after a pipeline bind.
 - Added an offline [stall analysis tool](scripts/pipeline-stalls.mjs), tests and [comparison instructions](docs/development/continuation-map.md). The tool never uploads logs.

@@ -1046,6 +1046,8 @@ impl BindTrace {
 /// acquire load. The locks are striped by PSO address so first
 /// binds of different PSOs mostly still run in parallel.
 /// `LARP_PSO_FIRST_BIND_LOCK=0` turns this off.
+/// With `LARP_PSO_BIND_HANDOFF=1`, queued callers recheck this object's
+/// completion before holding the stripe for their own call.
 #[derive(Default)]
 pub(crate) struct FirstBind(AtomicBool);
 
@@ -1100,13 +1102,37 @@ impl FirstBind {
     #[cold]
     #[inline(never)]
     fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
+        // Read the policy only on this cold path, before taking a shared lock.
+        static HANDOFF: OnceLock<bool> = OnceLock::new();
+        let handoff = *HANDOFF.get_or_init(|| {
+            std::env::var("LARP_PSO_BIND_HANDOFF").ok().as_deref() == Some("1")
+        });
         // `SetPipelineState` returns nothing and does not call back into the
         // layer, so a poisoned stripe guards nothing broken.
         #[cfg(feature = "compiler-trials")]
         let stripe = crate::list::TranslationSection::Stripe.begin();
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let held = FIRST_BIND_LOCKS[first_bind_stripe(key)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "compiler-trials")]
         drop(stripe);
+        self.after_lock(held, handoff, bind)
+    }
+
+    #[inline]
+    fn after_lock<R>(
+        &self,
+        held: std::sync::MutexGuard<'_, ()>,
+        handoff: bool,
+        bind: impl FnOnce() -> R,
+    ) -> R {
+        // A thread can pass the fast-path check and then wait for the first
+        // call. Only completion for this exact object makes the waiter
+        // equivalent to a new caller arriving after publication.
+        if handoff && self.0.load(std::sync::atomic::Ordering::Acquire) {
+            drop(held);
+            return bind();
+        }
         let result = bind();
         self.0.store(true, std::sync::atomic::Ordering::Release);
         result
@@ -1720,6 +1746,19 @@ impl HostPipeline {
         self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or(&self.pso)
     }
 
+    /// Resolve the object and its guard in one lookup. An unavailable raw
+    /// variant falls back to both parts of the stock pair.
+    #[inline]
+    pub(crate) fn bound_with_guard(
+        &self,
+        token: crate::rrraw::state::Token,
+    ) -> (&ID3D12PipelineState, &FirstBind) {
+        self.raw
+            .as_ref()
+            .and_then(|raw| raw.bound_with_guard(token))
+            .unwrap_or((&self.pso, &self.first_bind))
+    }
+
     pub(crate) fn raw_program(&self) -> Option<u64> {
         self.raw_programs().next()
     }
@@ -1737,7 +1776,8 @@ impl HostPipeline {
         pso: usize,
     ) {
         use crate::rrraw::state::{BootNote, Taint, boot_note, note_bound, taint};
-        let sibling = self.raw.as_ref().and_then(|raw| raw.bound(token)).is_some_and(|raw| raw.as_raw() as usize == pso);
+        let chosen = self.bound_pso(token);
+        let sibling = !std::ptr::eq(chosen, &self.pso) && chosen.as_raw() as usize == pso;
         match boot {
             Some(frame) => boot_note(list, frame, BootNote::Dispatch { program, sibling }),
             None if sibling => note_bound(program, token),
@@ -4031,6 +4071,40 @@ pub(super) mod tests {
         // stripe is held (here by this thread), and do not ask for the policy.
         let _held = stripe.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(first.run_if(|| unreachable!(), key, || 7), 7);
+    }
+
+    #[test]
+    fn queued_binds_can_release_the_stripe_only_after_their_own_first_call() {
+        for handoff in [false, true] {
+            // Inject the point immediately after acquiring a private stripe.
+            // No process-wide environment changes or timing assumptions.
+            let stripe = Mutex::new(());
+            let first = FirstBind::default();
+            let unrelated = FirstBind::default();
+            let mut calls = 0;
+            let result = first.after_lock(stripe.lock().unwrap(), handoff, || {
+                assert!(stripe.try_lock().is_err());
+                assert!(!first.done());
+                calls += 1;
+                41
+            });
+            assert_eq!(result, 41);
+            assert!(first.done());
+            for _ in 0..7 {
+                first.after_lock(stripe.lock().unwrap(), handoff, || {
+                    assert!(first.done());
+                    assert_eq!(stripe.try_lock().is_ok(), handoff);
+                    calls += 1;
+                });
+            }
+            assert_eq!(calls, 8);
+            unrelated.after_lock(stripe.lock().unwrap(), handoff, || {
+                assert!(!unrelated.done());
+                assert!(stripe.try_lock().is_err());
+            });
+            assert!(unrelated.done());
+            assert!(stripe.try_lock().is_ok());
+        }
     }
 
     #[test]

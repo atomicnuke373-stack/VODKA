@@ -10622,8 +10622,7 @@ impl State {
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
         let token = if compute && crate::rrraw::armed() { self.raw_bind_token(p) } else { crate::rrraw::state::Token::STOCK };
-        let pso = p.bound_pso(token);
-        let first = &p.first_bind;
+        let (pso, first) = p.bound_with_guard(token);
         #[cfg(feature = "compiler-trials")]
         let (pso, first) = arm.and_then(|a| a.alternative.as_deref())
             .map_or((pso, first), |alt| (&alt.pso, &alt.first));
@@ -10637,21 +10636,34 @@ impl State {
             }
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // not run on two threads at once (`FirstBind`, #2624).
-            let set_pipeline = || {
-                first.run(pso.as_raw() as usize, || unsafe { l.SetPipelineState(pso) })
-            };
+            let set_pipeline = || unsafe { l.SetPipelineState(pso) };
             if let Some(trace) = &p.bind_trace {
+                // Keep the outer timer for contention. Time the API inside
+                // the first-bind guard so waiting cannot train a warm-up.
+                let mut api_us = 0;
+                let timed = || {
+                    api_us = first.run(pso.as_raw() as usize, || {
+                        let start = std::time::Instant::now();
+                        set_pipeline();
+                        start.elapsed().as_micros() as u64
+                    });
+                };
                 let (bind, elapsed_us) = if compute {
-                    trace.measure(set_pipeline)
+                    trace.measure(timed)
                 } else {
-                    trace_graphics_bind(list, list_id, p, pso.as_raw() as u64, trace, set_pipeline)
+                    trace_graphics_bind(list, list_id, p, pso.as_raw() as u64, trace, timed)
                 };
                 if elapsed_us >= trace.threshold_us {
+                    // The trace name and first-use classification belong to
+                    // the base description. Do not train it from a variant.
+                    let variant = !std::ptr::eq(pso, &p.pso);
                     tracing::info!(
                         elapsed_us,
+                        api_us,
                         bind,
+                        variant,
                         kind = if compute { "compute" } else { "graphics" },
-                        prewarmed = trace.prewarmed,
+                        prewarmed = trace.prewarmed && !variant,
                         list = list_id,
                         pso = format_args!("{:p}", if compute { p.pso.as_raw() } else { pso.as_raw() }),
                         blob = %trace.blob,
@@ -10660,7 +10672,7 @@ impl State {
                     );
                 }
             } else {
-                set_pipeline();
+                first.run(pso.as_raw() as usize, set_pipeline);
             }
             self.host_pipeline = pso.as_raw() as usize;
             if self.noted_pipelines.insert(self.host_pipeline) {

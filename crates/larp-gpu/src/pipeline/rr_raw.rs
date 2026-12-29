@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::host::Stage;
+use super::host::{FirstBind, Stage};
 use crate::rrraw::state::{Refusal, SiblingResult, Token};
 
 const KEEP_SLOTS: usize = 4;
@@ -14,6 +14,9 @@ const KEEP_SLOTS: usize = 4;
 struct KeepSlot<T> {
     key: u16,
     made: OnceLock<Option<T>>,
+    // The base PSO and each successfully created raw variant have independent
+    // first calls. A slot is published once and never changes its PSO.
+    first: FirstBind,
 }
 
 struct KeepSlots<T>([OnceLock<KeepSlot<T>>; KEEP_SLOTS]);
@@ -23,15 +26,22 @@ impl<T> KeepSlots<T> {
         Self(Default::default())
     }
 
-    fn made(&self, key: u16) -> Option<&T> {
-        self.0.iter().filter_map(OnceLock::get).find(|slot| slot.key == key)?.made.get()?.as_ref()
+    fn made(&self, key: u16) -> Option<(&T, &FirstBind)> {
+        let slot = self.0.iter().filter_map(OnceLock::get).find(|slot| slot.key == key)?;
+        Some((slot.made.get()?.as_ref()?, &slot.first))
     }
 
     fn fill(&self, key: u16, make: impl FnOnce() -> Result<T, Refusal>) -> Option<SiblingResult> {
         let slot = self
             .0
             .iter()
-            .map(|slot| slot.get_or_init(|| KeepSlot { key, made: OnceLock::new() }))
+            .map(|slot| {
+                slot.get_or_init(|| KeepSlot {
+                    key,
+                    made: OnceLock::new(),
+                    first: FirstBind::default(),
+                })
+            })
             .find(|slot| slot.key == key);
         let Some(slot) = slot else { return Some(Err(Refusal::NoSlot)) };
         let mut published = None;
@@ -73,6 +83,14 @@ impl RawSibling {
 
     #[inline]
     pub(crate) fn bound(&self, token: Token) -> Option<&ID3D12PipelineState> {
+        self.bound_with_guard(token).map(|(pso, _)| pso)
+    }
+
+    #[inline]
+    pub(crate) fn bound_with_guard(
+        &self,
+        token: Token,
+    ) -> Option<(&ID3D12PipelineState, &FirstBind)> {
         self.made.made(token.raw.then(|| raw_key(self.program, token.knobs.keep))?)
     }
 
@@ -168,5 +186,29 @@ fn made(
             tracing::warn!(%hash, keep, %error, "rr raw variant: refused, the stock program stays bound");
             Err(Refusal::PsoRefused)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_variants_reuse_only_their_own_first_bind_guard() {
+        let slots = KeepSlots::<u32>::new();
+        assert!(slots.made(1).is_none());
+        assert_eq!(slots.fill(1, || Ok(101)), Some(Ok(())));
+        assert_eq!(slots.fill(2, || Ok(102)), Some(Ok(())));
+        let (a, first) = slots.made(1).unwrap();
+        let (b, other) = slots.made(2).unwrap();
+        assert_eq!((*a, *b), (101, 102));
+        assert!(!std::ptr::eq(first, other));
+        assert_eq!(slots.fill(1, || panic!("recreated existing slot")), None);
+        let (again, same) = slots.made(1).unwrap();
+        assert!(std::ptr::eq(a, again));
+        assert!(std::ptr::eq(first, same));
+        assert_eq!(slots.fill(3, || Err(Refusal::NoDxil)), Some(Err(Refusal::NoDxil)));
+        assert!(slots.made(3).is_none());
+        assert!(slots.made(4).is_none());
     }
 }

@@ -3,9 +3,9 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { addBind, selectKeys, MAX_KEYS } from "./lib/pipeline-stalls.mjs";
+import { addBind, addTiming, selectKeys, MAX_KEYS, MIN_US } from "./lib/pipeline-stalls.mjs";
 
-async function readControl(file) {
+async function readLog(file, collect = addBind) {
     const initial = await stat(file);
     if (!initial.isFile() || initial.size > 512 * 1024 * 1024) {
         throw new Error("Use a completed regular file no larger than 512 MiB.");
@@ -30,7 +30,7 @@ async function readControl(file) {
                 finished = true;
                 continue;
             }
-            if (addBind(totals, line)) {
+            if (collect(totals, line)) {
                 if (finished) throw new Error("Unexpected bind after Play finished.");
                 hash.update(line.replace(/\x1b\[[0-9;]*m/g, "")).update("\n");
             }
@@ -48,6 +48,16 @@ async function readControl(file) {
 }
 
 async function main(args) {
+    if (args[0] === "--timing") {
+        if (args.length !== 2 || args[1].startsWith("-")) {
+            throw new Error("Use node scripts/pipeline-stalls.mjs --timing session.log");
+        }
+        const { totals } = await readLog(args[1], addTiming);
+        if (totals.size === 0) throw new Error("No slow binds with API timings in this log.");
+        const groups = Object.fromEntries(totals);
+        console.log(JSON.stringify({ thresholdUs: MIN_US, groups }, null, 2));
+        return;
+    }
     const json = args[0] === "--json";
     if (json) args.shift();
     let limit = 128;
@@ -61,7 +71,7 @@ async function main(args) {
         throw new Error("Use node scripts/pipeline-stalls.mjs [--json] [--limit 1..512] control1.log control2.log [...]");
     }
     const runs = [];
-    for (const file of args) runs.push(await readControl(file));
+    for (const file of args) runs.push(await readLog(file));
     const report = selectKeys(runs, limit);
     console.log(json ? JSON.stringify(report, null, 2) : report.value);
 }
