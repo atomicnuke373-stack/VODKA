@@ -931,3 +931,15 @@ A changed publication number permits a nonblocking probe. It cannot supply data.
 The forced overlap fixture publishes from another request after the consumer has reserved output. The two-check control must perform two reads and two inflations. The extra check must perform two reads and one inflation with the same final image. Repeat the short-read and truncated-file fixtures to verify that a completed peer cannot conceal a failed read.
 
 This leaves the codec, persistent record layout, shader identity, preparation inputs and player settings unchanged. Review the [worker comparison](check-experiments.md#checking-concurrent-decompression) and verify a warm restart.
+
+## Preparing root signatures
+
+Many pipelines can use the same root signature. Each query constructs an exact key from device, flags, ordered parameters and static samplers. The ordinary path allocates new arrays for every nonempty key. Two workers that miss together may also serialize and create the same signature before the cache chooses the first completed result.
+
+Use `LARP_ROOT_LOOKUP=scratch` for local buffer reuse, `probe` for the extra check after serialization, or `combined` for both. Leave it unset in the control. The experiment requires native Windows, `compiler-trials` without `continuation`, hardware RT, mods off and no joint override. No new runtime, launcher option, driver package or offline cache file is required.
+
+Each compiler thread keeps at most one empty parameter buffer of capacity 64 and one empty sampler buffer of capacity 32. Every field is rebuilt from the current description. Longer requests use the usual allocator. On a miss, an oversized buffer is emptied into an exact-size allocation before insertion. That extra allocation counts against the reuse savings. A cache hit can return only storage with no retained elements or driver references.
+
+A worker snapshots one of 128 publication counters during the first miss under the cache read lock. The slot depends on the numbers of parameters and samplers and the signature flags. After successful serialization, a change lets the worker try the shared cache once more. A collision cannot authorize a hit. The same device and full original key must match under a successful read lock. Contention, overflow that hides a change, and a publication after this check all use the ordinary creation and final insertion. Failed serialization and creation still reach the caller. No lock is held across serialization or creation. A hit here still paid the cost of serialization.
+
+Compare the [layout counts](check-experiments.md#reading-root-layout-activity) and startup time independently of in-play frame timing. Opening a previously prepared pipeline does not necessarily issue a new layout query. This can help preparation even if it has no effect on a warm walk. Use isolated processes and both full preparation and a warm restart. Check that the normal and trial paths preserve root descriptions, blob identity, first use, driver errors, matched frames and motion on both vendors. The flags, serializer, shader inputs, prebinding, command lists and persistent cache format are unchanged.

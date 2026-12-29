@@ -3467,11 +3467,16 @@ unsafe impl Sync for CachedRoot {}
 
 static ROOT_CACHE: RwLock<Option<HashMap<RootKey, CachedRoot>>> = RwLock::new(None);
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod root_lookup;
+
 fn root_key(
-    device: &ID3D12Device,
+    device: usize,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    scratch: Option<root_lookup::Scratch>,
 ) -> RootKey {
     let params = params
         .iter()
@@ -3513,8 +3518,7 @@ fn root_key(
                     }
                 }
             }
-        })
-        .collect();
+        });
     let samplers = samplers
         .iter()
         .map(|s| StaticSamplerKey {
@@ -3529,9 +3533,12 @@ fn root_key(
             reg: s.ShaderRegister,
             space: s.RegisterSpace,
             vis: s.ShaderVisibility.0,
-        })
-        .collect();
-    RootKey { device: device.as_raw() as usize, flags: flags.0, params, samplers }
+        });
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if let Some(scratch) = scratch {
+        return scratch.build(device, flags.0, params, samplers);
+    }
+    RootKey { device, flags: flags.0, params: params.collect(), samplers: samplers.collect() }
 }
 
 /// The size of a root signature of `params`, in DWORDs: a value of root
@@ -3555,15 +3562,43 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     flags: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
-    let key = root_key(device, params, samplers, flags);
-    if let Some(cached) = ROOT_CACHE
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|map| map.get(&key))
-    {
-        return Ok((cached.0.clone(), cached.1.clone()));
+    root_signature_for(
+        device, params, samplers, flags,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        root_lookup::mode(),
+        #[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+        |_| {},
+    )
+}
+
+fn root_signature_for(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    mode: root_lookup::Mode,
+    #[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+    stage: impl Fn(root_lookup::Step),
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    let key = root_key(
+        device.as_raw() as usize, params, samplers, flags,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        mode.take(),
+    );
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    crate::trial_counts::LAYOUT_BUFFERS.add(u64::from(!params.is_empty()) + u64::from(!samplers.is_empty()));
+    let copy = |cached: &CachedRoot| (cached.0.clone(), cached.1.clone());
+    let shared = ROOT_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(pair) = shared.as_ref().and_then(|map| map.get(&key)).map(copy) {
+        drop(shared);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        mode.hit(key);
+        return Ok(pair);
     }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let publication = mode.watch(&root_lookup::STAMPS, &key);
+    drop(shared);
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -3592,12 +3627,29 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        // A matching worker may have published while we serialized.
+        // A failed serialization or missing blob must still fail.
+        #[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+        stage(root_lookup::Step::Serialized);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if let Some(pair) = publication.late(&ROOT_CACHE, &key, copy) {
+            mode.hit(key);
+            return Ok(pair);
+        }
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        crate::trial_counts::LAYOUT_CREATE.add(1);
+        #[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+        stage(root_lookup::Step::Create);
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
         (device.CreateRootSignature(0, bytes)?, Arc::<[u8]>::from(bytes))
     };
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let key = mode.resident(key);
     let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());
     let entry = cache.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| CachedRoot(root, bytes));
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    publication.published();
     Ok((entry.0.clone(), entry.1.clone()))
 }
 

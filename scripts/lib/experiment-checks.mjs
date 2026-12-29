@@ -341,6 +341,8 @@ const nodeSuites = [
         "v17 refuses incomplete, inconsistent or mixed counter records",
         "v18 counts a late peer only after the destination was written",
         "v18 refuses incomplete, inconsistent or mixed counter records",
+        "v19 separates scratch reuse, repacking and matching layout publications",
+        "v19 refuses incomplete, inconsistent or mixed counter records",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -354,6 +356,7 @@ const nodeSuites = [
         "the complete RT pair keeps texture exclusions and separates work from requests",
         "the heap comparison treats search, skips and refill as distinct",
         "the peer control includes both early checks with only the extra probe varied",
+        "root layout coverage needs reuse or a peer, independent of stamp activity",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -719,6 +722,27 @@ const peerReads = [
         "prefetch27_successful_short_writes_clear_every_remaining_held_byte",
     ]),
 ];
+
+const layoutControl = names("pipeline::host::tests", [
+    "root_key_distinguishes_table_descriptor_counts",
+    "serialize_mesh_and_shared_sys_srv_root_signature",
+]);
+const layoutTrial = [
+    ...layoutControl,
+    ...names("pipeline::host::root_lookup::tests", [
+        "only_recognised_modes_on_the_requested_backend_enable_work",
+        "local_buffers_rebuild_parameters_and_sampler_keys_without_stale_tails",
+        "miss_keeps_only_the_exact_payload_and_returns_the_large_spare",
+        "independent_limits_and_nested_returns_preserve_only_empty_allocations",
+        "repeated_rebuilds_preserve_device_flags_ranges_and_bit_exact_sampler_fields",
+        "quiet_unchanged_and_wrapped_stamps_take_the_creation_path",
+        "a_signal_never_substitutes_for_the_exact_device_and_layout",
+        "another_worker_may_publish_without_waiting_on_a_busy_or_poisoned_cache",
+        "spare_buffers_stay_local_across_overlapping_queries",
+    ]),
+];
+const layoutWarp = "pipeline::host::root_lookup::tests::warp_interleaves_exact_and_conflicting_publications_before_creation";
+const layoutMarker = "WARP root layouts verified five publications and five warm hits";
 
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
@@ -1376,6 +1400,11 @@ export function plan() {
         suite("Shared decode", "larp-hle", "", peerReads),
         suite("Shared decode continuation", "larp-hle", "continuation", peerReads),
         suite("Shared decode diagnostics", "larp-hle", "diagnostics", peerReads),
+        suite("Root layout control", gpu, "continuation", layoutControl),
+        suite("Root layout", gpu, "compiler-trials", layoutTrial),
+        suite("Root layout diagnostics", gpu, "compiler-trials,diagnostics", layoutTrial),
+        suite("Root layout WARP", gpu, "compiler-trials", [layoutWarp], layoutMarker),
+        suite("Root layout WARP diagnostics", gpu, "compiler-trials,diagnostics", [layoutWarp], layoutMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

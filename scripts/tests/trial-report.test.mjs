@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1369,15 +1369,62 @@ test("v18 refuses incomplete, inconsistent or mixed counter records", () => {
     }
 });
 
+function layouts(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v19 phase=play sample=" + n + " ";
+    return prefix + layoutNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v19 separates scratch reuse, repacking and matching layout publications", () => {
+    const key = "LARP_ROOT_LOOKUP";
+    const first = { LAYOUT_LOOKUP: 9007199254740995n, LAYOUT_CREATE: 4, LAYOUT_BUFFERS: 9 };
+    const result = read(layouts(1, first) + layouts(2, {
+        LAYOUT_LOOKUP: first.LAYOUT_LOOKUP + 22n, LAYOUT_BUFFERS: 46, LAYOUT_PARAMS: 15,
+        LAYOUT_SAMPLERS: 8, LAYOUT_REPACK: 3, LAYOUT_QUIET: 4, LAYOUT_PROBE: 3, LAYOUT_BUSY: 1,
+        LAYOUT_PEER: 1, LAYOUT_CREATE: 10, ZLIB_DONE: 3,
+    }));
+    assert.equal(result.format, "vodka-trials-v19");
+    assert.equal(result.scored, false);
+    assert.equal(result.hardwareVerified, false);
+    const d = result.afterFirstSample;
+    assert.ok(d.work.includes(key));
+    assert.deepEqual(d.fallback, [key]);
+    assert.equal(d.peers.completed, "3");
+    assert.deepEqual(d.layouts, {
+        queries: "22", nonempty: "37", parameters: "15", samplers: "8", repacked: "3",
+        quiet: "4", probes: "3", busy: "1", matched: "1", creates: "6",
+    });
+    assert.deepEqual(read(layouts(1, first)).cumulative.observed, [key]);
+    assert.deepEqual(read(layouts(1, { LAYOUT_QUIET: 4, LAYOUT_PROBE: 1 })).cumulative.work, []);
+    assert.equal(result.cumulative.layouts.queries, String(first.LAYOUT_LOOKUP + 22n));
+    assert.equal(read(peers(1)).cumulative.layouts, undefined);
+});
+
+test("v19 refuses incomplete, inconsistent or mixed counter records", () => {
+    for (const key of [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"]) {
+        assert.throws(() => read(layouts(1) + layouts(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [layouts(1) + peers(2), peers(1) + layouts(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of layoutNames.slice(peerNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(layouts(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(layouts(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(layouts(1, { [key]: 1 }) + layouts(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...peerNames].sort());
-    assert.ok(src.includes('"VODKA trials v18 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...layoutNames].sort());
+    assert.ok(src.includes('"VODKA trials v19 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v18 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v19 phase=play sample=1 ";
     const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;

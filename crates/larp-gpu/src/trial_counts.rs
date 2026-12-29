@@ -125,6 +125,8 @@ counters! {
     BH_BOUND, BH_PREFIX, BH_REFILL, BH_LINEAR, BH_VISITS, BH_REFILL_LINEAR, BH_MISMATCH,
     ZLIB_WATCH, ZLIB_READ, ZLIB_DECODE, ZLIB_FRESH, ZLIB_SPARE, ZLIB_BUSY,
     ZLIB_READY, ZLIB_DONE, ZLIB_BYTES, ZLIB_FAILED,
+    LAYOUT_LOOKUP, LAYOUT_BUFFERS, LAYOUT_PARAMS, LAYOUT_SAMPLERS, LAYOUT_REPACK,
+    LAYOUT_QUIET, LAYOUT_PROBE, LAYOUT_BUSY, LAYOUT_PEER, LAYOUT_CREATE,
 }
 
 #[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
@@ -176,7 +178,7 @@ pub(crate) fn split(parts: u32, grouped: bool) {
 }
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v18 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v19 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -230,7 +232,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v18 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v19 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -245,7 +247,7 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v18 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v19 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
     }
@@ -299,7 +301,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 327);
+        assert_eq!(names.len(), 337);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }

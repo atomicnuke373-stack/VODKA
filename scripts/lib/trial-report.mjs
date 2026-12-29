@@ -215,6 +215,12 @@ const peerGroups = [...heapGroups, ["LARP_INFLATE_PEERS", ["ZLIB_DONE"], ["ZLIB_
     ["ZLIB_WATCH", "ZLIB_READ", "ZLIB_DECODE", "ZLIB_FRESH", "ZLIB_SPARE", "ZLIB_READY", "ZLIB_BYTES", "ZLIB_FAILED"]]];
 export const peerNames = Object.freeze([...heapNames, "ZLIB_WATCH", "ZLIB_READ", "ZLIB_DECODE", "ZLIB_FRESH",
     "ZLIB_SPARE", "ZLIB_BUSY", "ZLIB_READY", "ZLIB_DONE", "ZLIB_BYTES", "ZLIB_FAILED"]);
+const layoutGroups = [...peerGroups, ["LARP_ROOT_LOOKUP",
+    ["LAYOUT_PARAMS", "LAYOUT_SAMPLERS", "LAYOUT_PEER"], ["LAYOUT_BUSY"],
+    ["LAYOUT_LOOKUP", "LAYOUT_BUFFERS", "LAYOUT_REPACK", "LAYOUT_QUIET", "LAYOUT_PROBE", "LAYOUT_CREATE"]]];
+export const layoutNames = Object.freeze([...peerNames, "LAYOUT_LOOKUP", "LAYOUT_BUFFERS",
+    "LAYOUT_PARAMS", "LAYOUT_SAMPLERS", "LAYOUT_REPACK", "LAYOUT_QUIET", "LAYOUT_PROBE",
+    "LAYOUT_BUSY", "LAYOUT_PEER", "LAYOUT_CREATE"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -251,6 +257,7 @@ const versions = new Map([
     schema(16, transientNames, transientGroups),
     schema(17, heapNames, heapGroups),
     schema(18, peerNames, peerGroups),
+    schema(19, layoutNames, layoutGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -536,6 +543,15 @@ function describe(values, { revision, fields, definitions }) {
             fresh: counts.ZLIB_FRESH, spare: counts.ZLIB_SPARE, busy: counts.ZLIB_BUSY,
             ready: counts.ZLIB_READY, completed: counts.ZLIB_DONE, prefixBytes: counts.ZLIB_BYTES,
             failed: counts.ZLIB_FAILED,
+        };
+    }
+    if (revision >= 19) {
+        report.layouts = {
+            queries: counts.LAYOUT_LOOKUP, nonempty: counts.LAYOUT_BUFFERS,
+            parameters: counts.LAYOUT_PARAMS, samplers: counts.LAYOUT_SAMPLERS,
+            repacked: counts.LAYOUT_REPACK, quiet: counts.LAYOUT_QUIET,
+            probes: counts.LAYOUT_PROBE, busy: counts.LAYOUT_BUSY,
+            matched: counts.LAYOUT_PEER, creates: counts.LAYOUT_CREATE,
         };
     }
     return report;
