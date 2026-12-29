@@ -685,9 +685,29 @@ mod tests {
         let launcher = root.join("vodka-launcher.exe");
         let engine = root.join("vodka.exe");
         let config = root.join("launcher-config.json");
-        fs::write(&launcher, b"old launcher").unwrap();
-        fs::write(&engine, b"old engine").unwrap();
+        // A hosted build passes both pairs staged by the pinned wizard builder.
+        // These are data only. Never start either program in this test.
+        let staged_pairs = std::env::var_os("VODKA_TEST_UPDATE_PAIRS").map(std::path::PathBuf::from);
+        let read_pair = |folder: &std::path::Path| {
+            (
+                fs::read(folder.join("vodka.exe")).unwrap(),
+                fs::read(folder.join("vodka-launcher.exe")).unwrap(),
+            )
+        };
+        let (old_engine, old_launcher) = if let Some(pairs) = &staged_pairs {
+            let old = read_pair(&pairs.join(format!("source-{FIRST_RELEASE}")));
+            history::verify_release_pair(&format!("v{FIRST_RELEASE}"), &old.0, &old.1).unwrap();
+            old
+        } else {
+            (b"old engine".to_vec(), b"old launcher".to_vec())
+        };
+        fs::write(&launcher, &old_launcher).unwrap();
+        fs::write(&engine, &old_engine).unwrap();
         fs::write(&config, b"keep").unwrap();
+        let backup = root.join("VODKA rollback 0.9.2");
+        fs::create_dir(&backup).unwrap();
+        let preserved = backup.join("vodka.exe.original");
+        fs::write(&preserved, b"preserve earlier backup").unwrap();
         staged.file.rewind().unwrap();
         assert!(install::unpack_update(staged.file.try_clone().unwrap(), "v99.99.99").is_err());
         let target = super::super::UpdateTarget {
@@ -707,8 +727,9 @@ mod tests {
         });
         assert!(failed.is_err());
         assert_eq!(attempts, 1);
-        assert_eq!(fs::read(&launcher).unwrap(), b"old launcher");
-        assert_eq!(fs::read(&engine).unwrap(), b"old engine");
+        assert!(fs::read(&launcher).unwrap() == old_launcher, "Launcher rollback changed bytes");
+        assert!(fs::read(&engine).unwrap() == old_engine, "Engine rollback changed bytes");
+        assert_eq!(fs::read(&preserved).unwrap(), b"preserve earlier backup");
         assert_eq!(fs::read(&config).unwrap(), b"keep");
         let retry = staged.prepare(CURRENT_VERSION, false).unwrap();
         target
@@ -720,6 +741,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(fs::read(&config).unwrap(), b"keep");
+        assert_eq!(fs::read(&preserved).unwrap(), b"preserve earlier backup");
+        if let Some(pairs) = staged_pairs {
+            let expected = read_pair(&pairs.join(format!("target-{CURRENT_VERSION}")));
+            let actual = read_pair(root);
+            // Do not dump executable bytes into a public CI log on failure.
+            assert!(actual == expected, "Launcher and wizard produced different files");
+            println!("Verified original, rollback and final executable pairs.");
+        }
         staged.file.rewind().unwrap();
         staged.file.write_all(b"no").unwrap();
         assert!(staged.prepare(CURRENT_VERSION, false).is_err());

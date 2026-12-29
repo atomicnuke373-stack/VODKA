@@ -62,6 +62,16 @@ The shared setup UI uses a separate `VODKA rollback 0.9.3` folder. It offers a r
 
 The intended Windows assets are `VODKA-0.9.3-to-0.9.4.exe`, `vodka-win64.zip` and `SHA256SUMS.txt` with their matching tagged source. After building, verify each final asset digest and include both file hashes in the release checksums. The updater EXE and the launcher ZIP are separate distribution routes.
 
+## Windows candidate on GitHub
+
+[Build-Candidate.ps1](../scripts/windows-update/Build-Candidate.ps1) is a manual build command for GitHub-hosted Windows x64 workers in this repository. It refuses a self-hosted worker, an unreviewed checkout, a portable launcher or a different repository. It requires a clean checkout of one exact 40-character commit and Node 24. Both stages select Windows SDK 10.0.26100.0 x64 DXC and report its digest. Use two fresh workers in order and check out that same commit on both. Use only read access to the repository and disable persisted checkout credentials.
+
+1. Run `Build-Candidate.ps1 -Stage Checks -Revision $revision`. This runs the offline parser, package tests, runtime and launcher suites, plus the continuation tests.
+2. After the checks pass, run `Build-Candidate.ps1 -Stage Package -Revision $revision`. The package stage verifies the 0.9.3 ZIP, builds both Windows programs, makes and checks the two-file wizard, and tests the launcher's rollback and retry against both pairs. A filtered test run with zero matching tests is an error.
+3. Retain only the three files in `$env:RUNNER_TEMP\vodka-0.9.4-candidate` for candidate distribution. The full setup and temporary input folders stay on the disposable worker. Check the SHA-256 values against the job log. Keep the commit, build ID and matching build outputs together.
+
+This command has no release credentials and cannot change what installed launchers offer. A job artifact is a test candidate. Keep hardware evidence private and run the [release checks](development/shader-cache.md#release-evidence) against the exact candidate. Check the UI and warm restart on supported hardware and perform [visual and performance comparisons](development/performance.md) before promotion. Avoid rebuilding after testing. A rebuild creates a different build ID.
+
 ## In-app release format
 
 Use a canonical `vMAJOR.MINOR.PATCH` tag. The launcher accepts the original `vodka-win64.zip` asset, requires the GitHub SHA-256 digest and size, and checks both build IDs and the Windows launcher version before replacement. A preview remains opt-in. Only a published stable release can be offered by the built-in updater.
