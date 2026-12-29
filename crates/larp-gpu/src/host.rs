@@ -5628,6 +5628,9 @@ mod carried {
 // maintenance command. Only the native Close crosses threads. The lease and
 // pending count stay with the list until the submitter observes completion.
 mod closing {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    mod admission;
+
     use super::*;
     use std::sync::{Arc, Condvar};
     use std::sync::atomic::{AtomicI32, AtomicU8};
@@ -5695,6 +5698,8 @@ mod closing {
     }
 
     struct Closer<T> {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        policy: admission::Policy,
         queue: Mutex<std::collections::VecDeque<Arc<Ticket<T>>>>,
         work: Condvar,
         done_lock: Mutex<()>,
@@ -5710,6 +5715,8 @@ mod closing {
     impl<T> Closer<T> {
         fn new() -> Self {
             Self {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                policy: admission::Policy::Original,
                 queue: Mutex::new(std::collections::VecDeque::with_capacity(CAP)),
                 work: Condvar::new(),
                 done_lock: Mutex::new(()),
@@ -5721,6 +5728,10 @@ mod closing {
         }
 
         fn enqueue(&self, list: &T) -> Option<Arc<Ticket<T>>> where T: Clone {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if self.policy != admission::Policy::Original {
+                return admission::offer(self, list);
+            }
             let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
             if !self.alive.load(Ordering::Acquire) || queue.len() >= CAP {
                 return None;
@@ -5796,14 +5807,24 @@ mod closing {
         static CLOSER: OnceLock<Option<Arc<Closer<ID3D12GraphicsCommandList>>>> = OnceLock::new();
         CLOSER.get_or_init(|| {
             // Opt-in until matched route benchmarks and the visual gate confirm it.
-            let on = std::env::var("LARP_ASYNC_CLOSE").is_ok_and(|v| v.trim() == "1");
+            let value = std::env::var("LARP_ASYNC_CLOSE").unwrap_or_default();
+            let on = value.trim() == "1";
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let policy = admission::policy(&value);
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let on = on || policy != admission::Policy::Original;
             tracing::info!(on, "perf: async command-list close worker (LARP_ASYNC_CLOSE)");
             if !on {
                 return None;
             }
-            let closer = Arc::new(Closer::new());
+            let closer = Closer::new();
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let closer = Closer { policy, ..closer };
+            let closer = Arc::new(closer);
             let worker = closer.clone();
             std::thread::Builder::new().name("larp-close".into()).spawn(move || worker.worker(native)).ok()?;
+            #[cfg(all(feature = "diagnostics", feature = "compiler-trials", not(feature = "continuation")))]
+            tracing::info!(?policy, "command list close worker started");
             Some(closer)
         }).as_deref()
     }
@@ -5829,6 +5850,8 @@ mod closing {
     }
 
     pub(super) fn line(frames: f64) {
+        #[cfg(all(feature = "diagnostics", feature = "compiler-trials", not(feature = "continuation")))]
+        admission::line();
         let [count, stolen, waited, ns] = STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / frames);
         if count > 0.0 {
             tracing::info!("closes a frame: async {count:.2}, stolen {stolen:.2}, waited {waited:.2}, join {:.1} us", ns / 1000.0);

@@ -61,6 +61,41 @@ A synthetic comparison with twelve workers made 301,548 requests for temporary v
 
 Only recording and the exact runtime switch are involved. No new shader, pipeline description, cache version or binary format is introduced. Compare the same warm cache with preparation and runtime separately. See [shader cache](shader-cache.md).
 
+## Command-list close queue
+
+[ENG-0004](../engineering/lessons.md#eng-0004--2026-12-16--v077-opt-in-ab-screen) recorded a slower streaming tail and lower mean frame rate with the older asynchronous close experiment. Check activation first. On this revision the recording worker usually closes the list. An asynchronous close needs eligible work parked for submission. A setting alone cannot prove the prior workload used the same path.
+
+Keep the original recording and submission order. The submitter still finishes maintenance, submits a ticket or closes inline, and joins in reverse before sending. The worker takes from the front. A submitter can win the claim on a ticket that still sits at the back of the queue. Each such ticket retains a native reference and the worker must eventually inspect it. The legacy path also notifies the single worker for every offer, even with work already in the queue.
+
+Use native Windows, `compiler-trials` without continuation, `LARP_NO_MODS=1` and no joint comparison. Keep the carrier policy unchanged across all arms. Start with both switches unset. Then set `LARP_DEFER_CLOSE=1` for **all** rows below. A declined close retains the existing inline path.
+
+| `LARP_ASYNC_CLOSE` | Admission |
+| --- | --- |
+| Unset | Deferred inline control |
+| `1` | Original queue, up to 128 entries |
+| `signal` | Original limit and lock, notify only on an empty to nonempty transition |
+| `bounded` | Same notification rule, at most eight queued tickets, inline when the lock is busy |
+| `reclaim` | Bounded with reuse of an exclusively owned, finished tail ticket |
+| `wide` | The same reuse checks and a limit of 24 queued tickets |
+
+Never reuse a queued or running ticket, or one with a reader or a weak observer. Replace all three fields together under the queue lock and release the old native reference outside the lock. Keep one worker, the existing close claim, failure code, result publication, wait and allocator lifetime. A notification is only needed on the transition from empty because the single worker checks that same queue under its wait lock.
+
+A scheduling model with five offers explored 419,192 states across small queue capacities and weak-reference patterns. It rejected five injected faults involving lost wakeups, stale readers, missing completion checks, weak observers and duplicate closes. A separate synthetic workload varied service, record and wake delays, lock conflicts, observation and bursts up to 64 lists. A one-entry queue regressed the slowest batch in 204 of 288 initial workloads, so the next comparison allowed more work in flight.
+
+| Schedule | Notifications | Fresh ticket allocations | Terminal slots reused | Workloads with higher modeled p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Original asynchronous | 5,184,138 | 5,184,138 | 0 | Reference |
+| Signal | 742,484 | 5,182,986 | 0 | 82 |
+| Bounded | 785,305 | 3,114,209 | 0 | 397 |
+| Reclaim | 784,789 | 3,105,346 | 63,757 | 377 |
+| Wide | 748,311 | 4,179,073 | 71,421 | 180 |
+
+Each arm processed the same 5,187,249 synthetic requests in 1,152 workloads of 256 batches, with one completion per request. Queue limits move work inline. A smaller allocation total can therefore include more synchronous work. When notification cost was set to zero in a separate sensitivity check, signal matched the original modeled timing exactly. These are scheduling hypotheses with arbitrary time units. No native API, Windows scheduler, driver or frame time was measured.
+
+In a separate diagnostics run require `command list close worker started`, the expected policy and nonzero `closes a frame`. Check stolen, waited and join time along with `command list close queue interval`. Its interval counts are fresh allocations, notifications, recycled slots, occupied terminal slots with other owners, busy or full refusals and stopped worker refusals. They are independent of the cumulative trial counters. A full queue, failure to create a worker or zero eligible lists must be distinguished from a working asynchronous arm.
+
+Compare high-speed streaming and the same quiet route with the full trial group. Keep the original CPU recording baseline in every set. Measure frame-time tails, memory, scheduler waits and input responsiveness with separate visual and motion checks. Validate repeated slots, cancellation, device errors and reset. No shader or cache format change is required. Leave the new modes opt-in.
+
 ## Promoted constant fills
 
 [ENG-0004](../engineering/lessons.md#eng-0004--2026-12-16--v077-opt-in-ab-screen) recorded worse p99 in the 8 GB streaming screen for the earlier cross-epoch constant-buffer setting. The existing path can search upload blocks twice to find a block, and again to exclude partial overlap when classifying a fill. Classification was performed even when reuse was off. The extra work is a candidate cause. The original observation alone cannot identify the cause.

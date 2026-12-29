@@ -313,6 +313,34 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const closeBase = [
+    ...names("host::closing::tests", [
+        "worker_close_is_default_and_can_be_rolled_back",
+        "dirty_recording_closes_once_even_when_cancelled_before_submit",
+        "open_tail_is_claimed_once_and_only_while_left_open",
+        "failed_worker_close_cannot_be_retried_as_parked_work",
+        "pipelined_close_done_steal_and_wait",
+        "close_ticket_panic_marks_done_and_thread_survives",
+        "close_failure_reported_by_joiner",
+        "close_join_runs_bookkeeping_once",
+        "bounded_queue_and_concurrent_steals_run_each_close_once",
+    ]),
+    "pipeline::manifest::tests::nonrt_vram_switches_preserve_blob_and_manifest_identity",
+];
+const closeChecks = [
+    ...closeBase,
+    ...names("host::closing::admission::tests", [
+        "requires_deferred_independent_native_trial",
+        "only_a_finished_unobserved_tail_can_be_recycled",
+        "neither_a_live_result_nor_a_weak_observer_is_repurposed",
+        "retire_native_reference_outside_queue_lock",
+        "bound_preserves_all_live_slots_and_the_inline_fallback",
+        "contended_offer_leaves_no_partial_ticket",
+        "empty_queue_wakes_worker_across_multiple_bursts",
+        "concurrent_bursts_preserve_single_close_and_each_result",
+    ]),
+];
+
 const cbvBase = [
     ...names("draw::tests", [
         "promoted_shadow_is_optional_only_for_ordered_cpu_fills",
@@ -459,6 +487,9 @@ export function plan() {
         suite("Promoted constant control", gpu, "continuation", cbvBase),
         suite("Promoted constant reuse", gpu, "compiler-trials", cbvChecks),
         suite("Promoted constant diagnostics", gpu, "compiler-trials,diagnostics", cbvChecks),
+        suite("Close worker control", gpu, "continuation", closeBase),
+        suite("Close worker queue", gpu, "compiler-trials", closeChecks),
+        suite("Close worker diagnostics", gpu, "compiler-trials,diagnostics", closeChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({
