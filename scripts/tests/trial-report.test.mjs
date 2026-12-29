@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -946,15 +946,71 @@ test("v10 requires a complete single schema with monotone unsigned counts and no
     }
 });
 
+function direct(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v11 phase=play sample=" + n + " ";
+    return prefix + directNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v11 distinguishes direct slice placement from disabled support and fresh slabs", () => {
+    const group = "LARP_DIRECT_SLAB_FIT";
+    const r = read(direct(1, { DS_NEW: 3, DS_ORIGINAL: 24 }));
+    assert.equal(r.format, "vodka-trials-v11");
+    assert.equal(r.hardwareVerified, false);
+    assert.equal(r.scored, false);
+    assert.deepEqual(r.cumulative.work, []);
+    assert.deepEqual(r.cumulative.observed, [group]);
+    for (const key of ["DS_INDEX", "DS_JOIN", "DS_HINT", "DS_COMPACT", "DS_SMALL"]) {
+        const data = read(direct(1, { [key]: 1 })).cumulative;
+        assert.deepEqual(data.work, [group]);
+        assert.equal(data.directSlabs[key.slice(3).toLowerCase()], "1");
+    }
+    for (const key of ["DS_DISABLED", "DS_FAILED"]) {
+        assert.deepEqual(read(direct(1, { [key]: 1 })).cumulative.fallback, [group]);
+    }
+    assert.equal(read(positions(1)).cumulative.directSlabs, undefined);
+});
+
+test("v11 reports deltas for joined and cached slices and retains earlier program evidence", () => {
+    const first = { DS_NEW: 5, DS_COMPACT: 24, DS_JOINED: 1, DS_CACHED: 8, POS_STRIPED: 9 };
+    const second = {
+        DS_NEW: 7, DS_COMPACT: 49, DS_JOINED: 4, DS_CACHED: 14, DS_FAILED: 1, POS_STRIPED: 12, TRI_TILES: 2,
+    };
+    const delta = read(direct(1, first) + direct(2, second), 3).afterFirstSample;
+    assert.deepEqual(delta.directSlabs, {
+        index: "0", join: "0", hint: "0", compact: "25", small: "0", disabled: "0",
+        failed: "1", original: "0", joined: "3", cached: "6", new: "2",
+    });
+    assert.equal(delta.positionReads.striped, "3");
+    assert.equal(delta.triangleBlocks.tiles, "2");
+    assert.deepEqual(delta.fallback, ["LARP_DIRECT_SLAB_FIT"]);
+});
+
+test("v11 rejects incompatible samples and incomplete or decreasing allocator evidence", () => {
+    const first = direct(1);
+    assert.equal(directNames.length, 244);
+    assert.equal(new Set(directNames).size, 244);
+    assert.throws(() => read(first + positions(2)), TrialError);
+    assert.throws(() => read(positions(1) + direct(2)), TrialError);
+    for (const key of rejectedBuilds) assert.throws(() => read(direct(1, { [key]: 1 })), TrialError);
+    for (const key of directNames) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(first.replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(direct(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(direct(1, { [key]: 1 }) + direct(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...positionNames].sort());
-    assert.ok(src.includes('"VODKA trials v10 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...directNames].sort());
+    assert.ok(src.includes('"VODKA trials v11 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v10 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v11 phase=play sample=1 ";
     const value = (key, i) => rejectedBuilds.includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;

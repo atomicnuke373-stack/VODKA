@@ -170,6 +170,10 @@ const positionGroup = ["LARP_RT_POSITION_READS", ["POS_ADJACENT", "POS_STRIPED"]
     ["POS_ORIGINAL", "POS_INPUTS", "POS_REUSED", "POS_PAIRS", "POS_WIDE"]];
 const positionGroups = [...blockGroups, positionGroup];
 export const positionNames = Object.freeze([...blockNames, ...positionGroup.slice(1).flat()]);
+const directGroup = ["LARP_DIRECT_SLAB_FIT", ["DS_INDEX", "DS_JOIN", "DS_HINT", "DS_COMPACT", "DS_SMALL"],
+    ["DS_DISABLED", "DS_FAILED"], ["DS_ORIGINAL", "DS_JOINED", "DS_CACHED", "DS_NEW"]];
+const directGroups = [...positionGroups, directGroup];
+export const directNames = Object.freeze([...positionNames, ...directGroup.slice(1).flat()]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -188,7 +192,7 @@ const versions = new Map([
     ["v5", new Set(routeNames)], ["v6", new Set(submissionNames)],
     ["v7", new Set(detailNames)],
     ["v8", new Set(buildNames)], ["v9", new Set(blockNames)],
-    ["v10", new Set(positionNames)],
+    ["v10", new Set(positionNames)], ["v11", new Set(directNames)],
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -265,7 +269,8 @@ function describe(values, fields, extended) {
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === positionNames ? positionGroups : fields === blockNames ? blockGroups :
+    const definitions = fields === directNames ? directGroups : fields === positionNames ? positionGroups :
+        fields === blockNames ? blockGroups :
         fields === buildNames ? buildGroups :
         fields === detailNames ? completeGroups :
         fields === submissionNames ? submissionGroups : fields === routeNames ? routedGroups :
@@ -286,7 +291,8 @@ function describe(values, fields, extended) {
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
     if (!extended) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    const hasBlocks = fields === blockNames || fields === positionNames;
+    const hasPositions = fields === positionNames || fields === directNames;
+    const hasBlocks = fields === blockNames || hasPositions;
     const hasBuilds = fields === buildNames || hasBlocks;
     const hasDetails = fields === detailNames || hasBuilds;
     const hasSubmissions = fields === submissionNames || hasDetails;
@@ -414,11 +420,18 @@ function describe(values, fields, extended) {
             blocks: counts.TRI_BLOCKS, edges: counts.TRI_EDGES,
         };
     }
-    if (fields === positionNames) {
+    if (hasPositions) {
         report.positionReads = {
             adjacent: counts.POS_ADJACENT, striped: counts.POS_STRIPED, refused: counts.POS_REFUSED,
             original: counts.POS_ORIGINAL, inputs: counts.POS_INPUTS, reused: counts.POS_REUSED,
             pairs: counts.POS_PAIRS, wide: counts.POS_WIDE,
+        };
+    }
+    if (fields === directNames) {
+        report.directSlabs = {
+            index: counts.DS_INDEX, join: counts.DS_JOIN, hint: counts.DS_HINT, compact: counts.DS_COMPACT,
+            small: counts.DS_SMALL, disabled: counts.DS_DISABLED, failed: counts.DS_FAILED,
+            original: counts.DS_ORIGINAL, joined: counts.DS_JOINED, cached: counts.DS_CACHED, new: counts.DS_NEW,
         };
     }
     return report;
@@ -552,7 +565,8 @@ export function reader() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
             const extended = version !== "v1";
-            const fields = version === "v10" ? positionNames : version === "v9" ? blockNames :
+            const fields = version === "v11" ? directNames : version === "v10" ? positionNames :
+                version === "v9" ? blockNames :
                 version === "v8" ? buildNames :
                 version === "v7" ? detailNames :
                 version === "v6" ? submissionNames : version === "v5" ? routeNames :

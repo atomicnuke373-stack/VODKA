@@ -310,6 +310,9 @@ const nodeSuites = [
         "v10 separates position reuse, original calls, paired work and compile fallback",
         "v10 subtracts position work without dropping earlier evidence or combining shaders",
         "v10 requires a complete single schema with monotone unsigned counts and no check failure",
+        "v11 distinguishes direct slice placement from disabled support and fresh slabs",
+        "v11 reports deltas for joined and cached slices and retains earlier program evidence",
+        "v11 rejects incompatible samples and incomplete or decreasing allocator evidence",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -1037,6 +1040,51 @@ function suite(title, pkg, feature, expected, marker = "") {
     };
 }
 
+const directBase = [
+    ...names("directslab::tests", [
+        "alignment_satisfies_all_d3d12_view_and_footprint_requirements",
+        "slice_len_rounds_up_and_rejects_oversized_buffers",
+        "free_runs_coalesce_left_right_and_both_neighbors",
+        "packing_stops_before_the_unaligned_tail",
+        "readback_and_large_copies_do_not_take_a_slice",
+        "slab_ranges_reuse_only_fence_retired_slices_and_detect_empty",
+        "zeroing_a_reused_slice_preserves_its_neighbors",
+        "default_policy_requires_low_dedicated_vram_with_an_explicit_override",
+        "pick_fullest_slab_requires_one_contiguous_fit_and_breaks_ties_by_id",
+        "may_grow_slab_enforces_backing_cap_and_live_limits",
+        "concurrent_growth_reserves_the_last_slot_only_once_and_returns_it_on_drop",
+    ]),
+];
+const directIndexed = [
+    ...directBase,
+    ...names("directslab::tests", [
+        "direct_run_index_preserves_equal_extents_and_merged_neighbors",
+        "direct_run_index_preserves_first_fit_after_fragmented_retirement",
+        "direct_run_index_preserves_fullness_then_id_tie_breaks",
+        "direct_run_index_does_not_merge_separate_small_gaps",
+    ]),
+    ...names("directslab::ranked::tests", [
+        "rank_and_audit_are_separate_and_keep_the_old_gate",
+        "two_slab_placements_keep_ascending_order",
+        "masks_are_unsigned_and_preserve_missing_index_fallback",
+        "exact_requires_a_contiguous_fit_and_keeps_the_lowest_id",
+        "tail_eligibility_does_not_bypass_an_earlier_hole_or_zeroing",
+        "delayed_reuse_matches_unindexed_placement_over_all_sizes",
+    ]),
+];
+const directTrial = [
+    ...directIndexed,
+    ...names("directslab::fit::tests", [
+        "placement_is_explicit_and_preserves_the_older_index",
+        "combined_fit_accepts_only_an_adjacent_complete_retirement",
+        "cached_runs_follow_both_neighbours_and_recover_the_only_survivor",
+        "cached_position_is_revalidated_against_address_and_size",
+        "priority_is_bounded_and_keeps_id_order_and_minimum_requests",
+        "fragment_search_matches_physical_occupancy_until_delayed_reuse",
+        "reclaimed_and_fresh_parts_are_fully_zeroed_without_touching_neighbours",
+    ]),
+];
+
 export function plan() {
     const steps = nodeSuites.map(([name, expected]) => ({
         title: name, tool: "node", kind: "node", expected: [...expected],
@@ -1165,6 +1213,10 @@ export function plan() {
         suite("Scratch spans continuation", gpu, "continuation", scratchBase),
         suite("Scratch spans", gpu, "compiler-trials", scratchTests),
         suite("Scratch span diagnostics", gpu, "compiler-trials,diagnostics", scratchTests),
+        suite("Direct slab controls", gpu, "", directBase),
+        suite("Direct slab continuation", gpu, "continuation", directIndexed),
+        suite("Direct slab fits", gpu, "compiler-trials", directTrial),
+        suite("Direct slab fit diagnostics", gpu, "compiler-trials,diagnostics", directTrial),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

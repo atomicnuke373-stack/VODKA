@@ -63,6 +63,8 @@ pub(crate) enum PoolKind {
 struct FitIndex {
     mask: u32,
     counts: [u16; 32],
+    #[cfg(not(feature = "continuation"))]
+    hints: Option<fit::Hints>,
 }
 
 #[cfg(feature = "compiler-trials")]
@@ -73,14 +75,22 @@ impl FitIndex {
         (len.min(MAX_SLICE) / ALIGN - 1) as usize
     }
 
-    fn add(&mut self, len: u64) {
+    fn add(&mut self, _at: u64, len: u64) {
         let k = Self::slot(len);
+        #[cfg(not(feature = "continuation"))]
+        if let Some(hints) = &mut self.hints {
+            hints.add(k, _at);
+        }
         self.counts[k] += 1;
         self.mask |= 1u32 << k;
     }
 
-    fn remove(&mut self, len: u64) {
+    fn remove(&mut self, _at: u64, len: u64) {
         let k = Self::slot(len);
+        #[cfg(not(feature = "continuation"))]
+        if let Some(hints) = &mut self.hints {
+            hints.remove(k, _at);
+        }
         self.counts[k] -= 1;
         if self.counts[k] == 0 {
             self.mask &= !(1u32 << k);
@@ -133,6 +143,8 @@ fn indexed_trial() -> ranked::Mode {
 
 #[cfg(feature = "compiler-trials")]
 mod ranked;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod fit;
 #[cfg(feature = "compiler-trials")]
 static INDEXED_TRIAL: OnceLock<ranked::Mode> = OnceLock::new();
 
@@ -204,12 +216,24 @@ impl FreeRuns {
         if let Some(index) = &self.index && len <= MAX_SLICE && !index.fits(len) {
             return None;
         }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if let Some((at, span_len)) = fit::preferred(self, len) {
+            self.consume(at, span_len, len);
+            return Some(at);
+        }
         let (&at, &span_len) = self.spans.iter().find(|&(_, &n)| n >= len)?;
+        self.consume(at, span_len, len);
+        Some(at)
+    }
+
+    // The caller holds the pool lock and found this extent in spans.
+    fn consume(&mut self, at: u64, span_len: u64, len: u64) {
+        debug_assert!(span_len >= len && self.spans.get(&at) == Some(&span_len));
         #[cfg(feature = "compiler-trials")]
         if let Some(index) = &mut self.index {
-            index.remove(span_len);
+            index.remove(at, span_len);
             if span_len > len {
-                index.add(span_len - len);
+                index.add(at + len, span_len - len);
             }
         }
         self.spans.remove(&at);
@@ -217,7 +241,6 @@ impl FreeRuns {
             self.spans.insert(at + len, span_len - len);
         }
         self.bytes -= len;
-        Some(at)
     }
 
     fn give(&mut self, mut at: u64, mut len: u64) {
@@ -228,7 +251,7 @@ impl FreeRuns {
             self.spans.remove(&prev_at);
             #[cfg(feature = "compiler-trials")]
             if let Some(index) = &mut self.index {
-                index.remove(prev_len);
+                index.remove(prev_at, prev_len);
             }
             at = prev_at;
             len += prev_len;
@@ -237,14 +260,14 @@ impl FreeRuns {
             self.spans.remove(&(at + len));
             #[cfg(feature = "compiler-trials")]
             if let Some(index) = &mut self.index {
-                index.remove(next_len);
+                index.remove(at + len, next_len);
             }
             len += next_len;
         }
         self.spans.insert(at, len);
         #[cfg(feature = "compiler-trials")]
         if let Some(index) = &mut self.index {
-            index.add(len);
+            index.add(at, len);
         }
         self.bytes += added;
     }
@@ -397,7 +420,11 @@ impl SlabPool {
 
     fn place(id: u64, slab: &mut Slab, alloc_len: u64) -> Option<Hit> {
         let (offset, needs_zero) = slab.ranges.take(alloc_len)?;
-        Some((id, offset, slab.buffer.clone(), slab.data, slab.gpu + offset, needs_zero))
+        Some(Self::hit(id, slab, offset, needs_zero))
+    }
+
+    fn hit(id: u64, slab: &Slab, offset: u64, needs_zero: bool) -> Hit {
+        (id, offset, slab.buffer.clone(), slab.data, slab.gpu + offset, needs_zero)
     }
 }
 
@@ -529,6 +556,8 @@ pub(crate) fn alloc(kind: PoolKind, len: u64, readback: bool) -> Option<DirectAl
         ELIGIBLE.fetch_add(1, Relaxed);
     }
     if !enabled(host) {
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        crate::trial_counts::DS_DISABLED.add(1);
         #[cfg(feature = "compiler-trials")]
         if record {
             DISABLED.fetch_add(1, Relaxed);
@@ -536,6 +565,10 @@ pub(crate) fn alloc(kind: PoolKind, len: u64, readback: bool) -> Option<DirectAl
         return None;
     }
     let result = alloc_slice(host, kind, alloc_len);
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    if result.is_none() {
+        crate::trial_counts::DS_FAILED.add(1);
+    }
     #[cfg(feature = "compiler-trials")]
     if record {
         if result.is_some() {
@@ -555,14 +588,30 @@ fn eligible_slice(len: u64, readback: bool) -> Option<u64> {
 fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Option<DirectAlloc> {
     #[cfg(feature = "compiler-trials")]
     let trial = indexed_trial();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let placement = fit::mode(trial);
     let try_take = |pool: &mut SlabPool, _recheck: bool| {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if placement != fit::Mode::Off {
+            let hit = fit::take(&mut pool.slabs, alloc_len, placement);
+            #[cfg(feature = "diagnostics")]
+            if hit.is_some() {
+                fit::placed(placement);
+            }
+            return hit;
+        }
         #[cfg(feature = "compiler-trials")]
         match trial {
             ranked::Mode::Rank => return ranked::take(&mut pool.slabs, alloc_len),
             ranked::Mode::Audit => return ranked::audit(&mut pool.slabs, alloc_len, kind, _recheck),
             _ => {}
         }
-        pool.try_take(alloc_len)
+        let hit = pool.try_take(alloc_len);
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        if hit.is_some() {
+            fit::placed(placement);
+        }
+        hit
     };
     let finished = crate::host::finished();
     let mut dropped = Vec::new();
@@ -607,13 +656,17 @@ fn alloc_slice(host: &crate::host::Host, kind: PoolKind, alloc_len: u64) -> Opti
                         gpu: base_gpu,
                         ranges: SlabRanges {
                             bump: alloc_len,
-                            #[cfg(feature = "compiler-trials")]
+                            #[cfg(all(feature = "compiler-trials", feature = "continuation"))]
                             free: FreeRuns::indexed(trial != ranked::Mode::Off),
+                            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                            free: fit::empty(trial, placement),
                             live: 1,
                             ..SlabRanges::default()
                         },
                     },
                 );
+                #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                crate::trial_counts::DS_NEW.add(1);
                 (slab_id, 0, ret_buf, data, base_gpu, false)
             }
         }

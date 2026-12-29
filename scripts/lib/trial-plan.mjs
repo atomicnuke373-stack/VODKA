@@ -5,6 +5,7 @@ const settings = new Map([
     ["LARP_COPY_SLAB_RETURN", ["tracked", "hint", "cached"]],
     ["LARP_COPY_SLAB_SEARCH", ["bound", "rank", "rescue", "join"]],
     ["LARP_COPY_SLAB_BATCH", ["native"]],
+    ["LARP_DIRECT_SLAB_FIT", ["compact", "index", "join", "hint", "small"]],
     ["LARP_TIGHT_HASH_BUFFERS", ["1"]],
     ["LARP_PIPELINE_BLOB_READ", ["borrow", "reuse", "striped", "combined"]],
     ["LARP_SPLIT_COMMANDS", ["combined", "short", "prefix"]],
@@ -39,7 +40,10 @@ const scatter = "LARP_HEAP_SCATTER_GROUP";
 const bins = "LARP_COPY_SLAB_BINS";
 const control = "LARP_HEAP_SCATTER";
 const logs = "LARP_LOG_TRIAL_COUNTS";
-const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS"];
+const placement = "LARP_DIRECT_SLAB_FIT";
+const direct = "LARP_FED_DIRECT";
+const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS",
+    "VODKA_TEST_SLAB_INDEX", "VODKA_TEST_NATIVE_BANDS"];
 
 // A protected scan is required by merge_ranges::mode. Compare slots
 // against fenced so both process the same merged results.
@@ -47,7 +51,8 @@ function alternatives(key) {
     const values = settings.get(key).slice(1);
     return key === "LARP_SNAPSHOT_SCAN" ? values : ["omit", ...values];
 }
-const sets = ["control", "combined", "scatter-control", "scatter-combined"];
+const sets = ["control", "combined", "scatter-control", "scatter-combined",
+    "direct-control", "direct-combined", "direct-scatter-control", "direct-scatter-combined"];
 
 // Values come only from the table. No user-supplied environment string,
 // shell command, installation, local path or ambient override is copied.
@@ -56,11 +61,13 @@ export function trialPlan(name) {
     const [base, key, value, ...rest] = name.split("/");
     if (!sets.includes(base) || rest.length) throw new PlanError("Unknown comparison.");
     const grouped = base.endsWith("combined");
-    const useScatter = base.startsWith("scatter-");
+    const useScatter = base.includes("scatter-");
+    const useDirect = base.startsWith("direct-");
     const flags = new Map();
     if (grouped) {
         for (const [flag, values] of settings) {
-            if (flag !== scatter || useScatter) flags.set(flag, values[0]);
+            if ((flag === scatter && !useScatter) || (flag === placement && !useDirect)) continue;
+            flags.set(flag, values[0]);
         }
     }
     if (key !== undefined) {
@@ -71,11 +78,11 @@ export function trialPlan(name) {
     }
     const timing = { LARP_NO_MODS: "1", LARP_RT: "hardware" };
     if (useScatter) timing[control] = "1";
+    if (useDirect) timing[direct] = "1";
     Object.assign(timing, Object.fromEntries(flags));
-    const absent = [...settings.keys(), control, bins, ...legacy].filter(k => !(k in timing));
+    const absent = [...settings.keys(), control, direct, bins, ...legacy].filter(k => !(k in timing));
     // Leave the existing worker, cache and codec settings identical.
-    const matched = key !== undefined ? base :
-        grouped ? (useScatter ? "scatter-control" : "control") : base;
+    const matched = key === undefined && grouped ? base.replace(/combined$/, "control") : base;
     const choices = grouped && key === undefined ? Object.fromEntries(
         [...flags.keys()].map(k => [k, alternatives(k)])
     ) : {};
@@ -97,7 +104,7 @@ export function comparisons() {
     });
 }
 
-// Distinguish an experiment family from the specific program that ran.
+// Distinguish an experiment family from the specific shader or allocator that ran.
 // A tight linear copy is shared between quads and tiles. It cannot prove
 // an indexed dispatch used either path.
 const programs = new Map([
@@ -108,6 +115,7 @@ const programs = new Map([
         pivot: "RT_LOOKUP_PIVOT", pivot_pair: "RT_LOOKUP_PIVOT_PAIR",
     }],
     ["LARP_RT_POSITION_READS", { adjacent: "POS_ADJACENT", striped: "POS_STRIPED" }],
+    [placement, { index: "DS_INDEX", join: "DS_JOIN", hint: "DS_HINT", compact: "DS_COMPACT", small: "DS_SMALL" }],
 ]);
 
 function observations(plan, report) {
@@ -152,8 +160,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v10" || report.phase !== "play") {
-        throw new PlanError("Use a v10 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v11" || report.phase !== "play") {
+        throw new PlanError("Use a v11 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

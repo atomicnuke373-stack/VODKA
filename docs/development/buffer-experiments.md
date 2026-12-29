@@ -105,6 +105,37 @@ A request for 1 MiB can fail in a 4 MiB heap containing 3 MiB of live data, a re
 
 Keep copy slabs and slot reuse enabled. The legacy and shared paths bypass this experiment. A join first obtains a working clear source outside the lock, then repeats the search. If that fails, virgin space stays available. The clear source, final COM reference, submission retirement, pool separation and live byte limits all remain required. A failed clear or creation cannot publish a partly initialized resource.
 
+## Reusing CPU-visible video memory
+
+The small-buffer pools can contain a free range released after a fence completed immediately before the untouched end of a slab. For example, with twelve returned units and thirty untouched units, a request for thirty-two fits at the start of the returned range. Searching them separately can miss it. A unit is 1536 bytes. A slab holds 2730 whole units. The last 1024 bytes remain unavailable.
+
+Use native Windows with [GPU upload heap support](https://microsoft.github.io/DirectX-Specs/d3d/D3D12GPUUploadHeaps.html). In an isolated `compiler-trials` run, set `LARP_FED_DIRECT=1`, `LARP_NO_MODS=1` and `LARP_RT=hardware` for both arms. Leave all joint, legacy slab index and band trials unset. Keep the same alias and object settings. Respect a disabled pool and exclude unsupported devices from the comparison. Never force a placement that the original resource and readback checks reject.
+
+| `LARP_DIRECT_SLAB_FIT` | Selection |
+| --- | --- |
+| Unset | Ordinary allocation |
+| `index` | Repeat the ranked size index used by the continuation path |
+| `join` | Include the contiguous end of the slab when neither region is sufficient by itself |
+| `hint` | Choose the smallest adequate size class inside the original ranked slab |
+| `compact` | Combine joining with the size hints |
+| `small` | Additionally prefer an exact free run across slabs above the minimum and up to half the maximum request |
+
+For hints, a size class remembers its latest returned address and can recover the last remaining member. Recheck every address and length in the original map. A missing hint falls back to an address search within the same class. The final class includes all runs of at least 48 KiB. Keep the first available span for minimum requests to avoid searching for a better fit among many equal small buffers. Break ties between equally full slabs by id.
+
+The join consumes a whole unused range that ends exactly at the first untouched byte. Only bytes returned after release of their leases and completion of the GPU fence are eligible. Any gap blocks a join. All returned bytes and newly combined bytes pass through the same full zeroing and write-combined memory fence. Unchanged [fence retirement](https://learn.microsoft.com/en-us/windows/win32/direct3d12/fence-based-resource-management) and descriptor leases protect the prior owner. Both GPU upload pools keep their separate resources, original allocation caps and growth checks. No translated shader, cache identity or player default changes.
+
+Use `direct-combined/LARP_DIRECT_SLAB_FIT/index` for a matched indexed reference. Compare the four other choices, including the initial combined setting, on the same work. Check whether a reduction in address scans comes with more failed requests, extra zeros or a higher memory peak. Include small uniform buffers, streaming bursts, delayed retirement and sustained budget pressure. The tested pool can fill up while the adapter still has free memory. Report fallback allocations, VRAM and frame tails separately. A join count cannot establish how many 4 MiB slabs were avoided.
+
+### Check a real joined allocation
+
+Use a fresh hardware test process with the common trial variables above and `LARP_DIRECT_SLAB_FIT=compact`. Run alone on an adapter that supports GPU upload heaps. The stock GPU tests for retirement and descriptor leases must also pass with these settings.
+
+```powershell
+cargo test --locked --jobs 2 -p larp-gpu --lib --features compiler-trials -- --exact --ignored --no-capture --test-threads=1 directslab::fit::gpu_checks_the_joined_slice_and_its_neighbour
+```
+
+Require one passed test and `GPU_UPLOAD compact placement verified on 32 units with a live neighbour`. This uses a private resource and readback. Check both adapter families independently. The off-device CPU and WARP selection does not count this test.
+
 ## Checks
 
 Run `cargo test --locked -p larp-gpu --lib ownedslab::tests` and repeat with `--features continuation`. Check the test counts. The new CPU tests include both heap sizes, both producers, a missing or failed zero source, competing allocation during initialization, eligibility, split and coalesced runs, tie order, growth denial, creation failure and a competing return.
