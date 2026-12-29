@@ -157,6 +157,20 @@ Each of the 16 buckets holds two complete addresses. Low address bits alone give
 
 Run `cargo test --locked -p larp-gpu --lib --features compiler-trials draw::pipeline_holds::tests`. Repeat ordinary recording and reset coverage with the control and continuation builds. Compare CPU recording time on short lists, all-new pipelines and alternating materials. In a separate trace check identical bind counts, names, order and first-bind waits. The hint can miss on long cycles and costs a probe when active. Never attribute a reduction in bookkeeping to faster driver calls. Compare both admission policies. If the combined trial regresses, test paired and roots separately under the same conditions. Check the cost of the extra comparisons and storage on lists with little reuse before changing the trial.
 
+## First use of unrelated pipelines
+
+The first `SetPipelineState` on a host object needs protection against simultaneous use by different workers. The normal 64 locks also make unrelated objects wait when their addresses select the same lock. This trial subdivides each of the 64 original buckets into 64 smaller buckets. A second address calculation retains bit 3 and uses a different multiplier. The table has 4,096 mutexes per process in the trial build. It needs no per-object allocation. Two addresses that previously landed in different buckets still use different locks.
+
+Use `LARP_PSO_BIND_HANDOFF=wide` only with the native Windows `compiler-trials` build, hardware RT and mods disabled. Disable other joint trial modes. Leave the first-bind lock enabled. Compare with `1` for the same publication policy on 64 locks and `0` for the original queue policy. Keep the override present between arms and use a fresh process each time. These choices have the same warm manifest identity. An ordinary launch without the override is a separate reference. Keep startup preparation fixed across the comparison.
+
+Every call still reaches the driver. All call sites, variants and startup workers use the same table selection for the process. A waiter may release its lock early only after an acquire load sees the release from its own object's completed first bind. A collision and a failed first call leave the other object's first-use requirement intact. Later calls still use the existing single-load shortcut.
+
+### Collision checks
+
+The first attempt took twelve high bits from the existing address mix. That left 13,219 unrelated first uses behind a busy lock in a synthetic case with closely spaced addresses. With the second address calculation that count was zero for the same inputs. In a different mixed case the original 64 locks gave 23,020 such waits, twelve high bits gave 120 and the revised table gave 48. This model used 12,288 simultaneous bursts and 225,112 requested binds for the mixed case. Only 1,763 of those bursts finished earlier in the model. An intentionally repetitive stride case still gave 12,011 collisions on the revised table. The model assumes fixed service times, ignores operating system scheduling and does not measure driver or frame time.
+
+Run the [focused checks](check-experiments.md) and compare cold and warm runs with [the slow bind procedure](continuation-map.md). Keep trace collection separate from scoring. Check device removal, crashes, nonmatching draws and unexpected memory growth on each adapter. A reduction in unrelated waits cannot improve a scene dominated by repeated calls to already bound objects. No shader, cache file, drawing order or quality setting changes in this experiment.
+
 ## Ray-tracing preparation inputs
 
 This trial compares the last **issued** compute inputs with the next dispatch in one pass. It never advances the saved values on a decode hit. The index decoder, position decoder, instance pass and triangle copies each start from fresh bindings. A zero source is always written. Compare all 64 source bits. Keep every output address, table switch, barrier, dispatch, geometry and shader unchanged.

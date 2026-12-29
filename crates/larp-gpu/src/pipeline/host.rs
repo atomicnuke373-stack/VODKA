@@ -1032,6 +1032,9 @@ impl BindTrace {
     }
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod first_stripes;
+
 /// Serializes the first `SetPipelineState` of each host PSO across threads
 /// (#2624, #911).
 ///
@@ -1076,6 +1079,23 @@ fn first_bind_stripe(key: usize) -> usize {
     (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
 }
 
+// Resolve the same lock in workers and in tests, including a process
+// that explicitly selected the wider trial before its first cold bind.
+fn first_bind_turn(key: usize) -> (&'static Mutex<()>, bool) {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    {
+        first_stripes::turn(key)
+    }
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    {
+        static HANDOFF: OnceLock<bool> = OnceLock::new();
+        let handoff = *HANDOFF.get_or_init(|| {
+            std::env::var("LARP_PSO_BIND_HANDOFF").ok().as_deref() == Some("1")
+        });
+        (&FIRST_BIND_LOCKS[first_bind_stripe(key)], handoff)
+    }
+}
+
 impl FirstBind {
     /// Runs `bind` for the object at `key`: under its stripe's lock until a
     /// first bind of it has returned, then without any lock.
@@ -1102,18 +1122,12 @@ impl FirstBind {
     #[cold]
     #[inline(never)]
     fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        // Read the policy only on this cold path, before taking a shared lock.
-        static HANDOFF: OnceLock<bool> = OnceLock::new();
-        let handoff = *HANDOFF.get_or_init(|| {
-            std::env::var("LARP_PSO_BIND_HANDOFF").ok().as_deref() == Some("1")
-        });
+        let (lock, handoff) = first_bind_turn(key);
         // `SetPipelineState` returns nothing and does not call back into the
         // layer, so a poisoned stripe guards nothing broken.
         #[cfg(feature = "compiler-trials")]
         let stripe = crate::list::TranslationSection::Stripe.begin();
-        let held = FIRST_BIND_LOCKS[first_bind_stripe(key)]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let held = lock.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "compiler-trials")]
         drop(stripe);
         self.after_lock(held, handoff, bind)
@@ -4026,7 +4040,7 @@ pub(super) mod tests {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use std::sync::mpsc::channel;
         let key = 0x7ff0_1234_5670;
-        let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
+        let stripe = first_bind_turn(key).0;
         let (first, finished) = (&FirstBind::default(), &AtomicBool::new(false));
         std::thread::scope(|scope| {
             let (entered, is_in) = channel();
@@ -4111,7 +4125,7 @@ pub(super) mod tests {
     fn a_first_bind_with_the_lock_turned_off_takes_none() {
         let key = 0x7ff0_1234_5670;
         let first = FirstBind::default();
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let _held = first_bind_turn(key).0.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(first.run_if(|| false, key, || 7), 7);
         assert!(!first.done(), "nothing is noted of it");
     }

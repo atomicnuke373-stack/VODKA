@@ -100,6 +100,34 @@ const joint = [
     ]),
 ];
 
+const firstUse = [
+    ...names("pipeline::host::tests", [
+        "first_bind_lock_is_on_unless_turned_off",
+        "first_bind_stripes_spread_aligned_addresses",
+        "first_binds_of_one_pso_never_overlap_and_later_binds_skip_the_lock",
+        "queued_binds_can_release_the_stripe_only_after_their_own_first_call",
+        "a_first_bind_with_the_lock_turned_off_takes_none",
+        "pso_bind_trace_requires_a_positive_microsecond_threshold",
+        "pso_bind_trace_distinguishes_first_overlap_and_repeat_per_object",
+    ]),
+    ...names("pipeline::make::prebind::tests", [
+        "full_warmup_and_disabled_modes_keep_their_meaning",
+        "selected_prebind_uses_exact_blob_names_and_rejects_bad_lists",
+        "selected_prebind_is_bounded_even_with_duplicate_host_objects",
+        "setup_failure_cancelled_bind_and_failed_close_have_distinct_counts",
+    ]),
+    "pipeline::manifest::tests::handoff_keeps_override_presence_separate_but_reuses_the_control",
+];
+
+const firstUseTrial = [
+    ...firstUse,
+    ...names("pipeline::host::first_stripes::tests", [
+        "explicit_wide_only_and_ordinary_control_identity",
+        "subdividing_never_combines_previously_independent_addresses",
+        "collision_and_same_object_wait_for_publication",
+    ]),
+];
+
 const trials = [
     "host::indirect_arguments_never_cross_a_list_scratch_chunk",
     ...names("rt::decode_dispatch::tests", [
@@ -340,6 +368,9 @@ export function plan() {
         suite("Indirect control", gpu, "continuation", clampBase),
         suite("Single argument", gpu, "compiler-trials", clampTrial),
         suite("Single argument diagnostics", gpu, "compiler-trials,diagnostics", clampTrial),
+        suite("First use control", gpu, "continuation", firstUse),
+        suite("First use", gpu, "compiler-trials", firstUseTrial),
+        suite("First use diagnostics", gpu, "compiler-trials,diagnostics", firstUseTrial),
         suite("Clamp readback", gpu, "compiler-trials", [clampReadback], clampMarker),
         suite("Clamp diagnostic readback", gpu, "compiler-trials,diagnostics", [clampReadback], clampMarker),
         suite("Split commands", gpu, "compiler-trials", [splitReadback], splitMarker),

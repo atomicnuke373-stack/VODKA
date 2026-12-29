@@ -23,11 +23,12 @@ The first command only prints the plan and works on other platforms. The second 
 | Combined development build | 94 GPU library tests |
 | Trial counters | 4 diagnostic tests for opt-in behavior, concurrent updates, dispatch routes and log layout |
 | Ray-tracing sizes | 9 control tests, 16 trial tests and 19 diagnostic tests on the same cache and fallback paths |
+| Pipeline first use | 12 continuation controls and 15 tests in each trial build |
 | Indirect arguments | 22 continuation tests, 29 trial tests and 29 trial tests with diagnostics |
 | WARP | Nine separate runs with their exact completion messages, including both builds of the clamp and split tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 354 Rust test executions including repeated controls, 35 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 396 Rust test executions including repeated controls, 35 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -89,7 +90,7 @@ A negative `callsAvoided` means extra recorded calls. Check six-part late fallba
 
 Build one private `compiler-trials` binary without `continuation` and record its digest. Use exactly this binary for both arms with isolated saves and settings. Start each arm in a fresh process on the same adapter. For both arms use hardware RT, all original shadows and graphics, native 3440 × 1440, no mods, no upscaling and no frame generation. Verify the internal render resolution and output mode. Use `LARP_RT=hardware` and `LARP_NO_MODS=1` in both arms. Leave joint, packing, tracing, counter collection and observation switches unset.
 
-For the control, leave every switch below unset. For the first combined comparison use all fifteen values. These values define an unscored starting configuration.
+For the control, leave every switch below unset. For the first combined comparison use all fifteen values. These values define an unscored starting configuration. For a second comparison keep the fifteen values fixed and vary the existing [first-use handoff](frame-experiments.md#first-use-of-unrelated-pipelines) from `1` to `wide`. Retain the winning combination only after the complete comparison with its matched control. Never disable the first-use lock.
 
 | Switch | Combined value | Compare if this factor regresses |
 | --- | --- | --- |
