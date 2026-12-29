@@ -216,16 +216,16 @@ fn source(scalar: bool) -> String {
     }
 }
 
-fn writer(device: &ID3D12Device) -> Option<&'static Clamp> {
-    static WRITER: OnceLock<Option<Clamp>> = OnceLock::new();
+fn writer(device: &ID3D12Device) -> Option<&'static (Clamp, bool)> {
+    static WRITER: OnceLock<Option<(Clamp, bool)>> = OnceLock::new();
     WRITER.get_or_init(|| {
         let scalar = single::supports_split(clamp()?);
         if let Ok(pass) = make_from(device, &source(scalar)) {
-            return Some(pass);
+            return Some((pass, scalar));
         }
         if scalar && let Ok(pass) = make_from(device, &source(false)) {
             tracing::warn!("Using the group shader for packed dispatches");
-            return Some(pass);
+            return Some((pass, false));
         }
         tracing::warn!("Packed argument writer unavailable, keeping the ordinary split");
         None
@@ -299,7 +299,7 @@ impl Batch<'_> {
                 }
                 list.SetComputeRoot32BitConstants(param, width, image.as_ptr().cast(), 0);
                 #[cfg(feature = "diagnostics")]
-                crate::trial_counts::SPLIT_GROUPED.add(1);
+                crate::trial_counts::split(self.parts, true);
             } else {
                 // No fast command was issued. The first four rows of five
                 // or three of six are ready to use. For six, word 17
@@ -326,7 +326,7 @@ impl Batch<'_> {
                 }
                 list.SetComputeRoot32BitConstant(param, 0, index);
                 #[cfg(feature = "diagnostics")]
-                crate::trial_counts::SPLIT_LATE.add(1);
+                crate::trial_counts::split(self.parts, false);
             }
         }
     }
@@ -360,7 +360,7 @@ pub(crate) fn bound(
     let device = &host()?.device;
     let command = signature(device, &p.root, location)?;
     let full = if parts > SHORT { Some(prefix_table()?) } else { None };
-    let pass = writer(device)?;
+    let (pass, _scalar) = writer(device)?;
     let budget = list.budget()?;
     let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
     let how = flags.0 | (parts << 8);
@@ -370,6 +370,9 @@ pub(crate) fn bound(
     #[cfg(feature = "diagnostics")]
     {
         crate::trial_counts::SPLIT_PACKED.add(1);
+        if *_scalar {
+            crate::trial_counts::SPLIT_SCALAR.add(1);
+        }
         crate::trial_counts::SPLIT_PARTS.add(u64::from(parts));
         if full.is_some() {
             crate::trial_counts::SPLIT_PREFIX.add(1);

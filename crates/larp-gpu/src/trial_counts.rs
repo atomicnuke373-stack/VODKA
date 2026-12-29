@@ -58,22 +58,42 @@ counters! {
     INFLATE_INSERT, INFLATE_SPARE, INFLATE_EMPTY,
     PAGING_ISSUED, PAGING_PROBE_HIT, PAGING_EARLY_RELEASE, PAGING_FALLBACK, PAGING_REFUSED,
     TILED_UPLOADS, TILED_ROW_FALLBACK, TILE_GROUPS_AVOIDED, TILE_PASS_FALLBACK,
+    CLAMP_CHECKED, CLAMP_ELIGIBLE, CLAMP_SINGLE, SPLIT_SCALAR,
+    SPLIT_ELIGIBLE, SPLIT_PACKED, SPLIT_PARTS, SPLIT_PREFIX,
+    SPLIT_GROUP_TWO, SPLIT_GROUP_THREE, SPLIT_GROUP_FOUR, SPLIT_GROUP_FIVE, SPLIT_GROUP_SIX,
+    SPLIT_LATE_TWO, SPLIT_LATE_THREE, SPLIT_LATE_FOUR, SPLIT_LATE_FIVE, SPLIT_LATE_SIX,
+    PREBUILD_PROJECT, PREBUILD_COPIES, PREBUILD_AVOIDED_BYTES,
+    PREBUILD_KEY_NEW, PREBUILD_KEY_REUSED,
 }
 
-// Keep the original v1 record and its offline reader compatible.
-pub(crate) static CLAMP_CHECKED: Counter = Counter(AtomicU64::new(0));
-pub(crate) static CLAMP_ELIGIBLE: Counter = Counter(AtomicU64::new(0));
-pub(crate) static CLAMP_SINGLE: Counter = Counter(AtomicU64::new(0));
+// Each issue adds to exactly one slot. Sampling several running workers
+// cannot separate an issue from its part count or its chosen route.
+#[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
+fn split_slot(parts: u32, grouped: bool) -> Option<&'static Counter> {
+    Some(match (parts, grouped) {
+        (2, true) => &SPLIT_GROUP_TWO,
+        (3, true) => &SPLIT_GROUP_THREE,
+        (4, true) => &SPLIT_GROUP_FOUR,
+        (5, true) => &SPLIT_GROUP_FIVE,
+        (6, true) => &SPLIT_GROUP_SIX,
+        (2, false) => &SPLIT_LATE_TWO,
+        (3, false) => &SPLIT_LATE_THREE,
+        (4, false) => &SPLIT_LATE_FOUR,
+        (5, false) => &SPLIT_LATE_FIVE,
+        (6, false) => &SPLIT_LATE_SIX,
+        _ => return None,
+    })
+}
 
-pub(crate) static SPLIT_ELIGIBLE: Counter = Counter(AtomicU64::new(0));
-pub(crate) static SPLIT_PACKED: Counter = Counter(AtomicU64::new(0));
-pub(crate) static SPLIT_PARTS: Counter = Counter(AtomicU64::new(0));
-pub(crate) static SPLIT_PREFIX: Counter = Counter(AtomicU64::new(0));
-pub(crate) static SPLIT_GROUPED: Counter = Counter(AtomicU64::new(0));
-pub(crate) static SPLIT_LATE: Counter = Counter(AtomicU64::new(0));
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn split(parts: u32, grouped: bool) {
+    if let Some(counter) = split_slot(parts, grouped) {
+        counter.add(1);
+    }
+}
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v1 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v2 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -85,27 +105,6 @@ fn report(phase: &str) {
     if ENABLED.load(Relaxed) {
         let sample = SERIAL.fetch_add(1, Relaxed) + 1;
         tracing::info!("{}", line(phase, sample, FIELDS));
-        let eligible = SPLIT_ELIGIBLE.0.load(Relaxed);
-        if eligible > 0 {
-            tracing::info!(
-                phase, sample, eligible,
-                packed = SPLIT_PACKED.0.load(Relaxed),
-                parts = SPLIT_PARTS.0.load(Relaxed),
-                prefix = SPLIT_PREFIX.0.load(Relaxed),
-                grouped = SPLIT_GROUPED.0.load(Relaxed),
-                late = SPLIT_LATE.0.load(Relaxed),
-                "Split dispatch selection"
-            );
-        }
-        let checked = CLAMP_CHECKED.0.load(Relaxed);
-        if checked > 0 {
-            tracing::info!(
-                phase, sample, checked,
-                eligible = CLAMP_ELIGIBLE.0.load(Relaxed),
-                single = CLAMP_SINGLE.0.load(Relaxed),
-                "Indirect argument clamp selection"
-            );
-        }
     }
 }
 
@@ -140,7 +139,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v1 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v2 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -155,9 +154,31 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v1 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v2 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
+    }
+
+    #[test]
+    fn split_counts_keep_routes_and_part_counts_together() {
+        let mut visited = std::collections::BTreeSet::new();
+        for parts in 0..=7 {
+            for group in [false, true] {
+                let Some(slot) = split_slot(parts, group) else {
+                    assert!(!(2..=6).contains(&parts));
+                    continue;
+                };
+                assert!((2..=6).contains(&parts));
+                assert!(visited.insert(std::ptr::from_ref(slot)));
+                let name = FIELDS.iter()
+                    .find_map(|&(name, item)| std::ptr::eq(slot, item).then_some(name))
+                    .expect("published route");
+                let suffix = ["TWO", "THREE", "FOUR", "FIVE", "SIX"][(parts - 2) as usize];
+                let route = if group { "GROUP" } else { "LATE" };
+                assert_eq!(name, format!("SPLIT_{route}_{suffix}"));
+            }
+        }
+        assert_eq!(visited.len(), 10);
     }
 
     #[test]
@@ -169,7 +190,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 44);
+        assert_eq!(names.len(), 67);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }

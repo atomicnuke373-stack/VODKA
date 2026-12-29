@@ -109,6 +109,11 @@ impl Totals {
     pub(super) fn record_key(&self, reused: bool) {
         self.key_loans.add(1);
         self.key_reuses.add(u64::from(reused));
+        if reused {
+            crate::trial_counts::PREBUILD_KEY_REUSED.add(1);
+        } else {
+            crate::trial_counts::PREBUILD_KEY_NEW.add(1);
+        }
     }
 
     pub(super) fn report(&self, site: &str) {
@@ -166,10 +171,14 @@ fn size(
     {
         let totals = &memo.stats[Site::Job as usize * 2].deferred;
         totals.requests.add(1);
+        crate::trial_counts::PREBUILD_PROJECT.add(1);
         if copied {
             totals.materialized.add(1);
+            crate::trial_counts::PREBUILD_COPIES.add(1);
         } else {
-            totals.avoided_bytes.add(std::mem::size_of_val(job.geometries.as_slice()) as u64);
+            let bytes = std::mem::size_of_val(job.geometries.as_slice()) as u64;
+            totals.avoided_bytes.add(bytes);
+            crate::trial_counts::PREBUILD_AVOIDED_BYTES.add(bytes);
         }
     }
     Some((info, signature))

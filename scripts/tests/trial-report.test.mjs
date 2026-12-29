@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -104,15 +104,127 @@ test("bad data cannot expose an input value through a diagnostic", () => {
     }
 });
 
+function next(n, values = {}, phase = "play") {
+    return sample(n, values, phase).replace("trials v1", "trials v2").slice(0, -2) + " " +
+        allNames.slice(names.length).map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v1 ignores only valid companion summaries for the same sample", () => {
+    const prefix = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: ";
+    const split = prefix + 'Split dispatch selection phase="play" sample=1 ' +
+        "eligible=1 packed=1 parts=6 prefix=1 grouped=1 late=0\n";
+    const clamp = prefix + "Indirect argument clamp selection phase=play sample=1 " +
+        "checked=12 eligible=7 single=3\n";
+    const old = sample(1) + sample(2);
+    const both = sample(1) + split + "unrelated\n" + clamp + sample(2) + clamp.replace("sample=1", "sample=2");
+    const expected = read(old);
+    assert.equal(expected.format, "vodka-trials-v1");
+    assert.deepEqual(read(both, 1), expected);
+    assert.deepEqual(read(sample(1) + clamp), read(sample(1)));
+    for (const text of [split + old, sample(1) + split + split, old + clamp, next(1) + split,
+        sample(1) + split.replace("INFO", "WARN"), sample(1) + clamp.replace("play", "prepare"),
+        sample(1) + split.replace("parts", "sensitive"), sample(1) + split.replace("late=0", "late=0 extra"),
+        sample(1) + clamp.replace("single=3", "single=" + (1n << 64n))]) {
+        assert.throws(() => read(text), TrialError);
+    }
+});
+
+test("reject another target or quoted record even after valid data", () => {
+    const exact = "INFO larp_gpu::trial_counts: ";
+    const actual = "2026-12-29T15:03:12.462720Z  " + exact;
+    const bare = s => s.slice(s.indexOf("INFO "));
+    const companion = exact + 'Split dispatch selection phase="play" sample=1 ' +
+        "eligible=1 packed=1 parts=2 prefix=0 grouped=1 late=0\n";
+    for (const title of ["INFO other_larp_gpu::trial_counts: ", "WARN foreign: " + exact,
+        "INFO mirror: " + exact, "ignored " + exact, actual + exact,
+        "2026-12-29T15:03:12.462720Z  WARN foreign: " + exact]) {
+        for (const log of [sample(1) + companion.replace(exact, title),
+            sample(1) + bare(sample(2, { SLAB_SEARCH: 999 })).replace(exact, title),
+            next(1) + bare(next(2, { SPLIT_GROUP_TWO: 999 })).replace(exact, title)]) {
+            assert.throws(() => read(log, 7), TrialError);
+        }
+    }
+    for (const title of [actual, exact, " " + exact]) {
+        const log = bare(next(1, { SPLIT_GROUP_THREE: 37 })).replace(exact, title);
+        assert.equal(read(log).cumulative.split.grouped, "37");
+    }
+});
+
+test("v2 separates observation and execution across all fifteen switches", () => {
+    const first = { CLAMP_CHECKED: 9, CLAMP_ELIGIBLE: 2, SPLIT_ELIGIBLE: 2 };
+    const base = read(next(1, first));
+    assert.equal(base.format, "vodka-trials-v2");
+    assert.equal(base.cumulative.unseen.length, 13);
+    assert.deepEqual(base.cumulative.observed, ["LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS"]);
+    assert.deepEqual(base.cumulative.work, []);
+    assert.deepEqual(base.cumulative.fallback, []);
+    const later = read(next(1, first) + next(2, {
+        ...first, SPLIT_SCALAR: 1, SPLIT_PACKED: 1, SPLIT_LATE_SIX: 1, PREBUILD_KEY_REUSED: 17,
+    }), 3).afterFirstSample;
+    assert.deepEqual(later.work, ["LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS", "LARP_RT_PREBUILD_MEMO"]);
+    assert.deepEqual(later.fallback, ["LARP_SPLIT_COMMANDS"]);
+    assert.deepEqual(later.observed, []);
+    assert.equal(later.split.callsAvoided, "-2");
+    const all = read(next(1, Object.fromEntries(allNames.map(k => [k, 1])))).cumulative;
+    assert.equal(all.work.length, 15);
+    assert.equal(new Set(all.work).size, 15);
+    assert.deepEqual(all.unseen, []);
+});
+
+test("each split issue contributes one complete route to call totals", () => {
+    for (const [i, key] of ["TWO", "THREE", "FOUR", "FIVE", "SIX"].entries()) {
+        for (const hit of [false, true]) {
+            const name = "SPLIT_" + (hit ? "GROUP_" : "LATE_") + key;
+            const commands = hit ? [1, 1, 1, 2, 2] : [2, 3, 4, 5, 8];
+            const writes = hit ? [1, 1, 1, 2, 2] : [3, 4, 5, 6, 7];
+            const before = [5, 7, 9, 11, 13];
+            const saved = hit ? [3, 5, 7, 7, 9] : [0, 0, 0, 0, -2];
+            const compare = (row, n) => {
+                assert.deepEqual(row.split, {
+                    grouped: String(hit ? n : 0), fallback: String(hit ? 0 : n),
+                    originalCalls: String(n * BigInt(before[i])),
+                    indirectCalls: String(n * BigInt(commands[i])), rootWrites: String(n * BigInt(writes[i])),
+                    callsAvoided: String(n * BigInt(saved[i])),
+                });
+            };
+            const max = (1n << 64n) - 1n;
+            const r = read(next(1, { [name]: max - 17n }) + next(2, { [name]: max }));
+            compare(r.cumulative, max);
+            compare(r.afterFirstSample, 17n);
+        }
+    }
+    const prepared = read(next(1, { SPLIT_PACKED: 7, SPLIT_PARTS: 35, SPLIT_PREFIX: 7 })).cumulative;
+    assert.equal(prepared.split.originalCalls, "0");
+    assert.equal(prepared.split.callsAvoided, "0");
+});
+
+test("v2 rejects missing fields and mixed or reset runs", () => {
+    assert.equal(allNames.length, 67);
+    assert.equal(new Set(allNames).size, 67);
+    assert.deepEqual(allNames.slice(0, names.length), names);
+    for (const bad of [next(1) + sample(2), sample(1) + next(2),
+        next(1) + next(2, {}, "prepare"), next(1) + next(3), next(1).replace("v2", "v3")]) {
+        assert.throws(() => read(bad), TrialError);
+    }
+    for (const name of allNames) {
+        const a = next(1);
+        const key = " " + name + "=0";
+        assert.throws(() => read(a.replace(key, "")), TrialError);
+        assert.throws(() => read(a.replace(key, " " + name + "=00")), TrialError);
+        assert.throws(() => read(a.replace(key, key + key)), TrialError);
+        assert.throws(() => read(next(1, { [name]: 2 }) + next(2, { [name]: 1 })), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual(keys.sort(), [...names].sort());
-    assert.ok(src.includes('"VODKA trials v1 phase={phase} sample={sample}"'));
+    assert.deepEqual(keys.sort(), [...allNames].sort());
+    assert.ok(src.includes('"VODKA trials v2 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v1 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v2 phase=play sample=1 ";
     const log = prefix + keys.map((k, i) => k + "=" + i).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(i));

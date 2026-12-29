@@ -198,6 +198,11 @@ const nodeSuites = [
         "reject gaps, truncation, concatenation, losses and wrong sources",
         "each field is mandatory and cannot wrap or silently reset",
         "bad data cannot expose an input value through a diagnostic",
+        "v1 ignores only valid companion summaries for the same sample",
+        "reject another target or quoted record even after valid data",
+        "v2 separates observation and execution across all fifteen switches",
+        "each split issue contributes one complete route to call totals",
+        "v2 rejects missing fields and mixed or reset runs",
         "published Rust field names and the reader agree",
     ]],
     ["experiment-checks", [
@@ -321,6 +326,7 @@ export function plan() {
         suite("Trial counters", gpu, "compiler-trials,diagnostics", names("trial_counts::tests", [
             "requires_explicit_diagnostics_and_independent_trials",
             "totals_hold_concurrent_updates_and_are_never_drained",
+            "split_counts_keep_routes_and_part_counts_together",
             "every_field_has_a_unique_stable_integer_slot",
         ])),
         suite("Prebuild control", gpu, "continuation", prebuildBase),

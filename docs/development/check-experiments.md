@@ -17,17 +17,17 @@ The first command only prints the plan and works on other platforms. The second 
 
 | Stage | Required result |
 | --- | --- |
-| Diagnostic tools | 11 pipeline tests, 7 PresentMon tests, 7 counter reader tests and 5 verification tests |
+| Diagnostic tools | 11 pipeline tests, 7 PresentMon tests, 12 counter reader tests and 5 verification tests |
 | Default | 47 GPU library tests and 8 streaming tests |
 | Continuation | 60 GPU library tests and 8 streaming tests |
 | Combined development build | 94 GPU library tests |
-| Trial counters | 3 diagnostic tests for opt-in behavior, concurrent updates and log layout |
+| Trial counters | 4 diagnostic tests for opt-in behavior, concurrent updates, dispatch routes and log layout |
 | Ray-tracing sizes | 9 control tests, 16 trial tests and 19 diagnostic tests on the same cache and fallback paths |
 | Indirect arguments | 22 continuation tests, 29 trial tests and 29 trial tests with diagnostics |
 | WARP | Nine separate runs with their exact completion messages, including both builds of the clamp and split tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 353 Rust test executions including repeated controls, 30 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 354 Rust test executions including repeated controls, 35 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -35,7 +35,7 @@ The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-contr
 
 Use a separate, unscored `compiler-trials,diagnostics` build with the same switches as the trial and `LARP_LOG_TRIAL_COUNTS=1`. Keep this variable unset for performance runs. These counters are absent from a build without diagnostics. The release policy cannot enable them. They run only in the CLI process, without any background service.
 
-Look for `VODKA trials v1` in the private log. A successful device preparation checkpoint and each periodic gameplay report emit cumulative, process-wide integer totals. Start a fresh process for each arm and keep each process log separate. Compare the latest totals in a log, never the sum of its lines. Each field is read independently. A worker can straddle two adjacent samples. A truncated log, missing sample or unfinished preparation needs another run. A zero means no observation by that checkpoint. It cannot prove a missing feature or a failure.
+Look for `VODKA trials v2` in the private log. A successful device preparation checkpoint and each periodic gameplay report emit cumulative, process-wide integer totals. Start a fresh process for each arm and keep each process log separate. Compare the latest totals in a log, never the sum of its lines. Each field is read independently. A worker can straddle two adjacent samples. A truncated log, missing sample or unfinished preparation needs another run. A zero means no observation by that checkpoint. It cannot prove a missing feature or a failure.
 
 | Path | What the counts mean |
 | --- | --- |
@@ -51,6 +51,9 @@ Look for `VODKA trials v1` in the private log. A successful device preparation c
 | Streaming | `INFLATE_INSERT`, `INFLATE_SPARE` and `INFLATE_EMPTY` count single-lookup inserts, accepted spare buffers and empty retirement locks avoided. |
 | Paging | `PAGING_ISSUED`, `PAGING_PROBE_HIT` and `PAGING_EARLY_RELEASE` count timeline enqueues, reused independent fences and references retired early. Check ordinary fallback and driver refusals separately. |
 | Texture uploads | `TILED_UPLOADS` counts recorded tiled uploads. `TILE_GROUPS_AVOIDED` compares dispatch groups with the row layout. Distinguish a row fallback within the trial from a pass that could not be created. |
+| Single-record clamps | `CLAMP_CHECKED`, `CLAMP_ELIGIBLE` and `CLAMP_SINGLE` count regular checks, eligible selections and scalar selections. Packed arguments have a separate writer. `SPLIT_SCALAR` counts only packed records using the scalar shader, including its actual compilation outcome. |
+| Split commands | `SPLIT_ELIGIBLE` includes observation. `SPLIT_PACKED`, `SPLIT_PREFIX` and `SPLIT_PARTS` count reservations written, long reservations and total requested parts. Only `SPLIT_GROUP_*` and `SPLIT_LATE_*` count issued batches. These keep each batch's size and chosen route in one field. |
+| RT prebuild sizes | `PREBUILD_PROJECT` counts jobs that used address projection. `PREBUILD_COPIES` counts a full copy on a driver query, including required validation. `PREBUILD_AVOIDED_BYTES` counts temporary descriptor bytes skipped. `PREBUILD_KEY_NEW` and `PREBUILD_KEY_REUSED` count new and reused key storage in the larger pooled cases. These measure the new modes. Use the debug memo report for ordinary size hits. |
 
 ### Read a private trial log
 
@@ -60,19 +63,27 @@ With one completed plain-text diagnostic log containing the standard INFO target
 node scripts/trial-report.mjs trial.log
 ```
 
-The reader checks all 44 unsigned counters in every record, beginning with sample one. It rejects decreases, dropped-event notices, missing sequence numbers, mixed phases and unterminated lines. It can only cover the last complete sample in the file. Confirm normal exit separately. Use a single UTF-8 log up to 512 MiB, with lines no longer than 1,048,576 characters. Keep the original log private.
+The reader checks all 67 unsigned counters in every v2 record, beginning with sample one. It also accepts a separate log from the v1 writer with 44 counters, validating and excluding its optional clamp and split summaries. Versions cannot be mixed. Earlier releases of the reader rejected those summaries as unexpected records. It rejects decreases, dropped-event notices, missing sequence numbers, mixed phases and unterminated lines. It can only cover the last complete sample in the file. Confirm normal exit separately. Use a single UTF-8 log up to 512 MiB, with lines no longer than 1,048,576 characters. Keep the original log private.
 
 - `cumulative` shows the most recent totals. `afterFirstSample` subtracts the first checkpoint to help separate initial setup from later work. It is null for a single sample.
-- `work` lists paths with observed activity. `fallback` lists paths with fallback observations, including modes that also did some work. `unseen` lists switches with neither observation. When a switch is unseen, check the requested value, feature set, adapter support and the workload.
+- `work` lists paths with observed activity. `fallback` lists paths with fallback observations, including modes that also did some work. In v2, `observed` lists paths with only checks or preparation counts and no recorded use or fallback. `unseen` lists switches with none of those observations. When a switch is unseen, check the requested value, feature set, adapter support and the workload.
 - Counts and indirect upload bytes are decimal strings to preserve 64-bit integers. The report contains no source log lines, paths, shader names or device identifiers. Check only for evidence that an arm ran. Do not deduce which modes were selected from the counters.
 
 Use these observations to choose focused follow-ups. Counts alone cannot establish saved time, peak memory, driver completion or output quality. The logging key already belongs to the runtime-only prefix. It changes no shader or cache format.
 
-The [split command experiment](frame-experiments.md#group-split-dispatches) reports `Split dispatch selection` separately. Compare eligible, packed, grouped and late-fallback counts after preparation and after gameplay. A packed writer replaces the ordinary clamp on those calls. Its work does not appear in the separate single-record selection totals.
+### Interpret split calls
 
-The [single-record clamp](frame-experiments.md#single-record-indirect-arguments) uses a separate `Indirect argument clamp selection` report when trial counts are enabled. Compare `checked`, `eligible` and `single`. With `observe` or an unavailable shader, `single` stays zero. Count selection separately from actual GPU completion.
+The [split command experiment](frame-experiments.md#group-split-dispatches) writes one route and size per issued batch. A prepared record that fails to bind contributes no issued work. The v2 `split` section counts explicit `ExecuteIndirect` and root writes. It excludes the writer, signature setup, words per write, state changes and work inside the driver.
 
-The [ray-tracing size experiment](frame-experiments.md#defer-ray-tracing-descriptor-copies) extends a separate diagnostic report. Inspect `RT prebuild descriptor copies`, `RT prebuild key storage` and `RT prebuild memo totals` at debug level. Those records are independent of the 44 fields above. The log reader will not count them.
+| Active parts | Ordinary calls | Grouped calls | Late fallback calls |
+| --- | --- | --- | --- |
+| 2 | 5 | 2 | 5 |
+| 3 | 7 | 2 | 7 |
+| 4 | 9 | 2 | 9 |
+| 5 | 11 | 4 | 11 |
+| 6 | 13 | 4 | 15 |
+
+A negative `callsAvoided` means extra recorded calls. Check six-part late fallbacks before investigating the shader. A positive result still needs matched timing and visual checks. For the [single-record clamp](frame-experiments.md#single-record-indirect-arguments) inspect both scalar counts. For [RT prebuild](frame-experiments.md#defer-ray-tracing-descriptor-copies) use the additional debug totals to distinguish sites, misses, validation and device refusals.
 
 ## Combined hardware comparison
 
