@@ -20955,6 +20955,24 @@ impl HostList {
         }
     }
 
+    /// A hint for skipping CPU staging when even the smallest group
+    /// cannot fit. Do not reserve anything until the actual miss count
+    /// is known. decoder_arguments checks the live cursor again.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pub(crate) fn decoder_argument_room(&self) -> u64 {
+        if !self.has_dirty(DIRTY_SCRATCH) {
+            return 0;
+        }
+        self.record.session().scratch(|s| {
+            let Some((chunk, size)) = s.chunks.get(s.current) else { return 0 };
+            if chunk.data == 0 {
+                return 0;
+            }
+            let Some(at) = s.used.checked_next_multiple_of(16) else { return 0 };
+            size.saturating_sub(at)
+        })
+    }
+
     /// A read-only indirect argument range held by this list. The usual
     /// trial can use only the current chunk. A failed fit must not advance
     /// to another chunk or allocate. The separate growth trial uses the

@@ -65,6 +65,12 @@ pub(super) fn begin<const N: usize>(pass: Pass) -> Option<Inputs<N>> {
     Some(Inputs { mode: configured()?, pass, last: None })
 }
 
+/// Start a WARP pass independently of environment and global settings.
+#[cfg(test)]
+pub(super) fn test_span<const N: usize>(pass: Pass) -> Inputs<N> {
+    Inputs { mode: Mode::Span, pass, last: None }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct Update {
     words: Range<usize>,

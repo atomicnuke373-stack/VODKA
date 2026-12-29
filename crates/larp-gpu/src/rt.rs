@@ -6797,7 +6797,7 @@ fn record_jobs(
             indices.extra = reuse_mode.cache(base, decoded, cursor.packed);
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        let mut index_batch = if joint_active { None } else { ready.dispatch.indices(&jobs) };
+        let mut index_batch = if joint_active { None } else { ready.dispatch.indices(l, &jobs) };
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
@@ -6853,7 +6853,7 @@ fn record_jobs(
             unsafe { batch.finish(l, &mut index_inputs) };
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        let mut position_batch = if joint_active { None } else { ready.dispatch.positions(&jobs) };
+        let mut position_batch = if joint_active { None } else { ready.dispatch.positions(l, &jobs) };
         if jobs.iter().any(|j| !j.positions.is_empty()) {
             ready.positions.bind(l);
         }

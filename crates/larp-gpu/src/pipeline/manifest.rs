@@ -1572,7 +1572,7 @@ mod tests {
                     "direct", "spill", "adaptive", "compact", "index", "groups", "both", "entries", "spares",
                     "tile", "format", "eager", "repeat", "changed", "span", "word",
                     "probe", "timeline", "split", "drain", "combined", "paired", "roots",
-                    "indices", "positions", "dense", "grow",
+                    "indices", "positions", "dense", "grow", "tail",
                 ] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));

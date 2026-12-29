@@ -189,20 +189,23 @@ Use the independent, unmodified native hardware RT build described above. Set `L
 | `positions` | Quantised positions only, at least eight actual calls |
 | `both` | Both decoders, each checked independently |
 | `dense` | Both decoders, at least 32 calls per phase |
+| `tail` | Issue a direct prefix when only the last eight or more calls fit |
 | `grow` | Same threshold as both, but allow the ordinary list scratch allocator to acquire another chunk |
 
-Only phases with up to 1,024 original requests can collect work. The recorded calls use a temporary CPU vector. Request exactly 48 argument bytes for each actual miss after checking all records. In the normal trial a batch must fit in the current list scratch chunk. A failed fit never advances that chunk. Filling it can still make a later allocation grow, so check total memory per list. Track both system memory and local memory. The growth comparison can cost a new 4 MiB chunk and should be measured separately.
+Only phases with up to 1,024 original requests can collect work. Check available list space before reserving a CPU vector, except in the growth comparison. If even the minimum group cannot fit, issue work directly. The number of requests can exceed actual calls because the decoder reuses results. Check the actual calls and the live upload cursor before recording. Reserve 48 argument bytes per grouped call. In the normal trial the entire batch must fit in the current list scratch chunk. A failed fit never advances that chunk. Filling it can still make a later allocation grow, so check total memory per list. Track both system memory and local memory. The growth comparison can cost a new 4 MiB chunk and should be measured separately.
 
 The two command signatures use the actual decoder roots. Each record carries the full 64-bit raw SRV, the full UAV, four or five constants and a three-word dispatch. The four-word case ends with one padding word. Indirect execution ends the phase because the API clears the modified roots. Input reuse on later passes begins from fresh state. The argument slice is CPU-written and held until the recording is released. A missing signature, allocation refusal, unsupported list, inconsistent group count or overlapping output keeps the whole phase direct. The direct fallback retains incremental root updates when selected. There is no partial indirect retry after submission.
 
+The first version could reserve temporary CPU storage even with no upload space. Compare `both` with `tail` to isolate the effect of using the last gap in a chunk. In the latter mode the allocator must grant the final group before the first direct call. A refusal leaves the entire phase direct. No direct calls follow the indirect group. Check for higher upload traffic and earlier growth in the next phase alongside any CPU change.
+
 ### Verify dispatch and fallback
 
-Run the combined checks and require `WARP decoder dispatch verified for 32 direct and 32 indirect outputs`. For a focused repeat use the following command.
+Run the combined checks and require `WARP decoder dispatch verified for 208 direct and 80 indirect outputs`. For a focused repeat use the following command.
 
 ```powershell
 cargo test --locked --jobs 2 -p larp-gpu --lib --features compiler-trials -- --exact --ignored --no-capture --test-threads=1 rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues
 ```
 
-The software test compares each half of a readback with a CPU reference on direct and compute queues. Inspect all padding and guard bytes. A separate test checks the compact cursor, including the minimum group sizes. The isolated WARP test uses a private upload buffer. Production scratch lifetime, cold costs, real queue pressure and acceleration structures require physical tests.
+The software test compares each half of a readback with a CPU reference on direct and compute queues. It checks twelve grouped commands, four direct commands followed by eight grouped commands and a late allocation refusal with all twelve commands issued directly. Direct replay uses the incremental span writer. Inspect all padding and guard bytes. A separate test checks the compact cursor, including the minimum group sizes. The isolated WARP test uses a private upload buffer. Production scratch lifetime, cold costs, real queue pressure and acceleration structures require physical tests.
 
 Confirm successful signatures and actual grouped use for both constant counts in an unscored run. Compare short and long geometry batches, frequent reuse, sparse misses, many distinct meshes and a full scratch chunk. Check direct fallback, duplicate outputs, GPU validation messages, time inside preparation, decoder GPU time and per-list memory. Verify matched geometry, shadows and reflections before attributing any change to performance. A lower count of CPU API calls alone cannot predict frame rate. No translation, shader cache, prepared description or startup database format changes are required.

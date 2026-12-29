@@ -104,6 +104,7 @@ const trials = [
     "host::indirect_arguments_never_cross_a_list_scratch_chunk",
     ...names("rt::decode_dispatch::tests", [
         "require_an_independent_native_decoder_and_bounded_requests",
+        "group_only_a_fitting_suffix_after_counting_real_misses",
         "indirect_layout_preserves_every_word_address_and_dispatch",
         "one_invalid_or_overlapping_output_keeps_the_whole_phase_direct",
         "compact_hits_emit_only_actual_jobs_and_preserve_a_direct_tail",
@@ -201,7 +202,7 @@ const nodeSuites = [
 
 const warp = [
     ["Indirect geometry", "rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues",
-        "WARP decoder dispatch verified for 32 direct and 32 indirect outputs"],
+        "WARP decoder dispatch verified for 208 direct and 80 indirect outputs"],
     ["Texture waits", "residency::tracking::tests::warp_observes_successive_texture_waits_on_two_queues",
         "WARP texture paging verified on two queues with six waits"],
     ["Texture uploads", "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte",
