@@ -96,6 +96,8 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod input_writes;
 mod prebuild;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -6776,6 +6778,8 @@ fn record_jobs(
         let reuse_mode = crate::joint_gpu::retained::mode(joint_active, cursor.packed);
         #[cfg(feature = "compiler-trials")]
         let mut index_roots = crate::joint_gpu::Roots::<5>::new(joint_active);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut index_inputs = input_writes::begin::<5>(input_writes::Pass::Indices);
         #[cfg(feature = "compiler-trials")]
         if joint_active {
             indices.extra = crate::joint_gpu::Extra::new(base, decoded, cursor.packed);
@@ -6795,19 +6799,25 @@ fn record_jobs(
                 let gpu = cursor.output(&mut indices, source, constants, decoded_indices(triangles), |next| {
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
-                        #[cfg(feature = "compiler-trials")]
-                        let change = index_roots.changed(source, constants);
-                        #[cfg(not(feature = "compiler-trials"))]
-                        let change = (true, true);
-                        if change.0 {
-                            l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
-                        }
-                        if change.1 {
-                            l.list.SetComputeRootShaderResourceView(1, source);
-                        }
-                        #[cfg(feature = "compiler-trials")]
-                        if !change.0 || !change.1 {
-                            crate::joint_gpu::hit(2);
+                        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                        let handled = input_writes::bind(&mut index_inputs, &l.list, source, constants);
+                        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                        let handled = false;
+                        if !handled {
+                            #[cfg(feature = "compiler-trials")]
+                            let change = index_roots.changed(source, constants);
+                            #[cfg(not(feature = "compiler-trials"))]
+                            let change = (true, true);
+                            if change.0 {
+                                l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+                            }
+                            if change.1 {
+                                l.list.SetComputeRootShaderResourceView(1, source);
+                            }
+                            #[cfg(feature = "compiler-trials")]
+                            if !change.0 || !change.1 {
+                                crate::joint_gpu::hit(2);
+                            }
                         }
                         l.list.SetComputeRootUnorderedAccessView(2, next);
                         l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
@@ -6825,6 +6835,8 @@ fn record_jobs(
         }
         #[cfg(feature = "compiler-trials")]
         let mut position_roots = crate::joint_gpu::Roots::<4>::new(joint_active);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut position_inputs = input_writes::begin::<4>(input_writes::Pass::Positions);
         #[cfg(feature = "compiler-trials")]
         if joint_active {
             positions.extra = crate::joint_gpu::Extra::new(base, decoded, cursor.packed);
@@ -6839,19 +6851,25 @@ fn record_jobs(
                 let gpu = cursor.output(&mut positions, source, constants, decoded_positions(vertices), |next| {
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
-                        #[cfg(feature = "compiler-trials")]
-                        let change = position_roots.changed(source, constants);
-                        #[cfg(not(feature = "compiler-trials"))]
-                        let change = (true, true);
-                        if change.0 {
-                            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-                        }
-                        if change.1 {
-                            l.list.SetComputeRootShaderResourceView(1, source);
-                        }
-                        #[cfg(feature = "compiler-trials")]
-                        if !change.0 || !change.1 {
-                            crate::joint_gpu::hit(2);
+                        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                        let handled = input_writes::bind(&mut position_inputs, &l.list, source, constants);
+                        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                        let handled = false;
+                        if !handled {
+                            #[cfg(feature = "compiler-trials")]
+                            let change = position_roots.changed(source, constants);
+                            #[cfg(not(feature = "compiler-trials"))]
+                            let change = (true, true);
+                            if change.0 {
+                                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                            }
+                            if change.1 {
+                                l.list.SetComputeRootShaderResourceView(1, source);
+                            }
+                            #[cfg(feature = "compiler-trials")]
+                            if !change.0 || !change.1 {
+                                crate::joint_gpu::hit(2);
+                            }
                         }
                         l.list.SetComputeRootUnorderedAccessView(2, next);
                         l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
@@ -7205,6 +7223,8 @@ fn record_jobs(
     l.note_rt_write();
     #[cfg(feature = "compiler-trials")]
     let mut instance_timing = instance_times::begin(!tables.is_empty());
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mut instance_inputs = input_writes::begin::<4>(input_writes::Pass::Instances);
     let mut instances_prepared = InstanceBatch::default();
     let mut bound_table = None;
     let mut table_cursor = 0;
@@ -7231,8 +7251,15 @@ fn record_jobs(
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, table.live.entries, bias, 0];
-            l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
-            l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
+            let input = source - u64::from(bias);
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let handled = input_writes::bind(&mut instance_inputs, &l.list, input, constants);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let handled = false;
+            if !handled {
+                l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                l.list.SetComputeRootShaderResourceView(1, input);
+            }
             if bound_table != Some(addresses) {
                 l.list.SetComputeRootShaderResourceView(2, addresses[0]);
                 l.list.SetComputeRootShaderResourceView(3, addresses[1]);
@@ -8285,6 +8312,8 @@ fn write_copies(copies: &Copies, l: &HostList, jobs: &[Job], writes: Vec<(usize,
     let mut previous_views = None;
     #[cfg(feature = "compiler-trials")]
     let narrow = crate::joint::active();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let narrow = narrow || input_writes::narrow_copies();
     #[cfg(feature = "compiler-trials")]
     let mut previous_constants = None;
     #[cfg(feature = "compiler-trials")]
@@ -12059,7 +12088,7 @@ mod cpu_overhaul_tests {
         warp_heap_buffer(device, size, D3D12_HEAP_TYPE_DEFAULT)
     }
 
-    fn warp_heap_buffer(device: &ID3D12Device, size: u64, heap: D3D12_HEAP_TYPE) -> Option<ID3D12Resource> {
+    pub(super) fn warp_heap_buffer(device: &ID3D12Device, size: u64, heap: D3D12_HEAP_TYPE) -> Option<ID3D12Resource> {
         use windows::Win32::Graphics::Dxgi::Common::*;
         let (state, flags) = match heap {
             D3D12_HEAP_TYPE_UPLOAD => (D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE),

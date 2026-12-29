@@ -138,3 +138,22 @@ Use a Windows build with `compiler-trials`, without `continuation`, `LARP_NO_MOD
 Each of the 16 buckets holds two complete addresses. Low address bits alone give poor distribution for aligned objects. A collision can only miss the shortcut. A list change or full reset clears the hints alongside the two sets. A same-list flush moves the COM references to the host list and preserves membership. Variants, missing COM interfaces and the first-bind guard keep their original handling. The added storage is 32 pointer slots and control state per recording in the trial build. No new heap allocation is required. The setting does not change prepared programs, cache layout or keys.
 
 Run `cargo test --locked -p larp-gpu --lib --features compiler-trials draw::pipeline_holds::tests`. Repeat ordinary recording and reset coverage with the control and continuation builds. Compare CPU recording time on short lists, all-new pipelines and alternating materials. In a separate trace check identical bind counts, names, order and first-bind waits. The hint can miss on long cycles and costs a probe when active. Never attribute a reduction in bookkeeping to faster driver calls. Compare both modes and remove this factor from the combined run if the full change regresses.
+
+## Ray-tracing preparation inputs
+
+This trial compares the last **issued** compute inputs with the next dispatch in one pass. It never advances the saved values on a decode hit. The index decoder, position decoder, instance pass and triangle copies each start from fresh bindings. A zero source is always written. Compare all 64 source bits. Keep every output address, table switch, barrier, dispatch, geometry and shader unchanged.
+
+Use a native Windows `compiler-trials` build without `continuation`, `LARP_RT=hardware` and `LARP_NO_MODS=1`. Leave joint comparisons, separate packing and counts unset. Set `LARP_RT_INPUT_WRITES` once per process.
+
+| Value | Input writes |
+| --- | --- |
+| Unset or 0 | Existing bindings |
+| `changed` | Skip identical sources and identical complete constant blocks in the two decoders and instance pass |
+| `span` | Also write only the first through last changed word, including the existing triangle constant comparison |
+| `word` | Additionally use the single-value setter for a one-word decoder or instance change |
+
+Direct3D 12 permits [partial root constants](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-constants-directly-in-the-root-signature). [Changing the root signature](https://learn.microsoft.com/en-us/windows/win32/direct3d12/using-a-root-signature) requires fresh arguments. Each state lives only in an uninterrupted interval after selecting its own signature. The first input reduction in each decoder or instance pass is reported once. No change to prepared shaders, persistent cache files or pipeline keys is needed.
+
+Run `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests` and the existing `position_constants_first_bind_repeats_and_all_change_masks` test. Compare with geometry reuse unset, then repeat with `LARP_RT_DECODE_REUSE=compact`. Check byte identity and CPU recording time separately. An extra scan can be slower when most inputs change. Include a stream of unrelated geometry and inspect command counts in a separate diagnostic run.
+
+For the isolated WARP check, use `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs -- --ignored --exact --nocapture --test-threads=1`. Require one passed test and `WARP compact positions verified for four input paths`. It binds the position shader on a fresh list for each path. Eleven requests must resolve to eight dispatches with the correct addresses, position bytes and untouched padding. The fixture exercises compact recording directly, independent of the runtime allocation threshold. It cannot measure hardware RT performance.
