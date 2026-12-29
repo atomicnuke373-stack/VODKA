@@ -101,6 +101,8 @@ mod decode_dispatch;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod packed_reads;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod position_reads;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod build_order;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod input_writes;
@@ -186,6 +188,8 @@ struct Ready {
     #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
     packed_route: packed_reads::Route,
     positions: Pass,
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    position_route: position_reads::Route,
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     dispatch: decode_dispatch::Programs,
     /// The empty top level (built and run before anything could bind it),
@@ -375,6 +379,9 @@ fn make_ready() -> Option<Ready> {
     let (decode, _packed_route) = packed_reads::make(&host.device)?;
     #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let (positions, _position_route) = position_reads::make(&host.device)?;
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
     let size = pool_bytes();
     let Some(copies) = make_copies(&host.device, size) else {
@@ -408,6 +415,8 @@ fn make_ready() -> Option<Ready> {
         #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
         packed_route: _packed_route,
         positions,
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        position_route: _position_route,
         empty,
         empty_gpu,
         counts,
@@ -6986,6 +6995,8 @@ fn record_jobs(
         }
         #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
         packed_work.finish(ready.packed_route);
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        let mut position_work = position_reads::Recording::default();
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
         let mut position_batch = if joint_active { None } else { ready.dispatch.positions(l, &jobs) };
         if jobs.iter().any(|j| !j.positions.is_empty()) {
@@ -7008,6 +7019,8 @@ fn record_jobs(
                 let constants = position_key(vertices, stride, bias);
                 let gpu = cursor.output(&mut positions, source, constants, decoded_positions(vertices), |next| {
                     let groups = vertices.div_ceil(64).max(1);
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    position_work.add(vertices, stride);
                     #[cfg(feature = "diagnostics")]
                     C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
                     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
@@ -7046,6 +7059,8 @@ fn record_jobs(
             #[cfg(feature = "diagnostics")]
             {
                 job.decode_counts.positions = std::mem::take(&mut positions.counts);
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                position_work.reused(job.decode_counts.positions.reused);
             }
         }
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
@@ -7054,6 +7069,8 @@ fn record_jobs(
             // subsequent decoder can inherit the cleared indirect bindings.
             unsafe { batch.finish(l, &mut position_inputs) };
         }
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        position_work.finish(ready.position_route);
         #[cfg(feature = "compiler-trials")]
         debug_assert_eq!(cursor.at, packed_len.unwrap_or(decoded));
         #[cfg(feature = "compiler-trials")]
@@ -10434,7 +10451,7 @@ mod meshlet_bounds_tests {
         let device = crate::device_test::warp().expect("D3D12 WARP device");
         verify_geometry(&device);
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        eprintln!("WARP geometry inputs verified with 323 guarded dispatches including packed reads, paired and block triangle copies");
+        eprintln!("WARP geometry inputs verified with 563 guarded dispatches including packed reads, paired and block triangle copies and quantised position reads");
         #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         eprintln!("WARP geometry inputs verified with bounds and output guards");
     }
@@ -10503,7 +10520,7 @@ mod meshlet_bounds_tests {
             // a lane run off the end of a root descriptor. Back the full
             // launch, including unused lanes, with initialized storage.
             let lanes = groups as usize * 64;
-            let (input_span, output_span) = if std::ptr::eq(p, &positions) {
+            let (input_span, output_span) = if srvs == 1 && constants.len() == 4 {
                 let stride = constants[1] as usize;
                 let bias = constants[2] as usize;
                 assert!(stride >= 8);
@@ -10856,7 +10873,8 @@ mod meshlet_bounds_tests {
         {
             super::triangle_copies::readback(device, &triangles, &mut dispatch);
             super::packed_reads::readback(device, &decode, &mut dispatch);
-            assert_eq!(dispatched, 323);
+            super::position_reads::readback(device, &positions, &mut dispatch);
+            assert_eq!(dispatched, 563);
         }
         #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         assert_eq!(dispatched, 33);

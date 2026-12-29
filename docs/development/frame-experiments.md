@@ -374,7 +374,7 @@ The explicit WARP check exercises the same internal compute shaders as the GPU g
 cargo test --locked -p larp-gpu --lib --features compiler-trials rt::meshlet_bounds_tests::warp_checks_geometry_inputs -- --ignored --exact --test-threads=1 --nocapture
 ```
 
-Require one passed test and `WARP geometry inputs verified with 323 guarded dispatches including packed reads, paired and block triangle copies`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.
+Require one passed test and `WARP geometry inputs verified with 563 guarded dispatches including packed reads, paired and block triangle copies and quantised position reads`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.
 
 ### Packed index reads
 
@@ -397,6 +397,16 @@ Use the original dispatch for short, transformed, differently formatted or unsup
 The WARP check compares the original pass and both variants to independent bytes on twenty meshes. It includes all even index offsets within 16 bytes, short and odd lists, different strides, shared corners, invalid indices, nonfinite payloads, signed zero, header gaps and guards beyond the last triangle. Repeat on NVIDIA and AMD, including an 8 GB card. Verify matching positions and ray-query results, then inspect shadows and reflections in stills and motion separately from timed runs.
 
 The pass is compiled during device setup. There is no change to translation, replacement programs, the position layout, driver blob keys or the offline job list. Changing the runtime switch in the same binary keeps manifest identity. Verify Full preparation and a separate warm restart on the actual package because a rebuild can affect startup identity.
+
+### Quantised position reads
+
+Set `LARP_RT_POSITION_READS=adjacent` or `striped` in a separate compiler trial. Use native Windows with hardware ray tracing and mods off. Leave joint and decoder packing overrides unset. A refused choice, a source layout change or failed pipeline creation keeps the original decoder. This applies only to quantised position inputs. No menu or visual setting changes.
+
+Each group still produces up to 64 records. The trial assigns two records to each of 32 threads. They share the same header, scale and component order. Adjacent lanes handle consecutive pairs and can fetch two eight-byte records together with [Load4](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-byteaddressbuffer-load4). An odd tail or any other stride uses the original record width. Striped lanes handle the two halves of a group separately to keep neighbouring accesses close. Their last group may have fewer pairs. Both programs reuse the original reconstruction and invalid-coordinate logic. The constants, root signature, group count, reuse key, output allocation and direct and indirect command formats stay fixed. No translated shader, warm entry or release cache changes. No new runtime is required.
+
+The geometry test adds 80 synthetic inputs sent to each of the three programs, including odd counts, short groups, nonzero bias, padding, exceptional values, signed zeros and rounding-sensitive transforms. Compare both trials byte for byte with the original on the same device. Also check the first 40 fixtures against a scalar reconstruction. Any disagreement disqualifies the trial. Check real adapter output separately, including unmodified reference images and motion.
+
+Compare with the switch unset and with both variants. Keep the decode reuse and indirect settings fixed during the comparison. Repeat without them to find interactions. Record the vertex count, actual nonempty dispatch route and avoided duplicate work from a separate diagnostics run. Fewer repeated header loads in source can still cost more when a device broadcasts reads, uses wider waves or needs additional registers. Examine the timing of the entire build and its consumer before attributing any frame change.
 
 ### Aligned vertex copies
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -894,15 +894,67 @@ test("v9 rejects missing triangle counters, invalid values, mixed versions and p
     }
 });
 
+function positions(n, values = {}, phase = "play") {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v10 phase=" + phase + " sample=" + n + " ";
+    return prefix + positionNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v10 separates position reuse, original calls, paired work and compile fallback", () => {
+    const key = "LARP_RT_POSITION_READS";
+    const state = read(positions(1, { POS_REUSED: 15, POS_ORIGINAL: 5, POS_INPUTS: 2 }), 7);
+    assert.equal(state.format, "vodka-trials-v10");
+    assert.equal(state.scored, false);
+    assert.equal(state.hardwareVerified, false);
+    assert.deepEqual(state.cumulative.observed, [key]);
+    assert.deepEqual(state.cumulative.work, []);
+    assert.deepEqual(state.cumulative.fallback, []);
+    assert.deepEqual(read(positions(1, { POS_REFUSED: 1 })).cumulative.fallback, [key]);
+    assert.deepEqual(read(positions(1, { POS_STRIPED: 1 })).cumulative.work, [key]);
+    assert.equal(read(blocks(1)).cumulative.positionReads, undefined);
+});
+
+test("v10 subtracts position work without dropping earlier evidence or combining shaders", () => {
+    const first = { TRI_TILES: 27, POS_REUSED: 11, POS_ADJACENT: 7, POS_INPUTS: 100, POS_PAIRS: 39, POS_WIDE: 18 };
+    const second = {
+        ...first, TRI_TILES: 31, POS_REUSED: 12, POS_ADJACENT: 12, POS_INPUTS: 195, POS_PAIRS: 81,
+        POS_WIDE: 48, ORDER_RUNS: 3,
+    };
+    const delta = read(positions(1, first) + positions(2, second), 17).afterFirstSample;
+    assert.deepEqual(delta.work, ["LARP_RT_TRIANGLE_COPIES", "LARP_RT_BUILD_ORDER", "LARP_RT_POSITION_READS"]);
+    assert.deepEqual(delta.positionReads, {
+        adjacent: "5", striped: "0", refused: "0", original: "0",
+        inputs: "95", reused: "1", pairs: "42", wide: "30",
+    });
+    assert.equal(delta.triangleBlocks.tiles, "4");
+    assert.equal(delta.buildOrder.waits.runs, "3");
+});
+
+test("v10 requires a complete single schema with monotone unsigned counts and no check failure", () => {
+    const line = positions(1);
+    assert.equal(positionNames.length, 233);
+    assert.equal(new Set(positionNames).size, 233);
+    assert.throws(() => read(line + blocks(2)), TrialError);
+    assert.throws(() => read(blocks(1) + positions(2)), TrialError);
+    for (const key of rejectedBuilds) assert.throws(() => read(positions(1, { [key]: 1 })), TrialError);
+    for (const key of positionNames) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(line.replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(positions(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(positions(1, { [key]: 1 }) + positions(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...blockNames].sort());
-    assert.ok(src.includes('"VODKA trials v9 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...positionNames].sort());
+    assert.ok(src.includes('"VODKA trials v10 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v9 phase=play sample=1 ";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v10 phase=play sample=1 ";
     const value = (key, i) => rejectedBuilds.includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;

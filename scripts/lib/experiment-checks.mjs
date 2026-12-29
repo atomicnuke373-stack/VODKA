@@ -307,6 +307,9 @@ const nodeSuites = [
         "v9 distinguishes tiled, linear and four-vertex dispatches from generic copies",
         "v9 reports a single triangle switch for mixed choices and keeps earlier diagnostics",
         "v9 rejects missing triangle counters, invalid values, mixed versions and previous failures",
+        "v10 separates position reuse, original calls, paired work and compile fallback",
+        "v10 subtracts position work without dropping earlier evidence or combining shaders",
+        "v10 requires a complete single schema with monotone unsigned counts and no check failure",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -901,6 +904,13 @@ const packedReads = [
         "reference_distinguishes_word_halves_and_invalid_neighbours",
         "both_packed_programs_compile_for_the_live_decoder_profile",
     ]),
+    ...names("rt::position_reads::tests", [
+        "position_source_keeps_the_guard_and_original_math",
+        "only_explicit_position_modes_build_one_optional_program_with_fallback",
+        "position_accounting_follows_live_pairs_across_each_tail",
+        "position_fixtures_end_at_the_last_real_record",
+        "position_programs_compile_for_the_live_decoder_profile",
+    ]),
 ];
 const pairChecks = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
@@ -923,7 +933,7 @@ const pairChecks = [
         "alternation_restores_every_root_word_after_linear_and_tiled_work",
     ]),
 ];
-const geometryMarker = "WARP geometry inputs verified with 323 guarded dispatches including packed reads, paired and block triangle copies";
+const geometryMarker = "WARP geometry inputs verified with 563 guarded dispatches including packed reads, paired and block triangle copies and quantised position reads";
 const geometryTest = "rt::meshlet_bounds_tests::warp_checks_geometry_inputs";
 const boundaryBase = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",

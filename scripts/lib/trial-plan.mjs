@@ -23,6 +23,7 @@ const settings = new Map([
     ["LARP_RT_INPUT_WRITES", ["span", "changed", "word"]],
     ["LARP_RT_TRIANGLE_COPIES", ["pairs", "shared", "quads", "tiles"]],
     ["LARP_RT_PACKED_READS", ["blocks", "words"]],
+    ["LARP_RT_POSITION_READS", ["adjacent", "striped"]],
     ["LARP_RT_BUILD_ORDER", ["combined", "inline", "runs", "borrow", "scratch"]],
     ["LARP_CARD_REFRESH_SEARCH", ["owner", "resume"]],
     ["LARP_ROOT_CONSTANT_SCAN", ["both", "index", "groups"]],
@@ -106,6 +107,7 @@ const programs = new Map([
         two: "RT_LOOKUP_TWO", three: "RT_LOOKUP_THREE", wide: "RT_LOOKUP_WIDE",
         pivot: "RT_LOOKUP_PIVOT", pivot_pair: "RT_LOOKUP_PIVOT_PAIR",
     }],
+    ["LARP_RT_POSITION_READS", { adjacent: "POS_ADJACENT", striped: "POS_STRIPED" }],
 ]);
 
 function observations(plan, report) {
@@ -150,8 +152,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v9" || report.phase !== "play") {
-        throw new PlanError("Use a v9 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v10" || report.phase !== "play") {
+        throw new PlanError("Use a v10 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

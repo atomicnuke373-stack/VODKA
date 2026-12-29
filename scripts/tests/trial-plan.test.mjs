@@ -2,20 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { blockNames, reader } from "../lib/trial-report.mjs";
+import { positionNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = blockNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v9 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = positionNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v10 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
 
 test("scatter has a matched parent and cannot appear in the ordinary copy group", () => {
     const all = comparisons();
-    assert.deepEqual(all.map(p => p.factors), [0, 27, 0, 28]);
+    assert.deepEqual(all.map(p => p.factors), [0, 28, 0, 29]);
     for (const { name, matched } of all) {
         const arm = trialPlan(name);
         const baseline = trialPlan(matched);
@@ -63,7 +63,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 209);
+    assert.equal(tried, 213);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -105,6 +105,13 @@ test("coverage separates requested shader variants, shared paths, checks and unr
     assert.equal(one.cumulative.programs[0].seen, false);
     assert.deepEqual(one.cumulative.programs[1].other, ["words"]);
     assert.equal(one.cumulative.programs[2].seen, true);
+    assert.equal(one.cumulative.programs[3].seen, false);
+    const pos = trialCoverage("combined/LARP_RT_POSITION_READS/striped", report({ POS_ADJACENT: 1 }, {
+        POS_ADJACENT: 1, POS_STRIPED: 2, POS_WIDE: 1,
+    }));
+    assert.deepEqual(pos.cumulative.programs[3].other, ["adjacent"]);
+    assert.equal(pos.afterFirstSample.programs[3].seen, true);
+    assert.deepEqual(pos.afterFirstSample.programs[3].other, []);
     assert.deepEqual(one.cumulative.otherWork, ["LARP_HEAP_SCATTER_GROUP"]);
     assert.ok(one.cumulative.observed.includes("LARP_RT_BUILD_ORDER"));
     assert.deepEqual(one.cumulative.unavailableInDiagnostics, ["LARP_RT_INSTANCE_TABLE arrays"]);
@@ -125,7 +132,7 @@ test("coverage separates requested shader variants, shared paths, checks and unr
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v8" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v9" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;
