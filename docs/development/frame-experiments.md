@@ -28,3 +28,20 @@ A simple hash replacement lost some direct hits in synthetic comparisons. The ov
 ### Cache impact
 
 Only recording and the exact runtime switch are involved. No new shader, pipeline description, cache version or binary format is introduced. Compare the same warm cache with preparation and runtime separately. See [shader cache](shader-cache.md).
+
+## CPU cost of changing root constants
+
+The draw path keeps words for each root parameter separately for graphics and compute. The control searches an append-only vector and finds the exact first and last changed words. Keep the same root validity checks, full writes after a size or signature change, single contiguous write for a partial update and no command on exact equality.
+
+Build with `compiler-trials` and without `continuation`. Set `LARP_NO_MODS=1` and leave joint comparisons unset. Select `LARP_ROOT_CONSTANT_SCAN` before starting the process.
+
+| Value | CPU path |
+| --- | --- |
+| Unset or 0 | Existing linear lookup and scalar scan |
+| `index` | For two or more stored parameters, reuse a checked index in the existing 16-byte slot. Fall back to a search and repair a stale index. |
+| `groups` | For eight or more words, compare four integers at a time. Use SSE2 where compiled in on x86-64, otherwise use scalar masks. |
+| `both` | Use both changes on the same draw or dispatch. |
+
+The grouped scan handles a dense replacement immediately if both endpoints changed. For sparse changes, find the nonzero masks at the edges and include any remainder of one to three words. The CPU never performs a floating-point comparison. Full 32-bit payloads are significant. The index stays separate from descriptor handles and does not assert that a root value is valid. Existing observers and ambiguous-parameter checks still inspect the canonical vector.
+
+Run `cargo test --locked -p larp-gpu --lib --features compiler-trials constant_scan`. Check the existing padding, root, shift, and manifest tests with this feature and with `continuation`. Check a default build too. Include repeated identical data, dense and sparse changes, missing roots, signature resets, single-word overrides, both bind points, widths around 32 words, stale indices and out-of-range parameters. Verify exact command counts and updated words before comparing recording time. Test the pair with and without the decode and buffer changes above. No new dependency, shader or cached pipeline input is required.

@@ -54,6 +54,8 @@ pub(crate) mod pixel_shift;
 mod mesh_exports;
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod indirect_pixel;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod constant_scan;
 mod inline_bind;
 mod water;
 
@@ -7979,6 +7981,8 @@ const HAD_INLINE_WORDS: usize = 32;
 struct SentSlot {
     value: u64,
     kind: Option<Arg>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    constant_index: u8,
 }
 
 /// Stored words for a root-constants parameter (typically 1-2 per pipeline),
@@ -8022,6 +8026,24 @@ impl ConstWords {
     }
 }
 
+/// First and last differing words in two equal-length copies of a parameter.
+#[inline]
+fn scalar_span(prev: &[u32], values: &[u32]) -> Option<(usize, usize)> {
+    debug_assert_eq!(prev.len(), values.len());
+    let mut lo = 0;
+    while lo < values.len() && prev[lo] == values[lo] {
+        lo += 1;
+    }
+    if lo == values.len() {
+        return None;
+    }
+    let mut hi = values.len() - 1;
+    while hi > lo && prev[hi] == values[hi] {
+        hi -= 1;
+    }
+    Some((lo, hi))
+}
+
 /// The root arguments the host list has, by bind point (graphics, compute)
 /// and root parameter, as the binds sent them under the root signature set
 /// there ([`State::host_roots`]): a bind sends an argument only if it is
@@ -8051,6 +8073,8 @@ struct Sent {
     visited: u64,
     /// Constant word buffers only for root params bound as `Arg::Constants`.
     const_params: [Vec<(u32, ConstWords)>; 2],
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    constant_scan: constant_scan::Mode,
 }
 
 impl Default for Sent {
@@ -8062,6 +8086,8 @@ impl Default for Sent {
             epochs: [(0, 0, 0, 0); 2],
             visited: 0,
             const_params: [Vec::new(), Vec::new()],
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            constant_scan: constant_scan::Mode::configured(),
         }
     }
 }
@@ -8204,6 +8230,12 @@ impl Sent {
     #[inline]
     fn const_words_mut(&mut self, bp: usize, param: u32) -> &mut ConstWords {
         let list = &mut self.const_params[bp];
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if list.len() > 1 && self.constant_scan.indexed()
+            && let Some(slot) = self.slots[bp].get_mut(param as usize)
+        {
+            return constant_scan::words_at(list, param, &mut slot.constant_index);
+        }
         if let Some(pos) = list.iter().position(|(p, _)| *p == param) {
             return &mut list[pos].1;
         }
@@ -8260,21 +8292,19 @@ impl Sent {
             let bit = 1u64 << param;
             let was_const = self.valid[bp] & bit != 0 && self.slots[bp][param as usize].kind == Some(Arg::Constants);
             if was_const {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let scan = self.constant_scan;
                 let cw = self.const_words_mut(bp, param);
                 let prev = cw.words();
                 if prev.len() == values.len() {
-                    let mut lo = 0usize;
-                    while lo < values.len() && prev[lo] == values[lo] {
-                        lo += 1;
-                    }
-                    if lo == values.len() {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    let changed = scan.span(prev, values);
+                    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                    let changed = scalar_span(prev, values);
+                    let Some((lo, hi)) = changed else {
                         add(N::RootConstantsSame, 1);
                         return;
-                    }
-                    let mut hi = values.len() - 1;
-                    while hi > lo && prev[hi] == values[hi] {
-                        hi -= 1;
-                    }
+                    };
                     let span = (hi - lo + 1) as u32;
                     cw.words_mut()[lo..=hi].copy_from_slice(&values[lo..=hi]);
                     add(N::RootConstants, 1);
