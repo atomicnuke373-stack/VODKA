@@ -265,6 +265,12 @@ const loanGroups = recoveryGroups.map(def => def[0] !== "LARP_INFLATE_REUSE" ? d
 ]);
 export const loanNames = Object.freeze([...recoveryNames,
     "SP_TAKE", "SP_LARGE", "SP_BUSY", "SP_POST", "SP_CHECK", "SP_BYTES"]);
+const bindingGroups = loanGroups.map(def => def[0] !== "LARP_PSO_HOLD_REUSE" ? def : [
+    def[0], [...def[1], "PH_DUAL"], def[2],
+    [...(def[3] ?? []), "PH_FRESH", "PH_UPGRADE", "PH_ROOT", "PH_DIRECT", "PH_MISMATCH"],
+]);
+export const bindingNames = Object.freeze([...loanNames,
+    "PH_DUAL", "PH_FRESH", "PH_UPGRADE", "PH_ROOT", "PH_DIRECT", "PH_MISMATCH"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -311,6 +317,7 @@ const versions = new Map([
     schema(26, holdNames, holdGroups),
     schema(27, recoveryNames, recoveryGroups),
     schema(28, loanNames, loanGroups),
+    schema(29, bindingNames, bindingGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -667,6 +674,12 @@ function describe(values, { revision, fields, definitions }) {
             posts: counts.SP_POST, checked: counts.SP_CHECK, bytes: counts.SP_BYTES,
         };
     }
+    if (revision >= 29) {
+        report.pipelineRecords = {
+            paired: counts.PH_DUAL, fresh: counts.PH_FRESH, upgraded: counts.PH_UPGRADE,
+            roots: counts.PH_ROOT, direct: counts.PH_DIRECT, mismatch: counts.PH_MISMATCH,
+        };
+    }
     return report;
 }
 
@@ -767,6 +780,9 @@ export function reader() {
         }
         if (valid.has("ZLIB_FAILED") && current.ZLIB_FAILED !== 0n) {
             fail("Late peer destination write failed.");
+        }
+        if (valid.has("PH_MISMATCH") && current.PH_MISMATCH !== 0n) {
+            fail("Pipeline ownership comparison failed.");
         }
         if (valid.has("UH_MISMATCH") && current.UH_MISMATCH !== 0n) {
             fail("Upload owner selection failed.");

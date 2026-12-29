@@ -246,7 +246,7 @@ impl Profile {
             || p.padding.is_some() || p.pso_unk.is_none() || p.root_unk.is_none()
             || p.pso.as_raw() != trial.base.as_raw() || p.root.as_raw() != trial.root.as_raw()
             || p.pso.as_raw() as usize != current.pso || p.root.as_raw() as usize != current.root
-            || !s.kept_ptrs.contains(&current.pso) || !s.kept_ptrs.contains(&current.root)
+            || !s.held_object(current.pso) || !s.held_object(current.root)
             || s.quad_hidden || s.quad_mask.is_some_and(|v| !matches!(State::quad_class_of(v,p), Quad::Whole))
             || s.pending_replay || s.dirty_targets || list.queries().open() || list.twin_watch.watching()
             || !epochs_match(s.sent.epochs[0], (
@@ -276,8 +276,7 @@ impl Profile {
         let span = crate::cardzones::begin_draw_sample(list, trial.labels[i].as_str(), 0)?;
         if switch {
             let id = trial.next.pso.as_raw() as usize;
-            if s.noted_pipelines.insert(id) { list.used_pipeline(&trial.name); }
-            s.keep_unk(list, id, Some(&trial.next.unknown));
+            s.retain_variant(list, id, &trial.name, &trial.next.unknown);
         }
         Some(Prepared { row: self.row, trial, list, span, switch })
     }

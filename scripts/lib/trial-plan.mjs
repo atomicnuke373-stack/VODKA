@@ -30,7 +30,7 @@ const settings = new Map([
     ["LARP_RT_BUILD_ORDER", ["combined", "inline", "runs", "borrow", "scratch"]],
     ["LARP_CARD_REFRESH_SEARCH", ["owner", "resume"]],
     ["LARP_ROOT_CONSTANT_SCAN", ["both", "index", "groups"]],
-    ["LARP_PSO_HOLD_REUSE", ["combined", "paired", "roots", "repeat", "eager"]],
+    ["LARP_PSO_HOLD_REUSE", ["fused", "combined", "paired", "roots", "repeat", "eager"]],
     ["LARP_INFLATE_REUSE", ["workers", "workers64", "both", "entries", "spares", "scratch", "combined"]],
     ["LARP_RESIDENCY_TRACKING", ["combined", "drain", "split", "timeline", "probe"]],
     ["LARP_DETILE_GROUP", ["combined", "format", "tile", "words"]],
@@ -66,6 +66,7 @@ const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_
 
 // Preserve the initial settings of the earlier four comparisons.
 function initial(key, complete) {
+    if (key === "LARP_PSO_HOLD_REUSE" && !complete) return "combined";
     if (key === "LARP_INFLATE_REUSE" && !complete) return "both";
     if (key === "LARP_DETILE_GROUP" && !complete) return "format";
     if (key === "LARP_SNAPSHOT_SCATTER" && !complete) return "mixed";
@@ -76,6 +77,7 @@ function initial(key, complete) {
 // against fenced so both process the same merged results. Keep the
 // handoff override present. Its presence is part of the warm identity.
 function alternatives(key, complete) {
+    if (key === "LARP_PSO_HOLD_REUSE" && !complete) return ["omit", "paired", "roots", "repeat", "eager"];
     if (key === "LARP_INFLATE_REUSE" && !complete) return ["omit", "entries", "spares", "scratch", "combined"];
     if (key === "LARP_DETILE_GROUP" && !complete) return ["omit", "tile"];
     const start = initial(key, complete);
@@ -191,6 +193,9 @@ function observations(plan, report) {
             seen: expected !== null && recorded.includes(expected),
         });
     }
+    result.pipelineRecordWork = {
+        paired: active("PH_DUAL"), fresh: active("PH_FRESH"), upgraded: active("PH_UPGRADE"),
+    };
     result.loanWork = {
         transferred: active("SP_TAKE"), oversized: active("SP_LARGE"), busy: active("SP_BUSY"),
     };
@@ -262,8 +267,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v28" || report.phase !== "play") {
-        throw new PlanError("Use a v28 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v29" || report.phase !== "play") {
+        throw new PlanError("Use a v29 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

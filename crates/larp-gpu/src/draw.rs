@@ -9112,12 +9112,59 @@ impl State {
         if self.kept_ptrs.insert(id)
             && let Some(unk) = unk
         {
-            if self.kept_list == list.id() {
-                self.kept_unk.push(KeptUnk(id, unk.clone()));
-            } else {
-                list.keep(unk);
-            }
+            self.queue_unk(list, id, unk);
         }
+    }
+
+    #[inline]
+    fn queue_unk(&mut self, list: &HostList, id: usize, unk: &windows::core::IUnknown) {
+        if self.kept_list == list.id() {
+            self.kept_unk.push(KeptUnk(id, unk.clone()));
+        } else {
+            list.keep(unk);
+        }
+    }
+
+    #[inline]
+    fn fused_records(&self) -> bool {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        { self.pipeline_holds.fused() }
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        { false }
+    }
+
+    #[inline]
+    fn held_object(&self, id: usize) -> bool {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.pipeline_holds.fused() {
+            return self.recorded_hold(id);
+        }
+        self.kept_ptrs.contains(&id)
+    }
+
+    #[inline]
+    fn named_pipeline(&self, id: usize) -> bool {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.pipeline_holds.fused() {
+            return self.recorded_name(id);
+        }
+        self.noted_pipelines.contains(&id)
+    }
+
+    #[cfg(feature = "compiler-trials")]
+    #[inline]
+    fn retain_variant(
+        &mut self, list: &HostList, id: usize, name: &Arc<str>, unk: &windows::core::IUnknown,
+    ) {
+        #[cfg(not(feature = "continuation"))]
+        if self.pipeline_holds.fused() {
+            self.record_pipeline(list, id, name, Some(unk));
+            return;
+        }
+        if self.noted_pipelines.insert(id) {
+            list.used_pipeline(name);
+        }
+        self.keep_unk(list, id, Some(unk));
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -10690,12 +10737,23 @@ impl State {
             let known_root = p.root_unk.is_some() && self.pipeline_holds.has_root(root);
             #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
             let known_root = false;
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            let known_root = known_root && self.confirm_record_hint(root, false);
             if known_root {
                 #[cfg(feature = "diagnostics")]
                 crate::trial_counts::PSO_ROOT.add(1);
-                debug_assert!(self.kept_ptrs.contains(&root));
+                debug_assert!(self.held_object(root));
             } else {
-                self.keep_unk(list, root, p.root_unk.as_ref());
+                if self.fused_records() {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    if let Some(unk) = p.root_unk.as_ref() {
+                        self.record_root(list, root, unk);
+                    } else {
+                        list.keep(&p.root);
+                    }
+                } else {
+                    self.keep_unk(list, root, p.root_unk.as_ref());
+                }
                 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
                 if p.root_unk.is_some() {
                     self.pipeline_holds.recorded_root(root);
@@ -10766,11 +10824,28 @@ impl State {
             let remembered = base && p.pso_unk.is_some() && self.pipeline_holds.contains(self.host_pipeline);
             #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
             let remembered = false;
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            let remembered = remembered && self.confirm_record_hint(self.host_pipeline, true);
             if remembered {
                 #[cfg(feature = "diagnostics")]
                 crate::trial_counts::PSO_REMEMBERED.add(1);
-                debug_assert!(self.noted_pipelines.contains(&self.host_pipeline));
-                debug_assert!(self.kept_ptrs.contains(&self.host_pipeline));
+                debug_assert!(self.named_pipeline(self.host_pipeline));
+                debug_assert!(self.held_object(self.host_pipeline));
+            } else if self.fused_records() {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                {
+                    let unknown = if base {
+                        p.pso_unk.as_ref()
+                    } else {
+                        arm.and_then(|a| a.alternative.as_deref()).map(|alt| &alt.unknown)
+                    };
+                    let first_name = self.record_pipeline(list, self.host_pipeline, &p.name, unknown);
+                    if unknown.is_none() {
+                        list.keep(pso);
+                    } else if base {
+                        self.pipeline_holds.recorded(self.host_pipeline, first_name);
+                    }
+                }
             } else {
                 let first_name = self.noted_pipelines.insert(self.host_pipeline);
                 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
@@ -10789,7 +10864,7 @@ impl State {
                     if paired {
                         #[cfg(feature = "diagnostics")]
                         crate::trial_counts::PSO_PAIRED.add(1);
-                        debug_assert!(self.kept_ptrs.contains(&self.host_pipeline));
+                        debug_assert!(self.held_object(self.host_pipeline));
                     } else {
                         self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
                     }
@@ -12547,10 +12622,7 @@ impl State {
                 // signature on an open list protected for the first bind.
                 alternative.first.run(id, || unsafe { list.list.SetPipelineState(&alternative.pso) });
                 self.host_pipeline=id;
-                if self.noted_pipelines.insert(id) {
-                    list.used_pipeline(&p.name);
-                }
-                self.keep_unk(list,id,Some(&alternative.unknown));
+                self.retain_variant(list, id, &p.name, &alternative.unknown);
             }
             Some((span, arm, groups))
         });
@@ -18808,10 +18880,7 @@ impl State {
                 // owner. The list retains it before the first execution.
                 alternative.first.run(id, || unsafe { list.list.SetPipelineState(&alternative.pso) });
                 self.host_pipeline=id;
-                if self.noted_pipelines.insert(id) {
-                    list.used_pipeline(&p.name);
-                }
-                self.keep_unk(list,id,Some(&alternative.unknown));
+                self.retain_variant(list, id, &p.name, &alternative.unknown);
             }
             Some((trial,arm,span))
         });
@@ -18865,8 +18934,8 @@ impl State {
                         && self.host_pipeline != 0 && self.host_pipeline == p.pso.as_raw() as usize
                         && self.host_roots[1] != 0 && self.host_roots[1] == p.root.as_raw() as usize
                         && p.pso_unk.is_some() && p.root_unk.is_some()
-                        && self.kept_ptrs.contains(&self.host_pipeline)
-                        && self.kept_ptrs.contains(&self.host_roots[1]),
+                        && self.held_object(self.host_pipeline)
+                        && self.held_object(self.host_roots[1]),
                     ordinary: p.compute && !p.mesh && !p.quad_stage && p.bind_trace.is_none()
                         && p.trial.is_none() && p.bias.is_none() && p.raw.is_none()
                         && indirect_dispatch.is_none() && p.rtas_params == 0

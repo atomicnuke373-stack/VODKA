@@ -1,7 +1,9 @@
-//! A positive hint for two monotone sets of one host list.
+//! Positive hints for per-list names and holds, optionally stored together.
 //! It never identifies a pipeline to bind or owns a COM object.
 
 use std::sync::OnceLock;
+
+mod ledger;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Admission {
@@ -11,6 +13,7 @@ enum Admission {
     Paired,
     Roots,
     Combined,
+    Fused,
 }
 
 fn select(value: Option<&str>, no_mods: Option<&str>, joint: bool) -> Admission {
@@ -20,12 +23,14 @@ fn select(value: Option<&str>, no_mods: Option<&str>, joint: bool) -> Admission 
         (Some("paired"), Some("1"), false) => Admission::Paired,
         (Some("roots"), Some("1"), false) => Admission::Roots,
         (Some("combined"), Some("1"), false) => Admission::Combined,
+        (Some("fused"), Some("1"), false) => Admission::Fused,
         _ => Admission::Off,
     }
 }
 
 pub(super) struct Recent {
     mode: Admission,
+    records: ledger::Records,
     used: bool,
     // Two full identities per bucket. A collision only causes a missed hint.
     ids: [[usize; 2]; 16],
@@ -53,7 +58,7 @@ impl Default for Recent {
 
 impl Recent {
     fn new(mode: Admission) -> Self {
-        Self { mode, used: false, ids: [[0; 2]; 16], exceptions: 0, roots: [0; 4], next_root: 0 }
+        Self { mode, records: ledger::Records::default(), used: false, ids: [[0; 2]; 16], exceptions: 0, roots: [0; 4], next_root: 0 }
     }
 
     // Aligned objects tend to have the same low bits.
@@ -99,12 +104,12 @@ impl Recent {
 
     #[inline]
     pub(super) fn has_root(&self, id: usize) -> bool {
-        matches!(self.mode, Admission::Roots | Admission::Combined) && id != 0 && self.roots.contains(&id)
+        matches!(self.mode, Admission::Roots | Admission::Combined | Admission::Fused) && id != 0 && self.roots.contains(&id)
     }
 
     #[inline]
     pub(super) fn recorded_root(&mut self, id: usize) {
-        if matches!(self.mode, Admission::Roots | Admission::Combined) && id != 0 {
+        if matches!(self.mode, Admission::Roots | Admission::Combined | Admission::Fused) && id != 0 {
             self.roots[self.next_root as usize] = id;
             self.next_root = (self.next_root + 1) & 3;
         }
@@ -125,8 +130,9 @@ impl Recent {
     /// to the host list leaves both sets and the actual holds intact.
     #[inline]
     pub(super) fn clear(&mut self) {
+        if self.fused() { self.records.clear(); }
         self.exceptions = 0;
-        if matches!(self.mode, Admission::Roots | Admission::Combined) {
+        if matches!(self.mode, Admission::Roots | Admission::Combined | Admission::Fused) {
             self.roots = [0; 4];
             self.next_root = 0;
         }
@@ -147,6 +153,7 @@ mod tests {
         for (raw, expected) in [
             ("eager", Admission::Eager), ("repeat", Admission::Repeat),
             ("paired", Admission::Paired), ("roots", Admission::Roots), ("combined", Admission::Combined),
+            ("fused", Admission::Fused),
         ] {
             assert_eq!(select(Some(raw), Some("1"), false), expected);
             for mods in [None, Some("0"), Some("yes")] {

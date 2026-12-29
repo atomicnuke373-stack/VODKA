@@ -28523,6 +28523,72 @@ mod fed_prelude_tests {
 
     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
     #[test]
+    #[ignore = "requires the isolated software host with enhanced barriers"]
+    fn warp_checks_fused_pipeline_ownership() {
+        const CHILD: &str = "VODKA_TEST_FUSED_HOLDS_CHILD";
+        const DONE: &str = "checked four command list recordings";
+        if std::env::var_os(CHILD).is_none() {
+            let worker = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact", "host::fed_prelude_tests::warp_checks_fused_pipeline_ownership",
+                    "--ignored", "--nocapture", "--test-threads=1",
+                ])
+                .env(CHILD, "1")
+                .env("LARP_ASYNC_COMPUTE", "1")
+                .env("LARP_NO_MODS", "1")
+                .env("LARP_PSO_HOLD_REUSE", "fused")
+                .env_remove("LARP_ONE_QUEUE")
+                .env_remove("VODKA_TEST_JOINT")
+                .output()
+                .expect("start isolated pipeline ownership test");
+            let err = String::from_utf8_lossy(&worker.stderr);
+            let out = String::from_utf8_lossy(&worker.stdout);
+            assert!(
+                worker.status.success() && out.contains("1 passed;")
+                    && err.lines().filter(|s| *s == DONE).count() == 1,
+                "{} {out} {err}", worker.status
+            );
+            eprintln!("WARP verified pipeline holds on four recordings across two workers");
+            return;
+        }
+
+        let host = initialize_once(&HOST, || create(HostUse::ShaderPreparation, warp)).unwrap();
+        for compute in [false, true] {
+            // Each worker owns its own allocator and recording state.
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let list = host.new_list_for(compute).unwrap();
+                    assert_eq!(list.compute, compute);
+                    let objects = std::array::from_fn(|_| {
+                        crate::device_test::warp_heap_buffer(&host.device, 4096, D3D12_HEAP_TYPE_UPLOAD).unwrap()
+                    });
+                    let mut state = Box::<crate::draw::State>::default();
+                    for pass in 0..2 {
+                        let before = list.deferred().kept.len();
+                        assert!(objects.iter().all(|o| !list.kept_for_test(o)));
+                        assert_eq!(list.record.try_pipelines().unwrap().all, 0);
+                        state.check_pipeline_records(&list, &objects);
+                        assert_eq!(list.record.try_pipelines().unwrap().all, 2);
+                        assert_eq!(list.deferred().kept.len(), before + objects.len());
+                        list.close();
+                        assert!(objects.iter().all(|o| list.kept_for_test(o)));
+                        if pass == 0 {
+                            let old = list.id();
+                            list.reset();
+                            assert_ne!(old, list.id());
+                        } else {
+                            list.release();
+                        }
+                        assert!(objects.iter().all(|o| !list.kept_for_test(o)));
+                    }
+                }).join().unwrap();
+            });
+        }
+        eprintln!("{DONE}");
+    }
+
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    #[test]
     #[ignore = "requires an isolated D3D12 software device and enhanced barriers"]
     fn warp_checks_mixed_snapshot_repairs_and_replay() {
         const CHILD: &str = "VODKA_TEST_SNAPSHOT_REPAIRS_CHILD";

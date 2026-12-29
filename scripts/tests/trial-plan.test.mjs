@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { loanNames, reader } from "../lib/trial-report.mjs";
+import { bindingNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = loanNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v28 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = bindingNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v29 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
@@ -88,7 +88,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 661);
+    assert.equal(tried, 662);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -230,7 +230,7 @@ test("complete comparisons preserve cache identity and separate work from reques
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v27" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v28" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;
@@ -507,4 +507,24 @@ test("the worker comparison preserves local reuse and distinguishes transfers fr
     assert.ok(x.afterFirstSample.familyWork.includes(key));
     const d = trialCoverage("complete-combined", report(first)).cumulative;
     assert.equal(d.loanWork.transferred, false);
+});
+
+test("the fused comparison keeps the two-set control and identifies actual paired work", () => {
+    const key = "LARP_PSO_HOLD_REUSE";
+    const ref = trialPlan("complete-combined/" + key + "/combined");
+    assert.equal(ref.timing.set[key], "combined");
+    assert.equal(ref.matched, "complete-combined");
+    assert.equal(trialPlan("complete-combined").timing.set[key], "fused");
+    for (const name of ["combined", "scatter-combined", "direct-combined", "direct-scatter-combined"]) {
+        assert.equal(trialPlan(name).timing.set[key], "combined");
+        assert.throws(() => trialPlan(name + "/" + key + "/fused"), PlanError);
+    }
+    const first = { PH_DIRECT: 9, PH_ROOT: 4, PH_FRESH: 2, PH_DUAL: 4 };
+    const second = { ...first, PH_DUAL: 5, PH_UPGRADE: 1 };
+    const x = trialCoverage("complete-combined", report(first, second));
+    assert.deepEqual(x.afterFirstSample.pipelineRecordWork, { paired: true, fresh: false, upgraded: true });
+    assert.deepEqual(x.cumulative.pipelineRecordWork, { paired: true, fresh: true, upgraded: true });
+    assert.ok(x.afterFirstSample.familyWork.includes(key));
+    const d = trialCoverage("complete-combined", report({ PH_ROOT: 1, PH_DIRECT: 1 })).cumulative;
+    assert.equal(d.pipelineRecordWork.paired, false);
 });

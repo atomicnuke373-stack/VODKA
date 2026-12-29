@@ -361,6 +361,8 @@ const nodeSuites = [
         "v27 rejects failed writes and refuses mixed or damaged samples",
         "v28 separates transferred capacity from posts and misses",
         "v28 rejects failed writes and refuses mixed or damaged samples",
+        "v29 distinguishes two bits first seen together from a direct hold or upgrade",
+        "v29 rejects failed writes and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -384,6 +386,7 @@ const nodeSuites = [
         "upload hold coverage counts savings separately from first occurrences",
         "the recovery arm preserves a ready comparison and requires a successful destination",
         "the worker comparison preserves local reuse and distinguishes transfers from checks",
+        "the fused comparison keeps the two-set control and identifies actual paired work",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -950,6 +953,17 @@ const detileTrial = [
 ];
 const detileWarp = "detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte";
 const detileMarker = "detile parity warp=true cases=198 writes=396";
+
+const pipelineRecords = names("draw::pipeline_holds::ledger::tests", [
+        "exact_address_keys_keep_all_bits_and_hash_the_native_value",
+        "one_bit_never_implies_the_other_even_when_an_address_changes_role",
+        "merged_switches_preserve_order_lifetime_and_variant_exceptions",
+        "selecting_a_new_list_and_recording_reset_forget_all_proofs",
+        "normal_scratch_is_reused_but_an_oversized_map_is_released",
+]);
+const pipelineDiagnostic = [...trials.filter(t => t.startsWith("draw::pipeline_holds::tests::")), ...pipelineRecords];
+const pipelineOwnershipWarp = "host::fed_prelude_tests::warp_checks_fused_pipeline_ownership";
+const pipelineOwnershipMarker = "WARP verified pipeline holds on four recordings across two workers";
 
 const uploadHoldBase = [
     ...names("host::mip_texture_tests", [
@@ -1675,6 +1689,10 @@ export function plan() {
         suite("Upload ownership diagnostics", gpu, "compiler-trials,diagnostics", uploadHoldTrial),
         suite("Upload ownership WARP", gpu, "compiler-trials", [uploadHoldWarp], uploadHoldMarker),
         suite("Upload ownership WARP diagnostics", gpu, "compiler-trials,diagnostics", [uploadHoldWarp], uploadHoldMarker),
+        suite("Pipeline records", gpu, "compiler-trials", pipelineRecords),
+        suite("Pipeline record diagnostics", gpu, "compiler-trials,diagnostics", pipelineDiagnostic),
+        suite("Pipeline ownership WARP", gpu, "compiler-trials", [pipelineOwnershipWarp], pipelineOwnershipMarker),
+        suite("Pipeline ownership WARP diagnostics", gpu, "compiler-trials,diagnostics", [pipelineOwnershipWarp], pipelineOwnershipMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

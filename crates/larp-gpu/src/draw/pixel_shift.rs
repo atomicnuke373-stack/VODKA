@@ -357,10 +357,7 @@ impl Ticket {
         })?;
         let restore = if switch {
             let id = next.pso.as_raw() as usize;
-            if state.noted_pipelines.insert(id) {
-                list.used_pipeline(name);
-            }
-            state.keep_unk(list, id, Some(&next.unknown));
+            state.retain_variant(list, id, name, &next.unknown);
             // SAFETY: this is an open list with the identical verified root
             // and the selected mesh, graphics state and complete PS image.
             next.first
