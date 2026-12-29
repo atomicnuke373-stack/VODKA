@@ -335,6 +335,29 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const rangeBase = [
+    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    ...names("shadow::range_bookkeeping_tests", [
+        "pending_matches_a_list_searched_from_the_start",
+        "flights_free_the_same_ranges_in_the_same_order_as_a_plain_map",
+    ]),
+    ...names("shadow::taken_memory_tests", [
+        "joined_reuses_storage_and_preserves_nested_and_touching_ranges",
+        "outside_ranges_keeps_writes_across_gaps_and_skips_nested_writes",
+    ]),
+    "shadow::snapshot_pool_tests::snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers",
+];
+const rangeChecks = [
+    ...rangeBase,
+    ...names("shadow::snapshot_ranges::tests", [
+        "snapshot_modes_are_explicit_and_exclude_mixed_runs",
+        "every_pair_of_cuts_agrees_with_the_original_and_an_independent_bitmap",
+        "promotion_reuses_the_original_declaration_position_and_excludes_itself",
+        "nested_touching_and_empty_cuts_spill_then_coalesce_without_losing_parts",
+        "retirement_redeclaration_and_repeated_flights_keep_every_snapshot_byte",
+    ]),
+];
+
 const workBase = [
     "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
     "rt::prebuilt_tests::unconfirmed_names_miss_without_disturbing_sorted_lookups",
@@ -687,6 +710,9 @@ export function plan() {
         suite("Live table diagnostics", gpu, "compiler-trials,diagnostics", workChecks),
         suite("Live table resources", gpu, "compiler-trials", [workResources], workMarker),
         suite("Live table diagnostic resources", gpu, "compiler-trials,diagnostics", [workResources], workMarker),
+        suite("CPU snapshot control", gpu, "continuation", rangeBase),
+        suite("CPU snapshot ranges", gpu, "compiler-trials", rangeChecks),
+        suite("CPU snapshot diagnostics", gpu, "compiler-trials,diagnostics", rangeChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

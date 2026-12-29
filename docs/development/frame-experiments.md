@@ -521,3 +521,20 @@ Always retain one reference per distinct resource in first-use order. Compare th
 One cache writer owns two pairs of vectors. Small tables can use up to 4,096 entries and larger ones up to 32,768. Larger requests bypass both pairs. The idle storage bound is 720 KiB per cache, with no additional video memory. Round new requests up to 256 entries and decline reuse beyond 512 excess entries. This limits extra CPU capacity over the original request to 10 KiB if the upload fails. Keep the actual arrays on failure for per-list fallback and in diagnostics for CPU validation. Stale cache retirement carries the spare capacity with it. No prepared shader, persistent pipeline or disk cache changes.
 
 The [Windows checks](check-experiments.md) cover repeated identities, collisions in the low bits, first-use order, stale retirement and separate fallback arrays. The isolated WARP resource check walks three real test buffers with a simulated upload callback and canceled producers. The shader readback is a separate check. Compare the CPU work with the original and alternate GPU search paths. Check memory retained between scenes, upload failures, table rebuild frequency and frame tails. Include cold workloads with many distinct resources. Extra comparisons can cost time if most buffers are unique.
+
+## Planning CPU snapshots before GPU writes
+
+CPU mirrors need a snapshot of the original bytes before the GPU writes them. Several declarations can overlap. Recopying an earlier part can lose the bytes needed for a later comparison. Closed ranges stop refreshes but do not cover a snapshot until promoted. Keep every declaration and the existing flight counts.
+
+With `compiler-trials`, without `continuation`, with `LARP_NO_MODS=1` and no joint profile, compare `LARP_SNAPSHOT_RANGES` as follows.
+
+| Value | Pending range handling |
+| --- | --- |
+| Unset | Original range subtraction with a fresh vector for every overlapping declaration |
+| `inline` | Subtract directly from ordered gaps. Hold four gaps inline and spill for larger sets |
+| `bounds` | Also skip a scan when the entire new range lies outside the extent of prior declarations |
+| `check` | Compute both the bounded plan and the original. Report a mismatch and always issue the original |
+
+Extents include closed ranges and can be wider than needed after partial retirement. That can only cost another scan. Complete retirement resets the extents. Keep separate ranges on both sides of an empty interior cut. The same existing lock protects planning and publication. No new locks, GPU work, snapshot bytes, driver inputs or cache identities are required. Card-only writes keep their original path.
+
+Run [focused checks](check-experiments.md) and an unscored `check` session before timing. Any mismatch disqualifies the experiment. Inspect snapshot bytes, phase time, copy-back races, overlapping flights, closed-to-written transitions, in-order and reverse streams and partial retirement. A saving in temporary range allocations says nothing about how many GPU buffers were made. Compare `inline` and `bounds` separately if a broad range repeatedly overlaps many smaller ones.

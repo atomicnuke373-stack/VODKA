@@ -54,6 +54,8 @@ use crate::host::{HostList, host};
 
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
 mod objdirect;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod snapshot_ranges;
 
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod object_probe;
@@ -749,6 +751,8 @@ pub(crate) fn relay_fetched(number: u64) {
 /// to refreshes and with no snapshot (nothing of them is put back).
 #[derive(Default)]
 struct Pending {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    bounds: snapshot_ranges::Bounds,
     list: Vec<(usize, usize)>,
     set: crate::host::FastSet<(usize, usize)>,
     closed: crate::host::FastSet<(usize, usize)>,
@@ -761,6 +765,8 @@ impl Pending {
 
     fn push(&mut self, range: (usize, usize)) {
         if self.set.insert(range) {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            self.bounds.include(range);
             self.list.push(range);
         }
     }
@@ -775,12 +781,52 @@ impl Pending {
             }
             kept
         });
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.list.is_empty() {
+            self.bounds = snapshot_ranges::Bounds::default();
+        }
     }
 
     /// Whether `range` is declared only as closed ([`Shadow::closing`]).
     fn closed(&self, range: &(usize, usize)) -> bool {
         !self.closed.is_empty() && self.closed.contains(range)
     }
+}
+
+// Keep the original subtraction as a control, including the zero-size
+// parts filtered when queuing snapshot copies.
+fn snapshot_parts(
+    pending: &Pending,
+    range: (usize, usize),
+    inside: impl Fn((usize, usize)) -> (usize, usize),
+) -> Vec<(usize, usize)> {
+    let mut parts = vec![inside(range)];
+    for &(a, e) in pending.iter() {
+        // (Most declared ranges lie elsewhere in the copy. A closed
+        // range has no bytes in the snapshot.)
+        if e <= range.0 || a >= range.1 || (a, e) == range || pending.closed(&(a, e)) {
+            continue;
+        }
+        let (a, e) = inside((a, e));
+        let mut rest = Vec::with_capacity(parts.len() + 1);
+        for (from, to) in parts {
+            if e <= from || a >= to {
+                rest.push((from, to));
+                continue;
+            }
+            if from < a {
+                rest.push((from, a));
+            }
+            if e < to {
+                rest.push((e, to));
+            }
+        }
+        parts = rest;
+        if parts.is_empty() {
+            break;
+        }
+    }
+    parts
 }
 
 impl std::ops::Deref for Pending {
@@ -3435,6 +3481,8 @@ impl Shadow {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
         let range = (address, address + len);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mode = snapshot_ranges::mode();
         let mut pending = locked(&self.pending, 2);
         #[cfg(feature = "diagnostics")]
         {
@@ -3469,32 +3517,12 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-            if parts.is_empty() {
-                break;
-            }
-        }
+        let inside = |(a, e)| self.inside(a, e - a);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let plan = snapshot_ranges::plan(&mut pending, range, inside, mode);
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let plan = snapshot_parts(&pending, range, inside);
+        let parts = plan.as_slice();
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
@@ -3526,7 +3554,7 @@ impl Shadow {
         SNAP_STATS[10].fetch_add(taken as u64, Ordering::Relaxed);
         let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data as usize;
-        snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+        snaps.extend(parts.iter().copied().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
