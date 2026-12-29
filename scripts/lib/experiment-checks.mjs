@@ -130,6 +130,13 @@ const firstUseTrial = [
         "spread_splits_existing_lanes_without_merging_distinct_locks",
         "spread_keeps_the_same_object_protected_while_an_old_collision_can_bind",
     ]),
+    ...names("pipeline::make::prebind::first_tests", [
+        "first_use_lists_bind_the_exact_pipeline_type_and_object_name",
+        "first_use_lists_reject_empty_duplicate_malformed_and_oversized_requests",
+        "cancellation_before_call_can_retry_without_reopening_a_finished_or_failed_bind",
+        "first_use_selection_keeps_locking_and_startup_requirements",
+        "request_during_a_busy_stripe_skips_the_driver_and_reopens_only_the_cancelled_slot",
+    ]),
 ];
 
 const trials = [
@@ -259,6 +266,10 @@ const nodeSuites = [
         "reject misleading guard records and mixed timing inputs",
         "spread timing keeps actual API time separate even under a long wait",
         "exclude mixed guard settings before filtering and across training walks",
+        "first-use lists require actual guarded driver stalls for a base object",
+        "first-use selection rejects unguarded mixed primed or ambiguous training data",
+        "first-use ranking counts sessions before the lower median and retains stage tags",
+        "first-use ranking preserves the full 512 slot limit for mixed graphics and compute",
     ]],
     ["presentmon", [
         "two metric formats and exact QPC deltas keep all application intervals",

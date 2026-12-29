@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createInterface } from "node:readline";
-import { addBind, addTiming, selectKeys, MAX_KEYS, MIN_US } from "./lib/pipeline-stalls.mjs";
+import { addBind, addFirst, addTiming, selectFirstKeys, selectKeys, MAX_KEYS, MIN_US } from "./lib/pipeline-stalls.mjs";
 
 async function readLog(file, collect = addBind) {
     const initial = await stat(file);
@@ -12,6 +12,7 @@ async function readLog(file, collect = addBind) {
     }
     const totals = new Map();
     let launched = false;
+    let sawBind = false;
     let finished = false;
     const hash = createHash("sha256");
     const stream = createReadStream(file, { encoding: "utf8" });
@@ -19,7 +20,7 @@ async function readLog(file, collect = addBind) {
     try {
         for await (const line of lines) {
             if (line.startsWith("[launcher] Play • ")) {
-                if (launched || totals.size) throw new Error("Provide one session per control log.");
+                if (launched || sawBind || totals.size) throw new Error("Provide one session per control log.");
                 launched = true;
                 continue;
             }
@@ -29,6 +30,13 @@ async function readLog(file, collect = addBind) {
                 }
                 finished = true;
                 continue;
+            }
+            // A filtered record still belongs to a session. Do not silently
+            // join launches when a repeat or a fast API call was outside it.
+            if (collect === addFirst && line.includes("SetPipelineState") &&
+                line.replace(/\x1b\[[0-9;]*m/g, "").includes("PSO bind: SetPipelineState")) {
+                if (finished) throw new Error("Unexpected bind after Play finished.");
+                sawBind = true;
             }
             if (collect(totals, line)) {
                 if (finished) throw new Error("Unexpected bind after Play finished.");
@@ -58,6 +66,8 @@ async function main(args) {
         console.log(JSON.stringify({ thresholdUs: MIN_US, groups }, null, 2));
         return;
     }
+    const first = args[0] === "--first";
+    if (first) args.shift();
     const json = args[0] === "--json";
     if (json) args.shift();
     let limit = 128;
@@ -68,11 +78,11 @@ async function main(args) {
     }
     if (args.length < 2 || args.length > 16 || args.some(s => s.startsWith("-"))
         || limit < 1 || limit > MAX_KEYS) {
-        throw new Error("Use node scripts/pipeline-stalls.mjs [--json] [--limit 1..512] control1.log control2.log [...]");
+        throw new Error("Use node scripts/pipeline-stalls.mjs [--first] [--json] [--limit 1..512] control1.log control2.log [...]");
     }
     const runs = [];
-    for (const file of args) runs.push(await readLog(file));
-    const report = selectKeys(runs, limit);
+    for (const file of args) runs.push(await readLog(file, first ? addFirst : addBind));
+    const report = first ? selectFirstKeys(runs, limit) : selectKeys(runs, limit);
     console.log(json ? JSON.stringify(report, null, 2) : report.value);
 }
 

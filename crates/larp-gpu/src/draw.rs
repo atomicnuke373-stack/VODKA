@@ -10717,7 +10717,7 @@ impl State {
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // not run on two threads at once (`FirstBind`, #2624).
             let set_pipeline = || unsafe { l.SetPipelineState(pso) };
-            if let Some(trace) = &p.bind_trace {
+            if let Some(trace) = p.bind_trace.as_deref() {
                 // Keep the outer timer for contention. Time the API inside
                 // the first-bind guard so waiting cannot train a warm-up.
                 let mut api_us = 0;

@@ -50,12 +50,13 @@ function recordWait(group, sample) {
     result.otherUs += sample.elapsed - sample.api - read.us;
 }
 
-function event(line, training) {
+function event(line, training, first = false) {
     if (line.includes("[logging: dropped ")) throw new Error("This log has dropped events.");
     if (training && line.includes("PSO prebind:")) throw new Error("Use an unprimed control log.");
     if (!line.includes("SetPipelineState")) return null;
     line = line.replace(color, "");
     if (!marker.test(line)) return null;
+    if (first && line.includes("\ufffd")) throw new Error("Unreadable first-use record.");
     // Do not silently ignore a malformed API field and rank its outer timer.
     const row = Object.create(null);
     for (const [, key, raw] of line.matchAll(field)) {
@@ -74,11 +75,15 @@ function event(line, training) {
         || !["true", "false"].includes(row.prewarmed)) {
         throw new Error("Incomplete or invalid bind record.");
     }
+    if (first && (line.match(/(?:^|\s)(?:elapsed_us|bind|kind|prewarmed|blob)=/g)?.length ?? 0) !== 5) {
+        throw new Error("Ambiguous first-use record.");
+    }
     const elapsed = duration(row.elapsed_us);
     const api = row.api_us === undefined ? null : duration(row.api_us);
     if (api !== null && api > elapsed) throw new Error("API time exceeds elapsed time.");
     const primed = row.prewarmed === "true";
     if (training && primed) throw new Error("Training needs unprimed control logs.");
+    if (first && !("variant" in row)) throw new Error("First-use selection needs an explicit variant flag.");
     const variant = row.variant === "true";
     const wait = readWait(row, line, elapsed, api);
     return { key: row.blob, kind: row.kind, bind: row.bind, elapsed, api, primed, variant, wait };
@@ -153,7 +158,32 @@ export function addBind(totals, line) {
     return true;
 }
 
+// One selected slot warms at most one host object. Rank one measured
+// driver call per description per session, without accumulating repeats
+// or time spent waiting behind another worker.
+export function addFirst(totals, line) {
+    const sample = event(line, true, true);
+    if (!sample) return false;
+    if (!sample.wait || sample.api === null) throw new Error("First-use selection needs current guard and API timings.");
+    observe(totals, sample);
+    if (sample.variant || sample.bind !== "first" || sample.api < MIN_US ||
+        !["ready", "busy_first"].includes(sample.wait.state)) return false;
+    const key = (sample.kind === "compute" ? "c" : "g") + sample.key;
+    totals.set(key, Math.max(totals.get(key) ?? 0, sample.api));
+    if (totals.size > maxKeysPerRun) throw new Error("Too many pipeline names in one log.");
+    return true;
+}
+
+export function selectFirstKeys(runs, limit = 128) {
+    return ranked(runs, limit, true);
+}
+
 export function selectKeys(runs, limit = 128) {
+    return ranked(runs, limit, false);
+}
+
+function ranked(runs, limit, first) {
+    const name = first ? /^[gc][0-9a-f]{32}$/ : blob;
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_KEYS) {
         throw new Error("Expected a limit from 1 through 512.");
     }
@@ -168,7 +198,7 @@ export function selectKeys(runs, limit = 128) {
         }
         policy = combine(policy, policies.get(totals));
         for (const [key, value] of totals) {
-            if (typeof key !== "string" || !blob.test(key) || !Number.isSafeInteger(value) || value < MIN_US) {
+            if (typeof key !== "string" || !name.test(key) || !Number.isSafeInteger(value) || value < MIN_US) {
                 throw new Error("Invalid per-run total.");
             }
             if (!seen.has(key)) seen.set(key, []);
@@ -186,10 +216,11 @@ export function selectKeys(runs, limit = 128) {
     }
     ranks.sort((a, b) => b.runs - a.runs || b.lowerMedianUs - a.lowerMedianUs
         || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
-    if (!ranks.length) throw new Error("No repeated graphics stalls met the selection rule.");
+    if (!ranks.length) throw new Error(first ? "No repeated first-use stalls met the selection rule." :
+        "No repeated graphics stalls met the selection rule.");
     const selected = ranks.slice(0, limit);
     return {
         sessions: runs.length, observed: seen.size, recurring: ranks.length, selected,
-        value: "keys:" + selected.map(r => r.key).join(","),
+        value: (first ? "first:" : "keys:") + selected.map(r => r.key).join(","),
     };
 }

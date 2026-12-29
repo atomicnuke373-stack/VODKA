@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { addBind, addTiming, parseBind, selectKeys, MAX_KEYS } from "../lib/pipeline-stalls.mjs";
+import { addBind, addFirst, addTiming, parseBind, selectFirstKeys, selectKeys, MAX_KEYS } from "../lib/pipeline-stalls.mjs";
 
 const name = i => i.toString(16).padStart(32, "0");
 const a = name(10), b = name(11), c = name(12);
@@ -238,4 +238,68 @@ test("exclude mixed guard settings before filtering and across training walks", 
     assert.throws(() => selectKeys([unknown, original, spread]));
     assert.throws(() => selectKeys([spread, walk("e", line(a, 777))]));
     assert.throws(() => selectKeys([walk("f", line(a, 650)), walk("g", line(a, 700) + " api_us=611")]));
+});
+
+const cold = (key, api = 620, kind = "graphics", bind = "first", wait = "ready", slots = 4096) =>
+    traced(wait, 10, slots, key, api, api + 500, bind).replace('kind="graphics"', 'kind="' + kind + '"') +
+    " variant=false";
+
+test("first-use lists require actual guarded driver stalls for a base object", () => {
+    const data = new Map();
+    for (const row of [
+        cold(a, 499), cold(a, 720, "compute", "repeat"), cold(b, 800, "graphics", "concurrent_first"),
+        cold(c, 710, "compute", "first", "busy_done"), cold(b).replace("variant=false", "variant=true"),
+        traced("none", 0, 0, a, 700) + " variant=false", "unrelated message",
+    ]) assert.equal(addFirst(data, row), false);
+    assert.equal(data.size, 0);
+    for (const row of [cold(a, 500), cold(a, 970), cold(a, 830), cold(a, 620, "compute", "first", "busy_first")]) {
+        assert.equal(addFirst(data, row), true);
+    }
+    assert.deepEqual([...data], [["g" + a, 970], ["c" + a, 620]]);
+});
+
+test("first-use selection rejects unguarded mixed primed or ambiguous training data", () => {
+    for (const row of [
+        line(a, 999), traced("ready", 1, 4096), cold(a).replace("variant=false", "variant=0"),
+        cold(a).replace("prewarmed=false", "prewarmed=true"), cold(a).replace("guard_us=10", "guard_us=9999"),
+        cold(a).replace("larp_gpu::draw", "launcher"), cold(a).replace("api_us=620", ""),
+        "[logging: dropped 10]", "INFO PSO prebind: first-use totals", cold(a) + " blob=" + a,
+        cold(a) + ' kind="broken', cold(a) + ' elapsed_us="', cold(a) + ' \ufffd',
+    ]) assert.throws(() => addFirst(new Map(), row));
+    const totals = new Map();
+    addFirst(totals, cold(a));
+    assert.throws(() => addFirst(totals, cold(b, 10, "compute", "repeat", "ready", 64)));
+    const second = new Map();
+    addFirst(second, cold(a, 590, "graphics", "first", "busy_first", 64));
+    assert.throws(() => selectFirstKeys([{ id: "a", totals }, { id: "b", totals: second }]));
+});
+
+test("first-use ranking counts sessions before the lower median and retains stage tags", () => {
+    const left = run("left", [["g" + a, 501], ["c" + b, 999], ["c" + c, 2201]]);
+    const right = run("right", [["g" + a, 551], ["c" + b, 720]]);
+    const third = run("third", [["g" + a, 600]]);
+    const result = selectFirstKeys([left, right, third]);
+    assert.equal(result.value, "first:g" + a + ",c" + b);
+    assert.deepEqual(result.selected, [
+        { key: "g" + a, runs: 3, lowerMedianUs: 551 },
+        { key: "c" + b, runs: 2, lowerMedianUs: 720 },
+    ]);
+    assert.equal(selectFirstKeys([left, right], 1).value, "first:c" + b);
+    assert.throws(() => selectFirstKeys([left, left]));
+    assert.throws(() => selectFirstKeys([left, run("only", [["g" + c, 800]])]));
+    assert.throws(() => selectKeys([left, right]));
+    for (const bad of [a, "g" + a.toUpperCase(), "x" + a, "g" + a + " ", "gc" + a]) {
+        assert.throws(() => selectFirstKeys([left, run("other", [[bad, 600]])]));
+    }
+});
+
+test("first-use ranking preserves the full 512 slot limit for mixed graphics and compute", () => {
+    const entries = Array.from({ length: MAX_KEYS + 1 }, (_, i) => [(i % 2 ? "c" : "g") + name(i), 501 + i]);
+    const logs = [run("a", entries), run("b", entries.slice().reverse())];
+    const selected = selectFirstKeys(logs, MAX_KEYS);
+    assert.equal(selected.selected.length, 512);
+    assert.equal(selected.value.length, 6 + 512 * 34 - 1);
+    assert.equal(selected.value.split(",").length, MAX_KEYS);
+    assert.equal(selected.value.endsWith("c" + name(1)), true);
+    assert.throws(() => selectFirstKeys(logs, MAX_KEYS + 1));
 });

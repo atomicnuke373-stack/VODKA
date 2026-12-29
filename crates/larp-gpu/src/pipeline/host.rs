@@ -970,6 +970,38 @@ impl Stage {
     }
 }
 
+/// Startup selection belongs to the host object that was actually
+/// built. Keep the existing optional timer independent of this choice.
+/// The ordinary build still stores just the optional timer.
+pub(crate) struct BindRecord {
+    trace: Option<Box<BindTrace>>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    slots: [Option<u16>; 2],
+}
+
+impl BindRecord {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pub(super) fn first_slot(&self, compute: bool) -> Option<u16> {
+        self.slots[usize::from(compute)]
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    pub(crate) fn is_none(&self) -> bool {
+        self.trace.is_none()
+    }
+
+    pub(crate) fn as_deref(&self) -> Option<&BindTrace> {
+        self.trace.as_deref()
+    }
+
+    pub(super) fn as_deref_mut(&mut self) -> Option<&mut BindTrace> {
+        self.trace.as_deref_mut()
+    }
+}
+
 /// Allocated once per host PSO only when tracing is enabled. First use is
 /// scoped to State::bind, independent of any prebind during creation.
 pub(crate) struct BindTrace {
@@ -984,7 +1016,7 @@ fn parse_bind_trace_us(raw: Option<&str>) -> u64 {
 }
 
 impl BindTrace {
-    fn new(blob: String) -> Option<Box<Self>> {
+    fn new(blob: String) -> BindRecord {
         static US: OnceLock<u64> = OnceLock::new();
         let us = *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()));
         // The isolated, unscored timing audit needs the slow PSO's
@@ -993,7 +1025,11 @@ impl BindTrace {
         // before adapter selection never latches an incorrect choice.
         #[cfg(feature = "compiler-trials")]
         let us = if crate::joint::auditing() { 500 } else { us };
-        Self::with_threshold(blob, us)
+        BindRecord {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            slots: crate::pipeline::make::first_slots(&blob),
+            trace: Self::with_threshold(blob, us),
+        }
     }
 
     fn with_threshold(blob: String, threshold_us: u64) -> Option<Box<Self>> {
@@ -1060,7 +1096,7 @@ const FIRST_BIND_STRIPES: usize = 64;
 static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
     [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
 
-fn first_bind_lock_enabled() -> bool {
+pub(super) fn first_bind_lock_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
 }
@@ -1139,6 +1175,11 @@ impl BindWait {
         };
         held
     }
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+pub(super) fn prebind_stripe_for_test(key: usize) -> &'static Mutex<()> {
+    first_bind_turn(key).0
 }
 
 impl FirstBind {
@@ -1255,7 +1296,7 @@ pub(crate) struct BuiltPipeline {
     pub(crate) decal_route: Option<decal_route::Profile>,
     #[cfg(feature = "compiler-trials")]
     pub(crate) root_screen: Option<Box<crate::draw::root_observer::Profile>>,
-    pub(crate) bind_trace: Option<Box<BindTrace>>,
+    pub(crate) bind_trace: BindRecord,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).

@@ -41,6 +41,8 @@ use super::{Shader, headroom};
 use super::host::{GraphicsState, HostPipeline};
 
 mod prebind;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(super) use prebind::first_slots;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
@@ -694,8 +696,13 @@ impl Pending {
         if keep {
             // No queue lock here. Only startup workers may exercise a retained
             // PSO while it is private, before publishing it to draw/dispatch.
-            if let (Some(target), Some(p)) = (prebind_target.get(), made.as_mut()) {
-                prebind::record(self, p, target);
+            if prebind_on_worker && (is_compute || keep_preload) && let Some(p) = made.as_mut() {
+                let target = prebind_target.get();
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let target = target.or_else(|| p.bind_trace.first_slot(p.compute).map(prebind::Target::First));
+                if let Some(target) = target {
+                    prebind::record(self, p, target);
+                }
             }
             let kept = if compute {
                 &KEPT_COMPUTE

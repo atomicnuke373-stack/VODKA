@@ -447,6 +447,23 @@ Use `LARP_PSO_BIND_HANDOFF=wide` only with the native Windows `compiler-trials` 
 
 Every call still reaches the driver. All call sites, variants and startup workers use the same table selection for the process. A waiter may release its lock early only after an acquire load sees the release from its own object's completed first bind. A collision and a failed first call leave the other object's first-use requirement intact. Later calls still use the existing single-load shortcut.
 
+### Select slow first calls by type
+
+An unprimed trace can show long driver calls on compute and graphics pipelines. A long wait on a shared lock has a different cause. To target both kinds, use two to sixteen private logs from separate, completed control processes with the same adapter, driver, build, cache preparation, route and lock mode. Leave prebinding unset and use `LARP_PSO_BIND_TRACE_US=500`. Keep those logs and the resulting keys private.
+
+```text
+node scripts/pipeline-stalls.mjs --first --json --limit 128 control1.log control2.log
+node scripts/pipeline-stalls.mjs --first --limit 128 control1.log control2.log
+```
+
+Only an unprimed base object's first driver call of at least 500 µs with a `ready` or `busy_first` guard qualifies. Count the largest such API time per type and blob once per session. Require at least two sessions and at least half the input sessions. Rank by session count, lower median cost, then key. Every input must have eligible events. Check the reported selection before using it. Repeated eligible lines from copied logs, missing or mixed trace formats, dropped records, priming and incomplete launcher sessions can invalidate the comparison. The tool cannot verify the driver or route. The original graphics selector is still available without `--first`.
+
+Set `LARP_PSO_PREBIND` to the second command's single output line in a new trial process. A `first:` list admits up to 512 comma-separated entries, each a lowercase `c` for compute or `g` for graphics followed by 32 lowercase hex digits. It requires native Windows, `compiler-trials` without `continuation`, `LARP_RT=hardware`, `LARP_NO_MODS=1`, the first-bind lock and no joint override. Keep all other choices fixed. Compare against `LARP_PSO_PREBIND=0` on a fresh process. Keep the exact list fixed for all candidate walks.
+
+Only existing retained startup objects that have not been requested can use a slot. There is no new compilation request or GPU submission. The worker checks again after acquiring its first-bind lock. A cancellation before the driver call restores the guard and frees the typed slot for a later matching worker. A setup or close failure disables further admissions. Compare counts in `PSO prebind: first-use selection` and `PSO prebind: first-use totals`. Require successful calls of the intended kinds, zero failures, and paired traces showing whether the original stalls remain. A hit on a duplicate description may leave the object used in play cold. Do not interpret the sum of the selected costs as saved frame time.
+
+With tracing off, compare time to play, warm frame times, 1% lows and p99 stalls. Check matched visuals, motion and a separate warm restart on both hardware families. A one-time improvement near startup may leave sustained performance unchanged. This reuses the existing driver, private command list and runtime switch. It changes no prepared shader, graphics manifest, pipeline key or player dependency.
+
 ### Collision checks
 
 The first attempt took twelve high bits from the existing address mix. That left 13,219 unrelated first uses behind a busy lock in a synthetic case with closely spaced addresses. With the second address calculation that count was zero for the same inputs. In a different mixed case the original 64 locks gave 23,020 such waits, twelve high bits gave 120 and the revised table gave 48. This model used 12,288 simultaneous bursts and 225,112 requested binds for the mixed case. Only 1,763 of those bursts finished earlier in the model. An intentionally repetitive stride case still gave 12,011 collisions on the revised table. The model assumes fixed service times, ignores operating system scheduling and does not measure driver or frame time.
