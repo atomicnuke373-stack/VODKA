@@ -8194,7 +8194,7 @@ impl Sent {
     }
 
     #[cfg(feature = "compiler-trials")]
-    fn confirmed_shift_zero(&self, list: u64, param: u32, index: u32, dwords: u32) -> bool {
+    fn confirmed_shift_image(&self, list: u64, param: u32, index: u32, dwords: u32) -> Option<&[u32]> {
         if self.epochs[1].0 != list
             || param >= 64
             || index >= dwords
@@ -8204,14 +8204,18 @@ impl Sent {
             || self.dirty[1] & (1u64 << param) != 0
             || self.slots[1][param as usize].kind != Some(Arg::Constants)
         {
-            return false;
+            return None;
         }
         let mut matches = self.const_params[1].iter().filter(|(p, _)| *p == param);
-        let Some((_, words)) = matches.next() else {
-            return false;
-        };
+        let (_, words) = matches.next()?;
         let words = words.words();
-        words.len() == dwords as usize && words[index as usize] == 0 && matches.next().is_none()
+        (words.len() == dwords as usize && words[index as usize] == 0 && matches.next().is_none())
+            .then_some(words)
+    }
+
+    #[cfg(feature = "compiler-trials")]
+    fn confirmed_shift_zero(&self, list: u64, param: u32, index: u32, dwords: u32) -> bool {
+        self.confirmed_shift_image(list, param, index, dwords).is_some()
     }
 
     #[inline]
@@ -18752,11 +18756,9 @@ impl State {
             let handled = if let Some(batch) = packed {
                 let live = self.kept_list == list.id()
                     && self.host_pipeline == p.pso.as_raw() as usize
-                    && self.host_roots[1] == p.root.as_raw() as usize
-                    && self.sent.confirmed_shift_zero(list.id(), param, dword, batch.width());
+                    && self.host_roots[1] == p.root.as_raw() as usize;
                 let words = if live {
-                    self.sent.const_params[1].iter().find(|(slot, _)| *slot == param)
-                        .map(|(_, data)| data.words())
+                    self.sent.confirmed_shift_image(list.id(), param, dword, batch.width())
                 } else {
                     None
                 };
@@ -20568,6 +20570,7 @@ mod tests {
         sent.const_words_mut(1, 4)
             .set_words(&[1, 2, 3, 4, 5, 6, 0, 8]);
         assert!(sent.confirmed_shift_zero(7, 4, 6, 8));
+        assert_eq!(sent.confirmed_shift_image(7, 4, 6, 8), Some(&[1, 2, 3, 4, 5, 6, 0, 8][..]));
         for args in [
             (8, 4, 6, 8),
             (7, 5, 6, 8),

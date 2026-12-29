@@ -16,9 +16,12 @@ mod readback;
 
 const STRIDE: u32 = 16;
 const SHORT: u32 = 4;
-const PREFIX_FLAGS: u64 = 5 * 4;
-const TAIL_FLAGS: u64 = PREFIX_FLAGS + 4 * SPLIT as u64;
-const _: () = assert!(SPLIT == 6 && PART_BYTES == 12 && TAIL_FLAGS + 4 * SPLIT as u64 <= SPLIT_BYTES);
+const ROWS: u64 = 5 * 4;
+const THIRD_FULL: u64 = 14 * 4;
+const FINAL_FLAGS: u64 = 15 * 4;
+const LAST: u64 = 17 * 4;
+const _: () = assert!(SPLIT == 6 && PART_BYTES == 12 && LAST + 4 == SPLIT_BYTES);
+const _: () = assert!(ROWS + 4 * PART_BYTES == LAST && ROWS + 3 * PART_BYTES == THIRD_FULL);
 const _: () = assert!(SHORT as u64 * STRIDE as u64 <= SPLIT_BYTES);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -154,8 +157,8 @@ fn signature(
 // Up to four records fit in the ordinary 72-byte reservation. For
 // five or six parts, emit a full-row prefix count and one variable
 // record. Only one-dimensional work can have a nonempty prefix.
-// The two sets of predicate words preserve the ordinary dispatch-only
-// fallback if a later bind cannot confirm all neighbouring constants.
+// The remaining thirteen words hold complete ordinary rows and
+// predicates for any later fallback. No second reservation is needed.
 const WRITE: &str = r#"    if (!active) {
         return;
     }
@@ -184,9 +187,21 @@ const WRITE: &str = r#"    if (!active) {
     dst_args[2] = min(PART, groups.x - last_base);
     dst_args[3] = groups.y;
     dst_args[4] = groups.z;
-    for (uint i = 0u; i < SPLIT; i++) {
-        dst_args[5u + i] = i < complete ? 1u : 0u;
-        dst_args[5u + SPLIT + i] = i == complete ? 1u : 0u;
+    uint rows = limit_parts == 5u ? 4u : 3u;
+    for (uint i = 0u; i < rows; i++) {
+        uint base = i * PART;
+        uint at = 5u + 3u * i;
+        dst_args[at] = groups.x > base ? min(PART, groups.x - base) : 0u;
+        dst_args[at + 1u] = groups.y;
+        dst_args[at + 2u] = groups.z;
+    }
+    if (limit_parts == 5u) {
+        dst_args[17] = complete == 4u ? 1u : 0u;
+    } else {
+        dst_args[14] = complete > 3u ? 1u : 0u;
+        dst_args[15] = complete == 3u ? 1u : 0u;
+        dst_args[16] = complete == 4u ? 1u : 0u;
+        dst_args[17] = complete == 5u ? 1u : 0u;
     }
 }
 "#;
@@ -286,18 +301,25 @@ impl Batch<'_> {
                 #[cfg(feature = "diagnostics")]
                 crate::trial_counts::SPLIT_GROUPED.add(1);
             } else {
-                // No fast command was issued. Use the existing signature
-                // and CPU base writes. In the long form one predicate
-                // selects a full row and one selects the last row. At
-                // most one of these is nonzero at any index.
+                // No fast command was issued. The first four rows of five
+                // or three of six are ready to use. For six, word 17
+                // selects both a full row at index 4 and the tail at 5.
+                // A given index can never run both a full and a tail row.
                 for i in 0..self.parts {
                     list.SetComputeRoot32BitConstant(param, i * PART, index);
                     let offset = u64::from(i);
                     if let Some(full) = self.full {
-                        if i + 1 < self.parts {
-                            list.ExecuteIndirect(ordinary, 1, full, 4, Some(args), at + PREFIX_FLAGS + offset * 4);
+                        let rows = if self.parts == 5 { 4 } else { 3 };
+                        if i < rows {
+                            list.ExecuteIndirect(ordinary, 1, args, at + ROWS + offset * PART_BYTES, None, 0);
+                        } else {
+                            if i + 1 < self.parts {
+                                let flag = if i == 3 { THIRD_FULL } else { LAST };
+                                list.ExecuteIndirect(ordinary, 1, full, 4, Some(args), at + flag);
+                            }
+                            let tail = if self.parts == 5 { LAST } else { FINAL_FLAGS + (offset - 3) * 4 };
+                            list.ExecuteIndirect(ordinary, 1, args, at + 8, Some(args), at + tail);
                         }
-                        list.ExecuteIndirect(ordinary, 1, args, at + 8, Some(args), at + TAIL_FLAGS + offset * 4);
                     } else {
                         list.ExecuteIndirect(ordinary, 1, args, at + offset * u64::from(STRIDE) + 4, None, 0);
                     }

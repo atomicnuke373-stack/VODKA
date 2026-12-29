@@ -84,9 +84,20 @@ fn layout(out: &mut [u32], n: u32, [x, y, z]: [u32; 3]) {
             remaining -= PART;
         }
         out[..5].copy_from_slice(&[count, count * PART, remaining.min(PART), y, z]);
-        for i in 0..SPLIT as usize {
-            out[5 + i] = u32::from(i < count as usize);
-            out[11 + i] = u32::from(i == count as usize);
+        let mut left = x;
+        let rows = if n == 5 { 4 } else { 3 };
+        for row in out[5..].chunks_exact_mut(3).take(rows) {
+            row.copy_from_slice(&[left.min(PART), y, z]);
+            left = left.saturating_sub(PART);
+        }
+        if n == 5 {
+            out[17] = u32::from(count == 4);
+        } else {
+            out[14] = u32::from(count >= 4);
+            out[15..18].fill(0);
+            if count >= 3 {
+                out[12 + count as usize] = 1;
+            }
         }
     }
 }
@@ -237,6 +248,10 @@ fn check_consumers(device: &ID3D12Device, kind: D3D12_COMMAND_LIST_TYPE) {
         if n <= SHORT {
             for j in 0..last as usize {
                 slot[4 * j + 1] = 3;
+            }
+        } else {
+            for j in 0..last.min(if n == 5 { 4 } else { 3 }) as usize {
+                slot[5 + j * 3] = 3;
             }
         }
         for j in 0..6 {
