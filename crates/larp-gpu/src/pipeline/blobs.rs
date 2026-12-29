@@ -1321,6 +1321,7 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         not_kept_no_room = summary.not_kept_no_room,
         "pipelines: {checkpoint} cache reuse"
     );
+    crate::host::cache_statistics::report_play_cache(checkpoint);
 }
 
 /// Checkpoint a short startup even if the next sweep or normal exit
@@ -1359,6 +1360,7 @@ fn request_save() {
 pub(crate) fn end() {
     flush(Duration::from_secs(2));
     say("the end");
+    crate::host::cache_statistics::report_play_cache("exit");
 }
 
 /// Waits up to `limit` for the writers' queue to be empty.

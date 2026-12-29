@@ -51,3 +51,15 @@ By default the file reader validates the entry, then copies its payload to share
 This avoids one payload allocation and copy for a qualifying disk hit. It still reads and validates the whole file. There is no extra resident cache and no change to the entry format, names, headers, driver checks or queued versus disk counters. Keep `LARP_PSO_BIND_HANDOFF` explicitly set for both controls and candidates. Its presence can change continuation eligibility, while its value only changes lock behaviour. The manifest keeps that presence distinct and treats the two values alike. The two memory switches and this read switch leave program identity unchanged.
 
 Run `cargo test --locked -p larp-gpu --lib pipeline::blobs` and `cargo test --locked -p larp-gpu --lib pipeline::manifest`. Repeat with `--features continuation`. Check `cargo test --locked -p larp-gpu --test v072_cache_compat` against the complete staged shader pack. Verify accepted disk reads separately from queued entries and fresh compiles. Compare read times, driver creation times, startup, process peak memory, frame time tails and matched visuals on equal warm restarts. Test forced rejection and damaged files only with isolated fixtures.
+
+## Observing the Direct3D cache
+
+Set `LARP_LOG_D3D12_CACHE=1` only for a native development diagnostic run. The [ID3D12DeviceStatistics interface](https://microsoft.github.io/DirectX-Specs/d3d/D3D12DeviceCacheStatistics.html) is optional. VODKA asks the existing device during pipeline preparation and at startup, render-phase and exit checkpoints. No polling in the draw path, cache registration, shader downloads or changes to the driver. The flag uses the existing runtime-only log prefix.
+
+Read each `D3D12 device cache snapshot` separately. Pipeline and state objects have independent cumulative counts. Never sum checkpoints or combine them with VODKA's disk and writer-queue counters. The device can also create internal pipelines outside the game workload.
+
+- `default_psdb` indicates registration of a default precompiled shader database. Registration alone cannot establish a hit.
+- `psdb_hits` counts observed precompiled hits. `other_hits` counts other observed cache hits. `total_missed` and `unknown` remain separate.
+- The counters can change during a query. Live checkpoints report raw counts only. After preparation workers and canaries drain, require two consistent readings before deriving hits. Suppress nonzero precompiled hits if the default database is absent, since VODKA attaches no explicit database. Empty, changing or inconsistent groups have no derived hit counts. An unsupported interface or unknown result cannot prove a cache miss.
+
+Run `cargo test --locked -p larp-gpu --lib cache_statistics::tests` and repeat with the continuation feature. On a supporting device run `device_cache_query_observes_real_pipeline_creation` alone with `-- --ignored --test-threads=1`. Require positive creation and inspect the preparation and warm-play logs separately. Keep this diagnostic off for performance scoring. This observes cache use and does not supply a Microsoft Advanced Shader Delivery package.

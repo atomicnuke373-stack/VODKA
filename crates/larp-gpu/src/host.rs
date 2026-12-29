@@ -24,6 +24,7 @@ use crate::askwhy::{Ask, Who};
 use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
+pub(crate) mod cache_statistics;
 mod cardwait;
 mod ending;
 mod hitch_detail;
