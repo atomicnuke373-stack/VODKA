@@ -18413,6 +18413,14 @@ impl State {
         if p.indirect.needs_window_mask_wait(window_fence_enabled) {
             crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
         }
+        let raw_route = || (kind == DISPATCH && (crate::rrraw::armed() || crate::rrraw::state::watching()))
+            .then(|| p.raw_program()).flatten();
+        // A raw gate consumes tightly packed 12-byte records. Resolve it
+        // once before considering another layout for this command.
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let early_raw = (parts.is_some() && !hoist && crate::indirect::packed::requested()).then(raw_route);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut packed = None;
         let mut run = self.clamp_run.take();
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
@@ -18478,8 +18486,23 @@ impl State {
                 Some((Some(buffer), at, kind, stride))
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags)
-                    .map(|(b, o)| (Some(b), o, kind, stride))
+                let ordinary = || crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags);
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let result = if early_raw == Some(None) && !hoist && water.is_none()
+                    && attempt.is_none() && decal.is_none() && cell_ticket.is_none()
+                    && stride == crate::indirect::PART_BYTES as u32
+                    && let Some((buffer, start, batch)) = crate::indirect::packed::bound(
+                        list, p, (&args.buffer, offset), active_parts, p.indirect.split_flags,
+                    )
+                {
+                    packed = Some(batch);
+                    Some((buffer, start))
+                } else {
+                    ordinary()
+                };
+                #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+                let result = ordinary();
+                result.map(|(b, o)| (Some(b), o, kind, stride))
             } else if guard {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
@@ -18524,8 +18547,10 @@ impl State {
         }
         // Whether the card will find anything to do in it, from what it runs. A pipeline of its
         // own, so ahead of the title's.
-        let raw_program = (kind == DISPATCH && (crate::rrraw::armed() || crate::rrraw::state::watching()))
-            .then(|| p.raw_program()).flatten();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let raw_program = early_raw.unwrap_or_else(raw_route);
+        #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+        let raw_program = raw_route();
         let raw_gate = raw_program.and_then(|program| {
             let (stride, records) = match parts {
                 Some(_) => (crate::indirect::PART_BYTES as u32, active_parts),
@@ -18723,15 +18748,39 @@ impl State {
             // dispatches and cannot change any root argument. Restoring
             // the one modified word makes the original Sent image exact.
             let known_zero = hoist && self.sent.known_zero(param, dword);
-            unsafe {
-                for part in 0..active_parts {
-                    if part != 0 || !known_zero {
-                        list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let handled = if let Some(batch) = packed {
+                let live = self.kept_list == list.id()
+                    && self.host_pipeline == p.pso.as_raw() as usize
+                    && self.host_roots[1] == p.root.as_raw() as usize
+                    && self.sent.confirmed_shift_zero(list.id(), param, dword, batch.width());
+                let words = if live {
+                    self.sent.const_params[1].iter().find(|(slot, _)| *slot == param)
+                        .map(|(_, data)| data.words())
+                } else {
+                    None
+                };
+                // SAFETY: bound() used this pipeline's own group base.
+                // Its private range and layout stay paired. With no live
+                // image, issue uses the original dispatch-only signature.
+                unsafe { batch.issue(&list.list, signature, bounded, at, words) };
+                true
+            } else {
+                false
+            };
+            #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+            let handled = false;
+            if !handled {
+                unsafe {
+                    for part in 0..active_parts {
+                        if part != 0 || !known_zero {
+                            list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                        }
+                        let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                        list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                     }
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
-                list.list.SetComputeRoot32BitConstant(param, 0, dword);
             }
             #[cfg(feature = "compiler-trials")]
             if let Some(t) = decal {

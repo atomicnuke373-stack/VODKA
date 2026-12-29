@@ -18,7 +18,7 @@ function complete(step) {
 
 test("all selectors are literal, bounded, isolated and checked", () => {
     const suites = plan().filter(step => step.kind === "rust");
-    assert.deepEqual(suites.map(s => s.expected.length), [47, 8, 60, 8, 94, 3, 9, 16, 19, 22, 25, 25, 1, 1, 1, 1, 1, 1, 1]);
+    assert.deepEqual(suites.map(s => s.expected.length), [47, 8, 60, 8, 94, 3, 9, 16, 19, 22, 29, 29, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
     for (const step of suites) {
         const { args, expected, marker } = step;
         assert.ok(args.includes("--lib") && args.includes("--locked") && args.includes("--exact"));
@@ -48,11 +48,14 @@ test("all selectors are literal, bounded, isolated and checked", () => {
     assert.deepEqual(suites[10].expected, suites[11].expected);
     assert.deepEqual(suites[12].expected, suites[13].expected);
     assert.ok(suites[12].marker && suites[12].marker === suites[13].marker);
-    for (const n of [10, 12]) {
+    assert.ok(suites[10].expected.filter(n => n.includes("::packed::")).length === 4);
+    assert.deepEqual(suites[14].expected, suites[15].expected);
+    assert.ok(suites[14].marker && suites[14].marker === suites[15].marker);
+    for (const n of [10, 12, 14]) {
         assert.ok(suites[n].args.includes("compiler-trials"));
         assert.ok(suites[n + 1].args.includes("compiler-trials,diagnostics"));
     }
-    assert.equal(suites.filter(s => s.marker).length, 7);
+    assert.equal(suites.filter(s => s.marker).length, 9);
     assert.equal(plan().filter(s => s.kind === "build").length, 3);
 });
 

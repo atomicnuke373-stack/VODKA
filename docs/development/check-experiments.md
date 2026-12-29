@@ -23,11 +23,11 @@ The first command only prints the plan and works on other platforms. The second 
 | Combined development build | 94 GPU library tests |
 | Trial counters | 3 diagnostic tests for opt-in behavior, concurrent updates and log layout |
 | Ray-tracing sizes | 9 control tests, 16 trial tests and 19 diagnostic tests on the same cache and fallback paths |
-| Indirect arguments | 22 continuation tests, 25 trial tests and 25 trial tests with diagnostics |
-| WARP | Seven separate runs with their exact completion messages, including both builds of the argument clamp |
+| Indirect arguments | 22 continuation tests, 29 trial tests and 29 trial tests with diagnostics |
+| WARP | Nine separate runs with their exact completion messages, including both builds of the clamp and split tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 343 Rust test executions including repeated controls, 30 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 353 Rust test executions including repeated controls, 30 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -68,6 +68,8 @@ The reader checks all 44 unsigned counters in every record, beginning with sampl
 
 Use these observations to choose focused follow-ups. Counts alone cannot establish saved time, peak memory, driver completion or output quality. The logging key already belongs to the runtime-only prefix. It changes no shader or cache format.
 
+The [split command experiment](frame-experiments.md#group-split-dispatches) reports `Split dispatch selection` separately. Compare eligible, packed, grouped and late-fallback counts after preparation and after gameplay. A packed writer replaces the ordinary clamp on those calls. Its work does not appear in the separate single-record selection totals.
+
 The [single-record clamp](frame-experiments.md#single-record-indirect-arguments) uses a separate `Indirect argument clamp selection` report when trial counts are enabled. Compare `checked`, `eligible` and `single`. With `observe` or an unavailable shader, `single` stays zero. Count selection separately from actual GPU completion.
 
 The [ray-tracing size experiment](frame-experiments.md#defer-ray-tracing-descriptor-copies) extends a separate diagnostic report. Inspect `RT prebuild descriptor copies`, `RT prebuild key storage` and `RT prebuild memo totals` at debug level. Those records are independent of the 44 fields above. The log reader will not count them.
@@ -76,7 +78,7 @@ The [ray-tracing size experiment](frame-experiments.md#defer-ray-tracing-descrip
 
 Build one private `compiler-trials` binary without `continuation` and record its digest. Use exactly this binary for both arms with isolated saves and settings. Start each arm in a fresh process on the same adapter. For both arms use hardware RT, all original shadows and graphics, native 3440 × 1440, no mods, no upscaling and no frame generation. Verify the internal render resolution and output mode. Use `LARP_RT=hardware` and `LARP_NO_MODS=1` in both arms. Leave joint, packing, tracing, counter collection and observation switches unset.
 
-For the control, leave every switch below unset. For the first combined comparison use all fourteen values. These values define an unscored starting configuration.
+For the control, leave every switch below unset. For the first combined comparison use all fifteen values. These values define an unscored starting configuration.
 
 | Switch | Combined value | Compare if this factor regresses |
 | --- | --- | --- |
@@ -84,6 +86,7 @@ For the control, leave every switch below unset. For the first combined comparis
 | `LARP_COPY_SLAB_BATCH` | `native` | Check actual device support and eligible groups separately |
 | `LARP_TIGHT_HASH_BUFFERS` | `1` | Check driver support and padding with `observe` separately |
 | `LARP_PIPELINE_BLOB_READ` | `borrow` | Compare cold creation and warm cache loading separately |
+| `LARP_SPLIT_COMMANDS` | `combined` | `short`, `prefix` and separate `observe` coverage |
 | `LARP_CLAMP_SINGLE` | `all` | `split`, `guarded` and separate `observe` coverage |
 | `LARP_RT_DECODE_REUSE` | `compact` | `spill`, `adaptive`, `direct` |
 | `LARP_RT_DECODE_DISPATCH` | `both` | `indices`, `positions`, `dense`, `tail`, `grow` |
@@ -101,4 +104,4 @@ For the control, leave every switch below unset. For the first combined comparis
 4. Review matched reference, control and candidate images plus separate motion clips. Inspect textures, shadows, lighting, reflections, geometry and motion. Test NVIDIA RTX and AMD RX 6000 or later, including an 8 GB device. If necessary, test reduced resolution on the constrained device as a separate comparison with unchanged quality settings.
 5. If any result regresses, remove one factor at a time from the same complete group to locate interactions. Test the implicated alternatives with the remaining factors fixed. Repair the cause, repeat the focused test and the combined comparison, and keep the failed runs. Require credible speed and visual evidence before proposing a default change.
 
-The fourteen development switches affect runtime behavior only. Keep the same prepared programs and driver for warm comparisons. A separate executable can change startup identity. Never reuse evidence from a different build as if it tested this one.
+The fifteen development switches affect runtime behavior only. Keep the same prepared programs and driver for warm comparisons. A separate executable can change startup identity. Never reuse evidence from a different build as if it tested this one.

@@ -143,8 +143,18 @@ const REPORT: &str = r#"        uint was;
     }
 "#;
 
+pub(super) fn supports_split(clamp: &Clamp) -> bool {
+    clamp.single.as_ref().is_some_and(|trial| {
+        matches!(trial.mode, Mode::Split | Mode::All) && trial.scalar.is_some()
+    })
+}
+
+pub(super) fn with_output(output: &str) -> String {
+    program_source(SPLIT, ENTRY, "", CHARGE, REPORT, output)
+}
+
 fn source() -> String {
-    program_source(SPLIT, ENTRY, "", CHARGE, REPORT)
+    with_output(super::OUTPUT)
 }
 
 #[cfg(test)]

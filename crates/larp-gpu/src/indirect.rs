@@ -43,24 +43,27 @@ use crate::host::{HostList, host};
 
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod single;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) mod packed;
 
 // Build once when compiling the clamp. Even when draw.rs can skip a suffix,
 // the shader writes the full set with the same group bases and scratch stride.
 fn clamp_source(parts: u32) -> String {
-    program_source(parts, GROUP_ENTRY, GROUP_INIT, GROUP_CHARGE, GROUP_REPORT)
+    program_source(parts, GROUP_ENTRY, GROUP_INIT, GROUP_CHARGE, GROUP_REPORT, OUTPUT)
 }
 
-// Both variants share the exact input checks, cost calculation, change
-// detection, record expansion and output layout. Only the participants
-// and the charge for a group of active records can differ.
-fn program_source(parts: u32, entry: &str, init: &str, charge: &str, report: &str) -> String {
+// All variants share the exact input checks, costs and change detection.
+// The split-command trial supplies a private output layout and consumer.
+fn program_source(
+    parts: u32, entry: &str, init: &str, charge: &str, report: &str, output: &str,
+) -> String {
     format!(
         "static const uint SPLIT = {parts}u;\n\
          static const uint BUDGET = {BUDGET}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
          static const uint RUN = {RUN}u;\n\
          static const uint PART = {PART}u;\n\
-         static const uint PART_WORDS = {}u;\n{BINDINGS}{entry}{LOAD}{init}{CONSTRAIN}{charge}{CHANGED}{report}{OUTPUT}",
+         static const uint PART_WORDS = {}u;\n{BINDINGS}{entry}{LOAD}{init}{CONSTRAIN}{charge}{CHANGED}{report}{output}",
         PART_BYTES / 4
     )
 }

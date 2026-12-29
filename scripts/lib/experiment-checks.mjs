@@ -260,12 +260,20 @@ const clampBase = [
 ];
 const clampTrial = [
     ...clampBase,
+    ...names("indirect::packed::tests", [
+        "require_a_native_nonrepeating_split_and_an_explicit_mode",
+        "constant_signature_addresses_one_checked_word_only",
+        "signature_cache_allows_nested_requests_and_remembers_failure",
+        "racing_creators_only_publish_one_entry_for_the_same_root",
+    ]),
     ...names("indirect::single::tests", [
         "request_requires_supported_native_trials",
         "refuses_repeats_rectangles_checks_bad_layouts_and_multiple_records",
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const splitReadback = "indirect::packed::readback::warp_checks_split_writers_and_constant_dispatch_consumers";
+const splitMarker = "WARP split dispatch verified 600 writer and 80 consumer cases on both queues";
 const clampReadback = "indirect::single::readback::warp_matches_scalar_and_selected_clamps_to_groups_and_cpu";
 const clampMarker = "WARP clamp verified 414 cases on two queues for three paths";
 
@@ -328,6 +336,8 @@ export function plan() {
         suite("Single argument diagnostics", gpu, "compiler-trials,diagnostics", clampTrial),
         suite("Clamp readback", gpu, "compiler-trials", [clampReadback], clampMarker),
         suite("Clamp diagnostic readback", gpu, "compiler-trials,diagnostics", [clampReadback], clampMarker),
+        suite("Split commands", gpu, "compiler-trials", [splitReadback], splitMarker),
+        suite("Split command diagnostics", gpu, "compiler-trials,diagnostics", [splitReadback], splitMarker),
         ...warp.map(([title, name, marker]) => suite(title, gpu, "compiler-trials", [name], marker)),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {

@@ -65,6 +65,13 @@ pub(crate) static CLAMP_CHECKED: Counter = Counter(AtomicU64::new(0));
 pub(crate) static CLAMP_ELIGIBLE: Counter = Counter(AtomicU64::new(0));
 pub(crate) static CLAMP_SINGLE: Counter = Counter(AtomicU64::new(0));
 
+pub(crate) static SPLIT_ELIGIBLE: Counter = Counter(AtomicU64::new(0));
+pub(crate) static SPLIT_PACKED: Counter = Counter(AtomicU64::new(0));
+pub(crate) static SPLIT_PARTS: Counter = Counter(AtomicU64::new(0));
+pub(crate) static SPLIT_PREFIX: Counter = Counter(AtomicU64::new(0));
+pub(crate) static SPLIT_GROUPED: Counter = Counter(AtomicU64::new(0));
+pub(crate) static SPLIT_LATE: Counter = Counter(AtomicU64::new(0));
+
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
     let mut text = format!("VODKA trials v1 phase={phase} sample={sample}");
     for &(name, counter) in fields {
@@ -78,6 +85,18 @@ fn report(phase: &str) {
     if ENABLED.load(Relaxed) {
         let sample = SERIAL.fetch_add(1, Relaxed) + 1;
         tracing::info!("{}", line(phase, sample, FIELDS));
+        let eligible = SPLIT_ELIGIBLE.0.load(Relaxed);
+        if eligible > 0 {
+            tracing::info!(
+                phase, sample, eligible,
+                packed = SPLIT_PACKED.0.load(Relaxed),
+                parts = SPLIT_PARTS.0.load(Relaxed),
+                prefix = SPLIT_PREFIX.0.load(Relaxed),
+                grouped = SPLIT_GROUPED.0.load(Relaxed),
+                late = SPLIT_LATE.0.load(Relaxed),
+                "Split dispatch selection"
+            );
+        }
         let checked = CLAMP_CHECKED.0.load(Relaxed);
         if checked > 0 {
             tracing::info!(
