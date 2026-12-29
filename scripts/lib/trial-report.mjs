@@ -221,6 +221,10 @@ const layoutGroups = [...peerGroups, ["LARP_ROOT_LOOKUP",
 export const layoutNames = Object.freeze([...peerNames, "LAYOUT_LOOKUP", "LAYOUT_BUFFERS",
     "LAYOUT_PARAMS", "LAYOUT_SAMPLERS", "LAYOUT_REPACK", "LAYOUT_QUIET", "LAYOUT_PROBE",
     "LAYOUT_BUSY", "LAYOUT_PEER", "LAYOUT_CREATE"]);
+const textureInfoGroups = [...layoutGroups, ["LARP_TEXTURE_INFO_REUSE", ["TX_LOCAL", "TX_REPLACE"], ["TX_BYPASS"],
+    ["TX_QUERY", "TX_SHARED", "TX_DRIVER", "TX_INVALID", "TX_CLEAR", "TX_STORE", "TX_RACE"]]];
+export const textureInfoNames = Object.freeze([...layoutNames, "TX_QUERY", "TX_LOCAL", "TX_SHARED",
+    "TX_DRIVER", "TX_INVALID", "TX_CLEAR", "TX_STORE", "TX_REPLACE", "TX_RACE", "TX_BYPASS"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -258,6 +262,7 @@ const versions = new Map([
     schema(17, heapNames, heapGroups),
     schema(18, peerNames, peerGroups),
     schema(19, layoutNames, layoutGroups),
+    schema(20, textureInfoNames, textureInfoGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -552,6 +557,14 @@ function describe(values, { revision, fields, definitions }) {
             repacked: counts.LAYOUT_REPACK, quiet: counts.LAYOUT_QUIET,
             probes: counts.LAYOUT_PROBE, busy: counts.LAYOUT_BUSY,
             matched: counts.LAYOUT_PEER, creates: counts.LAYOUT_CREATE,
+        };
+    }
+    if (revision >= 20) {
+        report.textureInfo = {
+            queries: counts.TX_QUERY, local: counts.TX_LOCAL, shared: counts.TX_SHARED,
+            driver: counts.TX_DRIVER, invalid: counts.TX_INVALID, clears: counts.TX_CLEAR,
+            inserted: counts.TX_STORE, replaced: counts.TX_REPLACE, raced: counts.TX_RACE,
+            bypassed: counts.TX_BYPASS,
         };
     }
     return report;

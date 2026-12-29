@@ -343,6 +343,8 @@ const nodeSuites = [
         "v18 refuses incomplete, inconsistent or mixed counter records",
         "v19 separates scratch reuse, repacking and matching layout publications",
         "v19 refuses incomplete, inconsistent or mixed counter records",
+        "v20 distinguishes worker hits, driver queries, replacements and full clears",
+        "v20 refuses incomplete, inconsistent or mixed counter records",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -357,6 +359,7 @@ const nodeSuites = [
         "the heap comparison treats search, skips and refill as distinct",
         "the peer control includes both early checks with only the extra probe varied",
         "root layout coverage needs reuse or a peer, independent of stamp activity",
+        "texture metadata work depends on local hits or replacements",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -743,6 +746,24 @@ const layoutTrial = [
 ];
 const layoutWarp = "pipeline::host::root_lookup::tests::warp_interleaves_exact_and_conflicting_publications_before_creation";
 const layoutMarker = "WARP root layouts verified five publications and five warm hits";
+
+const textureInfoControl = names("texheap::tests", [
+    "every_field_of_a_description_is_in_its_key",
+]);
+const textureInfoTrial = [
+    ...textureInfoControl,
+    ...names("texheap::info_reuse::tests", [
+        "flags_require_the_original_cache_and_the_trial_environment",
+        "metadata_rotation_rechecks_duplicates_and_survives_rehash",
+        "failed_reinsertion_never_leaves_a_dangling_victim",
+        "both_local_slots_match_complete_keys_and_require_the_same_owner",
+        "reentrant_publication_and_owner_change_keep_the_answers_separate",
+        "invalid_answers_are_retried_until_the_device_returns_a_size",
+        "a_complete_turn_at_the_real_limit_leaves_the_new_working_set",
+    ]),
+];
+const textureInfoWarp = "texheap::info_reuse::tests::warp_matches_device_sizes_and_alignments_for_all_lookup_modes";
+const textureInfoMarker = "WARP texture info verified 1024 sizes and alignments across four lookup modes";
 
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
@@ -1405,6 +1426,11 @@ export function plan() {
         suite("Root layout diagnostics", gpu, "compiler-trials,diagnostics", layoutTrial),
         suite("Root layout WARP", gpu, "compiler-trials", [layoutWarp], layoutMarker),
         suite("Root layout WARP diagnostics", gpu, "compiler-trials,diagnostics", [layoutWarp], layoutMarker),
+        suite("Texture info control", gpu, "continuation", textureInfoControl),
+        suite("Texture info", gpu, "compiler-trials", textureInfoTrial),
+        suite("Texture info diagnostics", gpu, "compiler-trials,diagnostics", textureInfoTrial),
+        suite("Texture info WARP", gpu, "compiler-trials", [textureInfoWarp], textureInfoMarker),
+        suite("Texture info WARP diagnostics", gpu, "compiler-trials,diagnostics", [textureInfoWarp], textureInfoMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

@@ -2,20 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { layoutNames, reader } from "../lib/trial-report.mjs";
+import { textureInfoNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = layoutNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v19 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = textureInfoNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v20 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
 
 test("scatter has a matched parent and cannot appear in the ordinary copy group", () => {
     const all = comparisons();
-    assert.deepEqual(all.map(p => p.factors), [0, 30, 0, 31, 0, 31, 0, 32, 0, 39]);
+    assert.deepEqual(all.map(p => p.factors), [0, 30, 0, 31, 0, 31, 0, 32, 0, 40]);
     for (const { name, matched } of all) {
         const arm = trialPlan(name);
         const baseline = trialPlan(matched);
@@ -48,6 +48,7 @@ test("scatter has a matched parent and cannot appear in the ordinary copy group"
         assert.equal(arm.timing.set.LARP_BUFFER_HEAP_SEARCH, name === "complete-combined" ? "combined" : undefined);
         assert.equal(arm.timing.set.LARP_INFLATE_PEERS, complete ? (name === "complete-combined" ? "ready" : "standard") : undefined);
         assert.equal(arm.timing.set.LARP_ROOT_LOOKUP, name === "complete-combined" ? "combined" : undefined);
+        assert.equal(arm.timing.set.LARP_TEXTURE_INFO_REUSE, name === "complete-combined" ? "combined" : undefined);
         const placed = direct && name.endsWith("combined");
         assert.equal(arm.timing.set.LARP_DIRECT_SLAB_FIT, placed ? "compact" : undefined);
         assert.equal(arm.timing.set.LARP_BARRIER_SEARCH, name.endsWith("combined") ? "combined" : undefined);
@@ -82,7 +83,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 634);
+    assert.equal(tried, 637);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -224,7 +225,7 @@ test("complete comparisons preserve cache identity and separate work from reques
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v18" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v19" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;
@@ -309,5 +310,26 @@ test("root layout coverage needs reuse or a peer, independent of stamp activity"
     assert.equal(observed.scored, false);
     assert.deepEqual(trialCoverage("complete-control", report(first)).cumulative.otherWork, []);
     assert.deepEqual(trialCoverage("complete-control", report({ LAYOUT_PEER: 1 })).cumulative.otherWork, [key]);
+    assert.ok(trialCoverage("complete-combined", report(first)).cumulative.observed.includes(key));
+});
+
+test("texture metadata work depends on local hits or replacements", () => {
+    const key = "LARP_TEXTURE_INFO_REUSE";
+    const arm = trialPlan("complete-combined");
+    assert.equal(arm.timing.set[key], "combined");
+    assert.deepEqual(arm.choices[key], ["omit", "local", "rolling"]);
+    assert.equal(trialPlan("complete-control").diagnostics.set[key], undefined);
+    assert.ok(trialPlan("direct-scatter-combined").timing.unset.includes(key));
+    const first = { TX_QUERY: 10, TX_DRIVER: 6, TX_SHARED: 4, TX_CLEAR: 1 };
+    const observed = trialCoverage("complete-combined", report(first, {
+        ...first, TX_QUERY: 20, TX_LOCAL: 4, TX_DRIVER: 12, TX_REPLACE: 6,
+    }));
+    assert.deepEqual(observed.afterFirstSample.textureInfoWork, {
+        local: true, driver: true, clear: false, replaced: true, bypassed: false,
+    });
+    assert.ok(observed.afterFirstSample.familyWork.includes(key));
+    assert.equal(observed.scored, false);
+    assert.deepEqual(trialCoverage("complete-control", report(first)).cumulative.otherWork, []);
+    assert.deepEqual(trialCoverage("complete-control", report({ TX_LOCAL: 2 })).cumulative.otherWork, [key]);
     assert.ok(trialCoverage("complete-combined", report(first)).cumulative.observed.includes(key));
 });

@@ -113,10 +113,17 @@ static InfoKey key_of(const D3D12_RESOURCE_DESC* d) {
 // The most descriptions kept; past it the cache starts again.
 static const size_t INFO_KEPT = 16384;
 
+#ifdef LARP_TEXTURE_INFO_TRIALS
+#include "texture_info.h"
+#endif
+
 struct Heaps {
     bool cache = false;
     std::shared_mutex infoLock;
     std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    texture_info::Trial trial;
+#endif
     D3D12MA::Allocator* allocator;
     // Size-segregated pools to bound external fragmentation:
     // [0] medium non-RT (<= 1 MiB, 64 KiB aligned)       -> block / 2 (16 MiB on 8 GB, 32 MiB on 12+ GB)
@@ -260,6 +267,9 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    if (made->cache) made->trial.init(device, flags);
+#endif
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
@@ -307,6 +317,15 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(Heaps* heaps, ID3D12Device
                                                       const D3D12_RESOURCE_DESC* desc) {
     if (!heaps->cache) return ask_device(device, desc);
     const InfoKey key = key_of(desc);
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    if (heaps->trial.active()) {
+        if (heaps->trial.device != device) {
+            heaps->trial.stats.note(texture_info::fallback);
+            return ask_device(device, desc);
+        }
+        return heaps->trial.lookup(heaps->infos, heaps->infoLock, key, [&] { return ask_device(device, desc); });
+    }
+#endif
     {
         std::shared_lock<std::shared_mutex> read(heaps->infoLock);
         auto found = heaps->infos.find(key);
@@ -325,6 +344,34 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(Heaps* heaps, ID3D12Device
 }
 
 // The cache's answer for `desc` against the device's: for the layer's tests.
+#ifdef LARP_TEXTURE_INFO_TRIALS
+// Rust supplies an output of exactly the reported length. Individual
+// process totals are cumulative. A snapshot does not lock the cache.
+extern "C" UINT32 larp_texture_info_counts(Heaps* heaps, UINT64* out, UINT32 length) noexcept {
+    if (!heaps || !out || length != texture_info::count || !heaps->trial.stats.enabled) return 0;
+    for (UINT32 i = 0; i < length; ++i)
+        out[i] = heaps->trial.stats.values[i].load(std::memory_order_relaxed);
+    return length;
+}
+
+// A test-only call with a fresh, isolated metadata cache. No allocator
+// or texture is constructed. The device stays owned by the caller.
+extern "C" UINT32 larp_texture_info_replay(ID3D12Device* device, UINT32 flags,
+        const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* results, UINT32 n,
+        UINT64* out, UINT32 length) noexcept {
+    if (!device || !desc || !results || !out || n == 0 || n > 1024) return 0;
+    try {
+        Heaps heaps{};
+        heaps.cache = true;
+        heaps.trial.init(device, flags | texture_info::track_bit);
+        for (UINT32 i = 0; i < n; ++i) results[i] = allocation_info(&heaps, device, &desc[i]);
+        return larp_texture_info_counts(&heaps, out, length);
+    } catch (...) {
+        return 0;
+    }
+}
+#endif
+
 extern "C" int larp_d3d12ma_info_key_equal(const D3D12_RESOURCE_DESC* a, const D3D12_RESOURCE_DESC* b) {
     return key_of(a) == key_of(b) ? 1 : 0;
 }

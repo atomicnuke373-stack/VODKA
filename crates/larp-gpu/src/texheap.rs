@@ -37,6 +37,8 @@
 
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod donor;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) mod info_reuse;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
@@ -92,7 +94,11 @@ fn narrow_search() -> bool {
 }
 
 fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+    let cache = info_cache();
+    let flags = u32::from(cache) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let flags = flags | info_reuse::flags(cache);
+    flags
 }
 
 // Larger blocks amortize driver heap creation, but each size pool can

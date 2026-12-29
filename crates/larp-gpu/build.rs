@@ -17,6 +17,11 @@ fn main() {
         .file("d3d12ma/D3D12MemAlloc.cpp")
         .file("d3d12ma/shim.cpp")
         .warnings(false);
+    if std::env::var_os("CARGO_FEATURE_COMPILER_TRIALS").is_some()
+        && std::env::var_os("CARGO_FEATURE_CONTINUATION").is_none()
+    {
+        build.define("LARP_TEXTURE_INFO_TRIALS", None);
+    }
     // The shim catches what its counts throw (`d3d12ma/shim.cpp`); without
     // `/EHsc` MSVC catches it but runs no destructor on the way, so a lock
     // taken by a guard stays taken. GCC and Clang unwind by default.
