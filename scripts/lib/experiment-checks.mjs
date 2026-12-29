@@ -364,6 +364,24 @@ const heapChecks = [
 const heapReadback = "host::heap_groups::readback::warp_compares_guarded_heap_uploads_on_a_graphics_list";
 const heapMarker = "WARP heap scatter verified 65943 entries and guards for eight paths plus two schedule probes";
 
+const mergeBase = [
+    "pipeline::manifest::tests::runtime_changes_reuse_entries_but_description_inputs_do_not",
+    ...names("shadow::changed_run_avx2_tests", [
+        "changed_runs_preserve_boundaries_and_unequal_lengths",
+        "changed_runs_handle_whole_blocks_and_dense_transitions",
+        "changed_runs_avx2_matches_scalar_on_random_buffers",
+    ]),
+];
+const mergeChecks = [
+    ...mergeBase,
+    ...names("shadow::merge_ranges::tests", [
+        "merge_requires_a_protected_explicit_trial",
+        "clean_pending_ranges_need_no_page_and_different_slices_share_one_allocation",
+        "card_page_is_all_or_nothing_at_and_beyond_the_remaining_budget",
+        "refusal_stops_on_whole_runs_across_blocks_and_in_the_final_tail",
+        "streaming_preserves_existing_writes_title_changes_and_exact_gaps",
+    ]),
+];
 const scanBase = [
     ...names("host::lazy_touch_and_submit_tests", [
         "gathered_steps_match_recorded_order_and_blocking_across_repeated_lists",
@@ -806,6 +824,9 @@ export function plan() {
         suite("Heap group diagnostics", gpu, "compiler-trials,diagnostics", heapChecks),
         suite("Heap upload readback", gpu, "compiler-trials", [heapReadback], heapMarker),
         suite("Heap upload diagnostic readback", gpu, "compiler-trials,diagnostics", [heapReadback], heapMarker),
+        suite("Merge runs control", gpu, "continuation", mergeBase),
+        suite("Merge runs", gpu, "compiler-trials", mergeChecks),
+        suite("Merge runs diagnostics", gpu, "compiler-trials,diagnostics", mergeChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

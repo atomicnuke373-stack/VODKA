@@ -58,6 +58,8 @@ mod objdirect;
 mod snapshot_ranges;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod scan_results;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod merge_ranges;
 
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod object_probe;
@@ -947,6 +949,13 @@ impl Shadow {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    {
+        let policy = merge_ranges::mode();
+        if policy.streams() {
+            return merge_ranges::stream(policy, now, was, title, at, runs);
+        }
+    }
     for (a, n) in changed_runs(now, was) {
         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
         if title != card {
@@ -2077,17 +2086,28 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    visit_changes(now, was, |a, n| {
+        runs.push((a, n));
+        true
+    });
+    runs
+}
+
+// The callback sees only complete runs in byte order. A refusal stops
+// the scan. Callers with a limit must stage the page before changing it.
+#[inline]
+fn visit_changes(now: &[u8], was: &[u8], emit: impl FnMut(usize, usize) -> bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: Runtime feature detection precedes the call.
-        return unsafe { changed_runs_avx2(now, was) };
+        return unsafe { visit_avx2(now, was, emit) };
     }
-    changed_runs_scalar(now, was)
+    visit_scalar(now, was, emit)
 }
 
-fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn visit_scalar(now: &[u8], was: &[u8], mut emit: impl FnMut(usize, usize) -> bool) -> bool {
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Equal bytes, eight at a time while they last.
@@ -2104,18 +2124,19 @@ fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        runs.push((first, i - first));
+        if !emit(first, i - first) {
+            return false;
+        }
     }
-    runs
+    true
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+unsafe fn visit_avx2(now: &[u8], was: &[u8], mut emit: impl FnMut(usize, usize) -> bool) -> bool {
     use std::arch::x86_64::*;
 
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut start = None;
     let mut i = 0;
     while n - i >= 32 {
@@ -2132,7 +2153,9 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while edges != 0 {
             let pos = i + edges.trailing_zeros() as usize;
             if let Some(begin) = start.take() {
-                runs.push((begin, pos - begin));
+                if !emit(begin, pos - begin) {
+                    return false;
+                }
             } else {
                 start = Some(pos);
             }
@@ -2144,16 +2167,18 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         match (start, now[j] != was[j]) {
             (None, true) => start = Some(j),
             (Some(begin), false) => {
-                runs.push((begin, j - begin));
+                if !emit(begin, j - begin) {
+                    return false;
+                }
                 start = None;
             }
             _ => {}
         }
     }
     if let Some(begin) = start {
-        runs.push((begin, n - begin));
+        return emit(begin, n - begin);
     }
-    runs
+    true
 }
 
 #[cfg(test)]
@@ -2229,9 +2254,13 @@ mod changed_run_avx2_tests {
                 }
                 for (n, m) in [(len, len), (len, longer), (longer, len)] {
                     let (now, was) = (&now[..n], &was[..m]);
-                    let expected = super::changed_runs_scalar(now, was);
-                    // SAFETY: The runtime check above guarantees AVX2 support.
-                    let actual = unsafe { super::changed_runs_avx2(now, was) };
+                    let mut expected = Vec::new();
+                    assert!(super::visit_scalar(now, was, |a, n| {
+                        expected.push((a, n));
+                        true
+                    }));
+                    // The runtime check above selects the AVX2 visitor.
+                    let actual = changed_runs(now, was);
                     assert_eq!(actual, expected, "now={n}, was={m}, density={density}");
                 }
             }
@@ -3943,6 +3972,11 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let policy = merge_ranges::mode();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut title = policy.page();
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         let mut title = vec![0u8; PAGE];
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
@@ -3978,6 +4012,9 @@ impl Shadow {
                     continue;
                 }
                 let n = hi - lo;
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let title = merge_ranges::slice(&mut title, n);
+                #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
                 let title = &mut title[..n];
                 // The lock of the copy's reference (the snapshot, or the
                 // CPU's side of a copy in the card's memory), from before
@@ -3999,11 +4036,17 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
-                    if runs.len() > *runs_left {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    let accepted = merge_ranges::within(policy, title, held, *runs_left);
+                    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                    let accepted = {
+                        let runs = changed_runs(title, held);
+                        (runs.len() <= *runs_left).then_some(runs)
+                    };
+                    let Some(runs) = accepted else {
                         MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
                         return true;
-                    }
+                    };
                     *runs_left -= runs.len();
                     for (r, m) in runs {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);

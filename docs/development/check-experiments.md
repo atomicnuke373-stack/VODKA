@@ -32,6 +32,7 @@ The first command only prints the plan and works on other platforms. The second 
 | Command-list closes | 10 continuation controls and 18 tests in each trial build |
 | Slab sizes | 11 continuation controls and 19 tests in each trial build |
 | Heap upload groups | 7 continuation controls and 15 tests in each trial build |
+| Merging CPU and GPU changes | 4 continuation controls and 9 tests in each trial build |
 | Comparison workers | 9 continuation controls and 17 tests in each trial build |
 | Returning GPU writes | 5 continuation controls and 12 tests in each trial build |
 | CPU snapshots | 6 continuation controls and 11 tests in each trial build |
@@ -43,7 +44,7 @@ The first command only prints the plan and works on other platforms. The second 
 | WARP | Seventeen separate runs with their exact completion messages, including both builds of the clamp, split, instance, resource ownership, heap upload and fed snapshot tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 927 Rust test executions including repeated controls, 41 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 949 Rust test executions including repeated controls, 41 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -118,6 +119,8 @@ A negative `callsAvoided` means extra recorded calls. Check six-part late fallba
 
 For [heap upload groups](frame-experiments.md#grouping-small-graphics-heap-uploads), first run the default copy queue. Next keep `LARP_HEAP_SCATTER=1` in both the matched scatter control and the combined comparison. Vary only the group switch for its own comparison. Record when the queue or ordinary shader handles the work instead.
 
+Compare [CPU and GPU merge work](frame-experiments.md#merging-cpu-and-gpu-changes) with the same protected scan setting on both arms. Use the separate merge check before timing.
+
 Include the [CPU comparison workers](frame-experiments.md#collecting-cpu-comparisons-in-scan-order) in the snapshot check. Keep worker counts fixed and compare output before timing.
 
 Check the [return paths](frame-experiments.md#returning-gpu-writes-to-cpu-memory) with `check` alongside the CPU snapshot check, then compare each separately and together.
@@ -142,7 +145,7 @@ Repeat the same group with the [promoted constant experiment](frame-experiments.
 
 Build one private `compiler-trials` binary without `continuation` and record its digest. Use exactly this binary for both arms with isolated saves and settings. Start each arm in a fresh process on the same adapter. For both arms use hardware RT, all original shadows and graphics, native 3440 × 1440, no mods, no upscaling and no frame generation. Verify the internal render resolution and output mode. Use `LARP_RT=hardware` and `LARP_NO_MODS=1` in both arms. Leave joint, packing, tracing, counter collection and observation switches unset.
 
-For the control, leave every switch below unset. For the first combined comparison use all twenty-one values. These values define an unscored starting configuration. For a second comparison keep the twenty-one values fixed and vary the existing [first-use handoff](frame-experiments.md#first-use-of-unrelated-pipelines) from `1` to `wide`. Retain the winning combination only after the complete comparison with its matched control. Never disable the first-use lock.
+For the control, leave every switch below unset. For the first combined comparison use all twenty-two values. These values define an unscored starting configuration. For a second comparison keep the twenty-two values fixed and vary the existing [first-use handoff](frame-experiments.md#first-use-of-unrelated-pipelines) from `1` to `wide`. Retain the winning combination only after the complete comparison with its matched control. Never disable the first-use lock.
 
 | Switch | Combined value | Compare if this factor regresses |
 | --- | --- | --- |
@@ -156,6 +159,7 @@ For the control, leave every switch below unset. For the first combined comparis
 | `LARP_RT_DECODE_DISPATCH` | `both` | `indices`, `positions`, `dense`, `tail`, `slack`, `reuse`, `guarded`, `grow` |
 | `LARP_RT_PREBUILD_MEMO` | `combined` | `defer`, `pooled`, existing `1` and uncached sizes with the switch unset |
 | `LARP_HEAP_SCATTER_GROUP` | `mixed` | `vector`, `uniform`, `bucket`, `split`, `fill`, `bands` with scatter on |
+| `LARP_SNAPSHOT_MERGE` | `combined` | `lazy`, `bounded`, `stream` and separate `check` with protected scans |
 | `LARP_SNAPSHOT_SCAN` | `slots` | `fenced` control and separate `check` |
 | `LARP_SNAPSHOT_RETURN` | `combined` | `borrow`, `join`, `stream` and separate `check` |
 | `LARP_SNAPSHOT_RANGES` | `bounds` | `inline` and separate `check` |
@@ -174,4 +178,4 @@ For the control, leave every switch below unset. For the first combined comparis
 4. Review matched reference, control and candidate images plus separate motion clips. Inspect textures, shadows, lighting, reflections, geometry and motion. Test NVIDIA RTX and AMD RX 6000 or later, including an 8 GB device. If necessary, test reduced resolution on the constrained device as a separate comparison with unchanged quality settings.
 5. If any result regresses, remove one factor at a time from the same complete group to locate interactions. Test the implicated alternatives with the remaining factors fixed. Repair the cause, repeat the focused test and the combined comparison, and keep the failed runs. Require credible speed and visual evidence before proposing a default change.
 
-The twenty-one development switches affect runtime behavior only. Keep the same prepared programs and driver for warm comparisons. A separate executable can change startup identity. Never reuse evidence from a different build as if it tested this one.
+The twenty-two development switches affect runtime behavior only. Keep the same prepared programs and driver for warm comparisons. A separate executable can change startup identity. Never reuse evidence from a different build as if it tested this one.

@@ -610,3 +610,22 @@ Each page retains the [65,535 group limit](https://learn.microsoft.com/en-us/win
 The helper compiles at runtime with the existing shader compiler. Failed compilation or pipeline creation selects the ordinary shader with its ordinary constants. If that fails, the existing copy queue fallback remains. The trial needs no additional runtime and keeps the same title shader cache and preparation keys. Warm helper pipeline creation separately.
 
 Run [focused checks](check-experiments.md). Run the isolated `scatter_mixed_writes_reach_raw_and_element_alias_in_both_send_modes` test on native devices with the D3D12 debug layer and heap scatter enabled. Compare the default copy queue, original scatter, then each grouping choice. Keep the scatter setting and gap policy fixed for shader comparisons. Record the active shader, CPU planning cost, groups, upload bytes, queue time, waits, frame tails and separate matched visuals. A smaller group count can lose to extra indexing or sorting. Treat fallback and inactive paths as separate results.
+
+## Merging CPU and GPU changes
+
+When the CPU and GPU modify the same buffer, the relay must preserve edits made by the game between changed runs. It compares bytes, writes the GPU's changes into private scratch space and later stores only the required runs. A separate submission path asks whether CPU edits fit a shared budget for a card copy. It cannot apply part of an over-budget page. The normal settle and write-watch retry must handle that case.
+
+Use the protected comparison workers for both arms. With `compiler-trials`, no `continuation`, no joint profile and `LARP_NO_MODS=1`, set `LARP_SNAPSHOT_SCAN=fenced` or `slots` and keep it fixed. Compare the following `LARP_SNAPSHOT_MERGE` choices.
+
+| Choice | Behavior |
+| --- | --- |
+| Unset | Collect whole lists of differences and reserve the temporary page up front |
+| `lazy` | Wait until the first stale span needs a read, then reuse one 64 KiB page for this merge |
+| `bounded` | Finish each changed run but stop as soon as one would exceed the remaining budget. Discard that page's staging list on refusal |
+| `stream` | Feed complete GPU changes directly to the merge of private scratch bytes. Retain the original list of pending stores |
+| `combined` | Use all three changes |
+| `check` | Also compare against scalar results before publishing. Use only in a separate correctness run |
+
+With 512 ranges left, a synthetic 64 KiB page of alternating bytes can reject the 513th range after 33 blocks of 32 bytes. The original scan builds all 32,768 ranges. A whole-page change is one range and still requires reading the entire page. This example describes work on CPU memory. It does not predict a frame rate or GPU memory savings.
+
+Keep the original retry, snapshot, failed-store and page ownership rules. Verify offsets on disjoint and adjacent updates, writes that the game already contains, partial pages, overlapping submissions, late returns and an exhausted budget. Compare the ordinary protected run, individual options and combined results with the same scene, queue settings and driver. Record pages, run counts, settle reasons, submission and relay times, allocations, frame tails and a separate visual review. No changes to game shaders, preparation keys or the driver cache.
