@@ -347,6 +347,8 @@ const nodeSuites = [
         "v20 refuses incomplete, inconsistent or mixed counter records",
         "v21 separates allocator statistics from page reads and preserves refresh observations",
         "v21 refuses incomplete, inconsistent or mixed counter records",
+        "v22 distinguishes compaction lookup routes from reference comparisons",
+        "v22 rejects any rank mismatch and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -363,6 +365,7 @@ const nodeSuites = [
         "root layout coverage needs reuse or a peer, independent of stamp activity",
         "texture metadata work depends on local hits or replacements",
         "budget coverage keeps full and pending reads out of shortcut counts",
+        "compaction coverage requires an indexed or repeated lookup",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -777,6 +780,38 @@ const budgetReadTrial = names("texheap::budget_reads::tests", [
 ]);
 const budgetReadWarp = "texheap::budget_reads::tests::warp_checks_each_placement_and_release_against_full_budget_counts";
 const budgetReadMarker = "WARP texture budget verified 384 placements and 384 returns across four modes";
+
+const compactControl = [
+    ...names("mips::maintenance::tests", [
+        "shared_texture_has_one_copy_and_switches_every_handle_and_store_together",
+        "stale_group_is_abandoned_if_one_alias_or_store_user_changes",
+        "loaded_handle_rejects_transient_objects_unfinished_uploads_and_old_readback_sources",
+        "blocked_driver_does_not_hold_handles_and_split_drain_can_retry_a_busy_batch",
+        "worker_completes_its_scan_after_contention_while_submission_skips_it",
+        "calm_compaction_slices_and_submission_deadline_bound_work_and_allow_concurrent_readers",
+        "per_look_limits_include_abandoned_placements_but_exclude_unsupported_formats",
+    ]),
+    ...names("mips::maintenance::refusal_tests", [
+        "expired_deadline_stops_after_one_failed_relocation",
+        "four_stuck_heaps_do_not_hide_the_next_texture",
+        "allocator_pages_reach_the_only_movable_heap_after_a_blocked_prefix",
+        "expired_heads_cannot_starve_a_tail_longer_than_the_retry_window",
+        "refusal_expiry_is_per_texture_and_driver_errors_are_never_cached",
+        "pool_mutations_invalidate_only_affected_refusals_and_pressure_reopens_all",
+    ]),
+];
+const compactTrial = [
+    ...compactControl,
+    "mips::maintenance::tests::sparse_lookup_keeps_the_first_revision_for_an_alias_group_after_contention",
+    ...names("mips::maintenance::ranks::tests", [
+        "modes_are_exact_and_require_native_isolation",
+        "short_and_oversized_inputs_preserve_unbounded_positions",
+        "full_collision_chain_keeps_first_rank_and_terminates_on_miss",
+        "ordered_and_repeated_queries_match_the_linear_oracle_in_every_arm",
+        "a_new_scan_forgets_both_a_previous_rank_and_a_previous_miss",
+        "a_bad_index_or_hint_is_counted_and_never_drives_diagnostic_placement",
+    ]),
+];
 
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
@@ -1448,6 +1483,9 @@ export function plan() {
         suite("Texture budget diagnostics", gpu, "compiler-trials,diagnostics", budgetReadTrial),
         suite("Texture budget WARP", gpu, "compiler-trials", [budgetReadWarp], budgetReadMarker),
         suite("Texture budget WARP diagnostics", gpu, "compiler-trials,diagnostics", [budgetReadWarp], budgetReadMarker),
+        suite("Compaction control", gpu, "continuation", compactControl),
+        suite("Compaction lookup", gpu, "compiler-trials", compactTrial),
+        suite("Compaction diagnostics", gpu, "compiler-trials,diagnostics", compactTrial),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

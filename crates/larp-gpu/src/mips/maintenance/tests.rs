@@ -291,3 +291,23 @@ fn per_look_limits_include_abandoned_placements_but_exclude_unsupported_formats(
     );
     assert_eq!(tries, 6 + COMPACT_MOST_REFUSED);
 }
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+#[test]
+fn sparse_lookup_keeps_the_first_revision_for_an_alias_group_after_contention() {
+    let (m, source, handles) = fixture(4, false);
+    let lock = RwLock::new(Some(m));
+    let ranks = ranks::combined(&[91, 0, 2, 7, 8, 9, 7, 12, 13]);
+    {
+        let _write = lock.write().unwrap();
+        assert!(candidates_by(&lock, Caller::Submission, |id| ranks.rank(id)).is_none());
+    }
+    for caller in [Caller::Submission, Caller::Worker] {
+        let order = candidates_by(&lock, caller, |id| ranks.rank(id)).unwrap();
+        assert_eq!(order.len(), 1);
+        assert_eq!(order[0].rank, 3);
+        assert!(Arc::ptr_eq(&order[0].hosted, &source));
+        assert_eq!(order[0].handles.iter().map(|h| h.handle).collect::<Vec<_>>(), handles);
+        assert!(lock.try_write().is_ok());
+    }
+}

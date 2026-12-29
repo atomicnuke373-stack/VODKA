@@ -229,6 +229,10 @@ const budgetReadGroups = [...textureInfoGroups, ["LARP_TEXTURE_BUDGET_READS", ["
     ["TB_TOTAL_FULL", "TB_TOTAL_DUE", "TB_PAGE_FULL", "TB_PAGE_DUE"]]];
 export const budgetReadNames = Object.freeze([...textureInfoNames, "TB_TOTAL_FAST", "TB_TOTAL_FULL",
     "TB_TOTAL_DUE", "TB_PAGE_FAST", "TB_PAGE_FULL", "TB_PAGE_DUE"]);
+const compactGroups = [...budgetReadGroups, ["LARP_COMPACT_LOOKUP", ["CR_INDEXED", "CR_REPEATED"], [],
+    ["CR_LINEAR", "CR_CHECKED", "CR_PROBES", "CR_ORIGINAL", "CR_MISMATCH"]]];
+export const compactNames = Object.freeze([...budgetReadNames, "CR_INDEXED", "CR_REPEATED", "CR_LINEAR",
+    "CR_CHECKED", "CR_PROBES", "CR_ORIGINAL", "CR_MISMATCH"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -268,6 +272,7 @@ const versions = new Map([
     schema(19, layoutNames, layoutGroups),
     schema(20, textureInfoNames, textureInfoGroups),
     schema(21, budgetReadNames, budgetReadGroups),
+    schema(22, compactNames, compactGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -578,6 +583,13 @@ function describe(values, { revision, fields, definitions }) {
             pagesFast: counts.TB_PAGE_FAST, pagesFull: counts.TB_PAGE_FULL, pagesDue: counts.TB_PAGE_DUE,
         };
     }
+    if (revision >= 22) {
+        report.compactLookup = {
+            indexed: counts.CR_INDEXED, repeated: counts.CR_REPEATED, linear: counts.CR_LINEAR,
+            checked: counts.CR_CHECKED, probes: counts.CR_PROBES, original: counts.CR_ORIGINAL,
+            mismatch: counts.CR_MISMATCH,
+        };
+    }
     return report;
 }
 
@@ -678,6 +690,9 @@ export function reader() {
         }
         if (valid.has("ZLIB_FAILED") && current.ZLIB_FAILED !== 0n) {
             fail("Late peer destination write failed.");
+        }
+        if (valid.has("CR_MISMATCH") && current.CR_MISMATCH !== 0n) {
+            fail("Compaction rank comparison failed.");
         }
         if (valid.has("BH_MISMATCH") && current.BH_MISMATCH !== 0n) {
             fail("Buffer heap comparison failed.");

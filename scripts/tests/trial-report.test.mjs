@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1509,16 +1509,63 @@ test("v21 refuses incomplete, inconsistent or mixed counter records", () => {
     }
 });
 
+function compactLookup(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v22 phase=play sample=" + n + " ";
+    return prefix + compactNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v22 distinguishes compaction lookup routes from reference comparisons", () => {
+    const key = "LARP_COMPACT_LOOKUP";
+    const first = { CR_ORIGINAL: 9007199254740995n, CR_LINEAR: 10, CR_PROBES: 55 };
+    const result = read(compactLookup(1, first) + compactLookup(2, {
+        ...first, CR_ORIGINAL: first.CR_ORIGINAL + 510n, CR_INDEXED: 11, CR_REPEATED: 3,
+        CR_CHECKED: 14, CR_PROBES: 61, TB_PAGE_FAST: 7,
+    }));
+    assert.equal(result.format, "vodka-trials-v22");
+    assert.equal(result.scored, false);
+    assert.equal(result.hardwareVerified, false);
+    const d = result.afterFirstSample;
+    assert.ok(d.work.includes(key));
+    assert.deepEqual(d.fallback, []);
+    assert.equal(d.budgetReads.pagesFast, "7");
+    assert.deepEqual(d.compactLookup, {
+        indexed: "11", repeated: "3", linear: "0", checked: "14",
+        probes: "6", original: "510", mismatch: "0",
+    });
+    assert.deepEqual(read(compactLookup(1, first)).cumulative.observed, [key]);
+    assert.deepEqual(read(compactLookup(1, { CR_CHECKED: 1 })).cumulative.work, []);
+    assert.equal(result.cumulative.compactLookup.original, String(first.CR_ORIGINAL + 510n));
+    assert.equal(read(budgetReads(1)).cumulative.compactLookup, undefined);
+});
+
+test("v22 rejects any rank mismatch and refuses mixed or damaged samples", () => {
+    for (const key of [...rejectedBuilds, "CR_MISMATCH", "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"]) {
+        assert.throws(() => read(compactLookup(1, { [key]: 1 })), TrialError);
+        assert.throws(() => read(compactLookup(1) + compactLookup(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [compactLookup(1) + budgetReads(2), budgetReads(1) + compactLookup(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of compactNames.slice(budgetReadNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(compactLookup(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(compactLookup(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(compactLookup(1, { [key]: 1 }) + compactLookup(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...budgetReadNames].sort());
-    assert.ok(src.includes('"VODKA trials v21 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...compactNames].sort());
+    assert.ok(src.includes('"VODKA trials v22 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v21 phase=play sample=1 ";
-    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v22 phase=play sample=1 ";
+    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));

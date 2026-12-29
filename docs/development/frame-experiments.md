@@ -967,3 +967,11 @@ Select `LARP_TEXTURE_BUDGET_READS=totals`, `pages` or `combined`. Use a native W
 - Other requests retain the full budget query. A pending refresh, including one still pending after a failure, always uses the original query. Frees and other allocator budget consumers retain their original code. No snapshot is kept from a prior request.
 
 The WARP check runs four modes in separate test allocators. After each placement and release it compares the two consumed counts with a full budget query. Run the separate hardware checks with memory pressure and with ample space. Review [the counters](check-experiments.md#reading-the-texture-budget-checks) and long frames around stream bursts, together with texture quality, peak card memory and allocation failures. A reduced count of full queries does not establish that a frame finished sooner.
+
+## Looking up sparse heap ranks
+
+When texture compaction runs, the handle scan normally checks each texture against the ordered list of sparse heaps. `LARP_COMPACT_LOOKUP=buckets` builds a fixed table before acquiring the lock. Every collision is resolved by comparing the complete heap ID in original rank order. Duplicate IDs keep their earliest rank and corresponding revision. The table borrows the snapshot for that scan only. It has no GPU allocations or references to resources. Lists outside the range of 8 to 64 entries keep the linear search.
+
+`recent` reuses the preceding answer on an exact ID match, including a miss. `combined` enables both paths. The switch is private to compiler trials with native hardware ray tracing, no mods and no joint override. It does not appear in the launcher or F10. The continuation build keeps its ordered scan. There is no shader or cache format change.
+
+The [diagnostic counters](check-experiments.md#checking-texture-compaction-lookups) compare each accelerated answer with the ordered search and return the reference answer. Drop any comparison with a mismatch. Time separate builds without diagnostics. Keep normal compaction pressure and limits in place. Check preparation time, frame tails, relocation counts, peak memory and allocation failures. Compare matched texture detail, ray tracing, shadows and motion with an unchanged control on both adapter families. A pass with no sparse scans cannot establish a benefit.
