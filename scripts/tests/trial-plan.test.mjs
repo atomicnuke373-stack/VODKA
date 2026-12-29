@@ -2,20 +2,20 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { directNames, reader } from "../lib/trial-report.mjs";
+import { barrierNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = directNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v11 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = barrierNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v12 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
 
 test("scatter has a matched parent and cannot appear in the ordinary copy group", () => {
     const all = comparisons();
-    assert.deepEqual(all.map(p => p.factors), [0, 28, 0, 29, 0, 29, 0, 30]);
+    assert.deepEqual(all.map(p => p.factors), [0, 29, 0, 30, 0, 30, 0, 31]);
     for (const { name, matched } of all) {
         const arm = trialPlan(name);
         const baseline = trialPlan(matched);
@@ -42,6 +42,7 @@ test("scatter has a matched parent and cannot appear in the ordinary copy group"
         assert.equal(arm.timing.set.LARP_HEAP_SCATTER_GROUP, name.endsWith("scatter-combined") ? "mixed" : undefined);
         const placed = direct && name.endsWith("combined");
         assert.equal(arm.timing.set.LARP_DIRECT_SLAB_FIT, placed ? "compact" : undefined);
+        assert.equal(arm.timing.set.LARP_BARRIER_SEARCH, name.endsWith("combined") ? "combined" : undefined);
         assert.ok(arm.timing.unset.includes("LARP_LOG_TRIAL_COUNTS"));
         assert.equal(arm.timing.features.includes("diagnostics"), false);
         assert.deepEqual(arm.diagnostics.set, { ...arm.timing.set, LARP_LOG_TRIAL_COUNTS: "1" });
@@ -71,7 +72,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 436);
+    assert.equal(tried, 448);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -129,6 +130,13 @@ test("coverage separates requested shader variants, shared paths, checks and unr
     assert.deepEqual(direct.cumulative.programs[4].other, ["join"]);
     assert.equal(direct.afterFirstSample.programs[4].seen, true);
     assert.deepEqual(direct.afterFirstSample.programs[4].recorded, ["compact"]);
+    const barriers = trialCoverage("combined", report({ BS_TEXTURE: 5 }, {
+        BS_TEXTURE: 5, BS_COMBINED: 9, BS_PREFIX: 4, BS_CHECK: 14, BS_SOURCE: 2,
+    }));
+    assert.deepEqual(barriers.cumulative.programs[5].other, ["texture"]);
+    assert.equal(barriers.afterFirstSample.programs[5].seen, true);
+    assert.deepEqual(barriers.afterFirstSample.programs[5].recorded, ["combined"]);
+    assert.equal(trialCoverage("combined", report({ BS_CHECK: 1 })).cumulative.programs[5].seen, false);
     assert.deepEqual(trialCoverage("combined", report({ DS_HINT: 4 })).cumulative.otherWork, ["LARP_DIRECT_SLAB_FIT"]);
     assert.deepEqual(one.cumulative.otherWork, ["LARP_HEAP_SCATTER_GROUP"]);
     assert.ok(one.cumulative.observed.includes("LARP_RT_BUILD_ORDER"));
@@ -150,7 +158,7 @@ test("coverage separates requested shader variants, shared paths, checks and unr
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v10" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v11" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;

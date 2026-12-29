@@ -324,6 +324,9 @@ const nodeSuites = [
         "v11 distinguishes direct slice placement from disabled support and fresh slabs",
         "v11 reports deltas for joined and cached slices and retains earlier program evidence",
         "v11 rejects incompatible samples and incomplete or decreasing allocator evidence",
+        "v12 distinguishes texture and snapshot work from prefix observations and capacity refusals",
+        "v12 retains earlier observations and separates cumulative and interval barrier totals",
+        "v12 rejects any barrier discrepancy and missing mixed duplicate or regressing fields",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -1096,6 +1099,39 @@ const directTrial = [
     ]),
 ];
 
+const barrierBase = [
+    ...names("barriers::tests", [
+        "clearing_a_pending_batch_reuses_storage_without_replaying_stale_barriers",
+        "transition_runs_join_only_complete_mip_and_slice_rectangles",
+        "transition_runs_never_bridge_gaps_scopes_or_ambiguous_ranges",
+        "consecutive_batches_split_at_any_overlapping_transition_and_keep_order",
+        "coalescing_deduplicates_globals_without_subsuming_common",
+        "full_wait_covers_adjacent_plain_globals_but_keeps_boundary_pairs",
+        "split_discard_and_explicit_ordering_boundaries_survive_coalescing",
+        "mixed_groups_keep_native_order_masks_and_transition_run_boundaries",
+        "mixed_groups_reject_raw_war_waw_and_unknown_access_in_texture_first_and_preserve_g_then_t",
+        "mixed_groups_respect_splits_discard_full_and_overlapping_layouts",
+        "coalesced_ranges_match_every_finalized_direct_and_compute_statement",
+        "layout_publication_preserves_each_resource_write_discard_and_final_subresource",
+        "full_wait_folding_keeps_batches_with_texture_transitions",
+    ]),
+    ...names("barriers::copy_source_layout_tests", [
+        "direct_compute_direct_tracks_emitted_mips_and_folded_batches",
+        "fed_prelude_orders_each_source_once_and_only_releases_fresh_slabs_after_copy",
+    ]),
+];
+const barrierTrial = [
+    ...barrierBase,
+    ...names("barriers::search::tests", [
+        "search_requires_the_exact_mode_and_all_runtime_guards",
+        "colliding_high_bits_keep_every_exact_position_through_growth_and_clear",
+        "a_rectangular_cover_only_rejects_definitely_disjoint_subresources",
+        "a_new_batch_cannot_inherit_checked_boundaries_or_an_old_chain",
+        "live_and_folded_merges_match_reference_bytes_for_every_accepted_and_rejected_group",
+        "source_detection_preserves_first_seen_order_for_copy_and_shader_snapshots",
+    ]),
+];
+
 export function plan() {
     const steps = nodeSuites.map(([name, expected]) => ({
         title: name, tool: "node", kind: "node", expected: [...expected],
@@ -1228,6 +1264,10 @@ export function plan() {
         suite("Direct slab continuation", gpu, "continuation", directIndexed),
         suite("Direct slab fits", gpu, "compiler-trials", directTrial),
         suite("Direct slab fit diagnostics", gpu, "compiler-trials,diagnostics", directTrial),
+        suite("Barrier controls", gpu, "", barrierBase),
+        suite("Barrier continuation", gpu, "continuation", barrierBase),
+        suite("Barrier search", gpu, "compiler-trials", barrierTrial),
+        suite("Barrier diagnostics", gpu, "compiler-trials,diagnostics", barrierTrial),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

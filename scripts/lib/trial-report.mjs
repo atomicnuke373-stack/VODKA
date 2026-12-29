@@ -174,6 +174,10 @@ const directGroup = ["LARP_DIRECT_SLAB_FIT", ["DS_INDEX", "DS_JOIN", "DS_HINT", 
     ["DS_DISABLED", "DS_FAILED"], ["DS_ORIGINAL", "DS_JOINED", "DS_CACHED", "DS_NEW"]];
 const directGroups = [...positionGroups, directGroup];
 export const directNames = Object.freeze([...positionNames, ...directGroup.slice(1).flat()]);
+const barrierGroup = ["LARP_BARRIER_SEARCH", ["BS_TEXTURE", "BS_SNAPSHOT", "BS_COMBINED"], ["BS_FALLBACK"],
+    ["BS_CHECK", "BS_MISMATCH", "BS_PREFIX", "BS_TABLE", "BS_SINGLE", "BS_SOURCE"]];
+const barrierGroups = [...directGroups, barrierGroup];
+export const barrierNames = Object.freeze([...directNames, ...barrierGroup.slice(1).flat()]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -193,6 +197,7 @@ const versions = new Map([
     ["v7", new Set(detailNames)],
     ["v8", new Set(buildNames)], ["v9", new Set(blockNames)],
     ["v10", new Set(positionNames)], ["v11", new Set(directNames)],
+    ["v12", new Set(barrierNames)],
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -269,7 +274,8 @@ function describe(values, fields, extended) {
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === directNames ? directGroups : fields === positionNames ? positionGroups :
+    const definitions = fields === barrierNames ? barrierGroups : fields === directNames ? directGroups :
+        fields === positionNames ? positionGroups :
         fields === blockNames ? blockGroups :
         fields === buildNames ? buildGroups :
         fields === detailNames ? completeGroups :
@@ -291,7 +297,8 @@ function describe(values, fields, extended) {
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
     if (!extended) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    const hasPositions = fields === positionNames || fields === directNames;
+    const hasDirect = fields === directNames || fields === barrierNames;
+    const hasPositions = fields === positionNames || hasDirect;
     const hasBlocks = fields === blockNames || hasPositions;
     const hasBuilds = fields === buildNames || hasBlocks;
     const hasDetails = fields === detailNames || hasBuilds;
@@ -427,11 +434,18 @@ function describe(values, fields, extended) {
             pairs: counts.POS_PAIRS, wide: counts.POS_WIDE,
         };
     }
-    if (fields === directNames) {
+    if (hasDirect) {
         report.directSlabs = {
             index: counts.DS_INDEX, join: counts.DS_JOIN, hint: counts.DS_HINT, compact: counts.DS_COMPACT,
             small: counts.DS_SMALL, disabled: counts.DS_DISABLED, failed: counts.DS_FAILED,
             original: counts.DS_ORIGINAL, joined: counts.DS_JOINED, cached: counts.DS_CACHED, new: counts.DS_NEW,
+        };
+    }
+    if (fields === barrierNames) {
+        report.barrierSearch = {
+            texture: counts.BS_TEXTURE, snapshot: counts.BS_SNAPSHOT, combined: counts.BS_COMBINED,
+            fallback: counts.BS_FALLBACK, checked: counts.BS_CHECK, mismatch: counts.BS_MISMATCH,
+            prefix: counts.BS_PREFIX, table: counts.BS_TABLE, single: counts.BS_SINGLE, source: counts.BS_SOURCE,
         };
     }
     return report;
@@ -532,6 +546,9 @@ export function reader() {
             }
             current[item[1]] = value;
         }
+        if (valid.has("BS_MISMATCH") && current.BS_MISMATCH !== 0n) {
+            fail("Barrier search comparison failed.");
+        }
         if (buildFailures.some(key => valid.has(key) && current[key] !== 0n)) {
             fail("Ray-tracing build comparison failed.");
         }
@@ -565,7 +582,8 @@ export function reader() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
             const extended = version !== "v1";
-            const fields = version === "v11" ? directNames : version === "v10" ? positionNames :
+            const fields = version === "v12" ? barrierNames : version === "v11" ? directNames :
+                version === "v10" ? positionNames :
                 version === "v9" ? blockNames :
                 version === "v8" ? buildNames :
                 version === "v7" ? detailNames :

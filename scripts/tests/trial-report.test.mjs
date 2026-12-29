@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1002,16 +1002,72 @@ test("v11 rejects incompatible samples and incomplete or decreasing allocator ev
     }
 });
 
+function barriers(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v12 phase=play sample=" + n + " ";
+    return prefix + barrierNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v12 distinguishes texture and snapshot work from prefix observations and capacity refusals", () => {
+    const group = "LARP_BARRIER_SEARCH";
+    const r = read(barriers(1, { BS_CHECK: 4, BS_PREFIX: 13, BS_SOURCE: 7, BS_TABLE: 1 }));
+    assert.equal(r.format, "vodka-trials-v12");
+    assert.equal(r.hardwareVerified, false);
+    assert.equal(r.scored, false);
+    assert.deepEqual(r.cumulative.work, []);
+    assert.deepEqual(r.cumulative.observed, [group]);
+    for (const key of ["BS_TEXTURE", "BS_SNAPSHOT", "BS_COMBINED"]) {
+        const data = read(barriers(1, { [key]: 2 })).cumulative;
+        assert.deepEqual(data.work, [group]);
+        assert.equal(data.barrierSearch[key.slice(3).toLowerCase()], "2");
+    }
+    const fallback = read(barriers(1, { BS_FALLBACK: 1 })).cumulative;
+    assert.deepEqual(fallback.work, []);
+    assert.deepEqual(fallback.fallback, [group]);
+});
+
+test("v12 retains earlier observations and separates cumulative and interval barrier totals", () => {
+    const base = { BS_COMBINED: 8, DS_CACHED: 13, POS_ADJACENT: 7, BS_PREFIX: 9007199254740993n, BS_CHECK: 2 };
+    const report = read(barriers(1, base) + barriers(2, { ...base,
+        BS_COMBINED: 10, BS_TABLE: 6, BS_SOURCE: 9, BS_PREFIX: 9007199254741000n, BS_SINGLE: 1, BS_CHECK: 4,
+    }));
+    assert.equal(report.cumulative.directSlabs.cached, "13");
+    assert.equal(report.cumulative.positionReads.adjacent, "7");
+    assert.deepEqual(report.afterFirstSample.barrierSearch, {
+        texture: "0", snapshot: "0", combined: "2", fallback: "0", checked: "2", mismatch: "0",
+        prefix: "7", table: "6", single: "1", source: "9",
+    });
+    assert.equal(read(direct(1)).cumulative.barrierSearch, undefined);
+    assert.equal(read(direct(1)).format, "vodka-trials-v11");
+});
+
+test("v12 rejects any barrier discrepancy and missing mixed duplicate or regressing fields", () => {
+    for (const key of [...rejectedBuilds, "BS_MISMATCH"]) {
+        assert.throws(() => read(barriers(1, { [key]: 1 })), TrialError);
+        assert.throws(() => read(barriers(1) + barriers(2, { [key]: 1 })), TrialError);
+    }
+    for (const line of [direct(1) + barriers(2), barriers(1) + direct(2)]) {
+        assert.throws(() => read(line), TrialError);
+    }
+    for (const key of barrierNames.slice(directNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(barriers(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(barriers(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(barriers(1, { [key]: 1 }) + barriers(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...directNames].sort());
-    assert.ok(src.includes('"VODKA trials v11 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...barrierNames].sort());
+    assert.ok(src.includes('"VODKA trials v12 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v11 phase=play sample=1 ";
-    const value = (key, i) => rejectedBuilds.includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v12 phase=play sample=1 ";
+    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));

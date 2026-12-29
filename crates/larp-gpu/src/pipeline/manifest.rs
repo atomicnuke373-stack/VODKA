@@ -229,7 +229,7 @@ const RUNTIME_ONLY: &[&str] = &[
     // Runtime allocation, read ownership and recording never change a description.
     "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_INFLATE_REUSE", "LARP_DETILE_GROUP",
     "LARP_PSO_HOLD_REUSE", "LARP_RT_BUILD_ORDER", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RT_TRIANGLE_COPIES", "LARP_RT_PACKED_READS", "LARP_RT_POSITION_READS", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
-    "LARP_CARD_REFRESH_SEARCH", "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_DIRECT_SLAB_FIT", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS", "LARP_PIPELINE_BLOB_READ",
+    "LARP_BARRIER_SEARCH", "LARP_CARD_REFRESH_SEARCH", "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_DIRECT_SLAB_FIT", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS", "LARP_PIPELINE_BLOB_READ",
     "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
     "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
@@ -1561,7 +1561,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
-            "LARP_CARD_REFRESH_SEARCH", "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_DIRECT_SLAB_FIT", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS",
+            "LARP_BARRIER_SEARCH", "LARP_CARD_REFRESH_SEARCH", "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_DIRECT_SLAB_FIT", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS",
             "LARP_PIPELINE_BLOB_READ", "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_INFLATE_REUSE",
             "LARP_DETILE_GROUP", "LARP_PSO_HOLD_REUSE", "LARP_RT_BUILD_ORDER", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RT_TRIANGLE_COPIES", "LARP_RT_PACKED_READS", "LARP_RT_POSITION_READS", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
         ] {
@@ -1574,7 +1574,7 @@ mod tests {
                     "tile", "format", "eager", "repeat", "changed", "span", "word",
                     "probe", "timeline", "split", "drain", "combined", "paired", "roots",
                     "indices", "positions", "dense", "grow", "tail", "blocks", "words", "resume", "owner", "check", "inline", "runs", "quads", "tiles", "adjacent", "striped",
-                    "small",
+                    "small", "texture", "snapshot",
                 ] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));

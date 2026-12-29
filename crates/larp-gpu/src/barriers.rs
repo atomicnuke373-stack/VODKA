@@ -1670,6 +1670,13 @@ impl Capture {
     }
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod search;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) use search::Pending;
+#[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+pub(crate) type Pending = Batch;
+
 type SnapshotBarriers = smallvec::SmallVec<[Buffer; 8]>;
 
 fn snapshot_barriers(
@@ -1683,8 +1690,14 @@ fn snapshot_barriers(
     // starts here with was_readable = false, including pooled slabs.
     // Distinct shadow slices can share a source, so deduplicate by buffer.
     let mut after: SnapshotBarriers = slabs.map(|dst| by.destination(compute, dst)).collect();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mut seen = search::Sources::new(sources.size_hint().0);
     for src in sources {
-        if !before.iter().any(|b| b.resource == src) {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let duplicate = seen.contains(&before, src);
+        #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+        let duplicate = before.iter().any(|b| b.resource == src);
+        if !duplicate {
             let barrier = by.source(compute, src);
             before.push(barrier);
             after.push(reversed(barrier));
@@ -2287,6 +2300,16 @@ fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
     })
 }
 
+fn overlap(queued: &[Texture], incoming: &[Texture]) -> bool {
+    incoming.iter().any(|b| {
+        queued.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
+    })
+}
+
+fn texture_conflict(queued: &[Texture], incoming: &[Texture]) -> bool {
+    queued.iter().any(Texture::ordering_boundary) || overlap(queued, incoming)
+}
+
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
         Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0 }
@@ -2312,11 +2335,23 @@ impl Batch {
 
     /// A failed merge leaves both sides intact. The caller must record and
     /// clear this batch before accepting the new one.
+    #[cfg(any(test, not(feature = "compiler-trials"), feature = "continuation"))]
     pub(crate) fn try_merge(&mut self, globals: &[Global], textures: &[Texture]) -> bool {
         self.try_merge_with(globals, textures, mixed_barriers_enabled())
     }
 
+    #[cfg(any(test, not(feature = "compiler-trials"), feature = "continuation"))]
     fn try_merge_with(&mut self, globals: &[Global], textures: &[Texture], mixed: bool) -> bool {
+        self.merge_with(globals, textures, mixed, texture_conflict)
+    }
+
+    fn merge_with(
+        &mut self,
+        globals: &[Global],
+        textures: &[Texture],
+        mixed: bool,
+        conflict: impl FnOnce(&[Texture], &[Texture]) -> bool,
+    ) -> bool {
         if globals.is_empty() && textures.is_empty() {
             return true;
         }
@@ -2334,11 +2369,9 @@ impl Batch {
                     return true;
                 }
             }
-            if ordering_boundary(&self.globals, &self.textures)
+            if ordering_boundary(&self.globals, &[])
                 || ordering_boundary(globals, textures)
-                || textures.iter().any(|b| {
-                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
-                })
+                || conflict(&self.textures, textures)
             {
                 return false;
             }
@@ -2387,7 +2420,7 @@ fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batc
         }
         return;
     }
-    let mut pending = Batch::default();
+    let mut pending = Pending::default();
     for batch in batches.iter().filter(|b| !b.is_empty()) {
         // An already coalesced input cannot be flattened back into G,T.
         if batch.prefix != 0 {

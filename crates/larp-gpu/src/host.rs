@@ -5380,7 +5380,7 @@ pub(crate) struct HostList {
     /// Coalesced in-list enhanced barriers queued until the next GPU action
     /// or list close (`HostList::queue_barriers` / `flush_pending_barriers`).
     has_pending_barriers: std::sync::atomic::AtomicBool,
-    pending_barriers: Mutex<crate::barriers::Batch>,
+    pending_barriers: Mutex<crate::barriers::Pending>,
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     close_state: Mutex<closing::State>,
