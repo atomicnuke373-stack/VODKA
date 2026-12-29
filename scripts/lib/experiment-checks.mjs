@@ -185,7 +185,27 @@ const trials = [
     ]),
 ];
 
+const recordReads = [
+    ...names("modules::dstorage::inflate_cache::records::tests", [
+        "records_require_an_admitted_file_miss_and_sufficient_budget",
+        "pressure_and_bad_lengths_skip_the_optional_allocation",
+        "short_records_keep_the_destination_charge_and_no_tail",
+        "only_record_reads_can_take_an_initialized_spare",
+    ]),
+    ...names("modules::dstorage::store::tests", [
+        "split_reads_require_every_header_byte_and_verified_payload",
+        "split_read_failure_never_uses_a_partial_buffer_or_wrapped_offset",
+        "both_readers_reject_a_damaged_segment_and_preserve_the_pinned_hit",
+        "split_store_execution_hands_off_the_same_allocation_only_in_trials",
+        "plain_zlib_roundtrip_stores_serves_and_skips_small_and_memory",
+        "default_skips_existing_zlib_segments_but_stores_and_serves_bcpack",
+        "reader_scratch_buffer_reused_and_outlier_not_retained",
+        "pinned_zlib_readers_finish_after_retirement_and_same_key_replacement",
+        "corrupt_record_evicted_without_affecting_other_keys",
+    ]),
+];
 const hle = [
+    ...recordReads,
     ...names("modules::dstorage::scratch::tests", [
         "simultaneous_stages_expose_only_their_prefix_and_reuse_initialized_bytes",
         "defer_only_an_empty_allocation_and_preserve_the_warm_prefix",
@@ -998,6 +1018,7 @@ export function plan() {
         ]),
         suite("Pipeline file reads", gpu, "compiler-trials", blobReadChecks),
         suite("Pipeline file read diagnostics", gpu, "compiler-trials,diagnostics", blobReadChecks),
+        suite("Streaming store diagnostics", "larp-hle", "diagnostics", recordReads),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

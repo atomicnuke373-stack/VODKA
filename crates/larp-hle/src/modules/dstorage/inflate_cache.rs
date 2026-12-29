@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 pub(super) mod prefetch;
+pub(super) mod records;
 mod reuse;
 
 const SHARDS: usize = 16;
@@ -187,6 +188,12 @@ impl Spares {
     }
 
     fn take_using<const FAST: bool>(&mut self, size: usize) -> Option<Vec<u8>> {
+        let mut bytes = self.take_initialized::<FAST>(size)?;
+        bytes.clear();
+        Some(bytes)
+    }
+
+    fn take_initialized<const FAST: bool>(&mut self, size: usize) -> Option<Vec<u8>> {
         let i = if FAST {
             reuse::position(&self.idle, size)?
         } else {
@@ -201,7 +208,11 @@ impl Spares {
 
     /// Keeps `data`, unless it is too large, in place of the oldest ones:
     /// sizes no longer asked for must not hold the room.
-    fn put(&mut self, mut data: Vec<u8>) {
+    fn put(&mut self, data: Vec<u8>) {
+        self.put_with(data, false);
+    }
+
+    fn put_with(&mut self, mut data: Vec<u8>, retain_prefix: bool) {
         let capacity = data.capacity();
         if !(1..=SPARE_BYTES).contains(&capacity) {
             return;
@@ -209,7 +220,9 @@ impl Spares {
         while self.bytes + capacity > SPARE_BYTES || self.idle.len() == SPARE_COUNT {
             self.bytes -= self.idle.remove(0).capacity();
         }
-        data.clear();
+        if !retain_prefix {
+            data.clear();
+        }
         self.bytes += capacity;
         self.idle.push(data);
     }
@@ -244,6 +257,17 @@ fn take_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
     (data.capacity() <= limit).then_some(data)
 }
 
+// Only the exact-read path can take a nonempty spare. Ordinary
+// decoders and promotions always start with an empty vector.
+fn take_record_spare(size: usize, limit: usize) -> Option<Vec<u8>> {
+    let fast = reuse::mode().spares();
+    let data = SPARES.with(|spares| {
+        let mut held = lock_spares(spares);
+        if fast { held.take_initialized::<true>(size) } else { held.take_initialized::<false>(size) }
+    })?;
+    (data.capacity() <= limit).then_some(data)
+}
+
 /// Keeps `buffers` for this worker, unless memory was given back since
 /// `releases` was read. The count is raised before any worker's buffers are
 /// cleared, so these are either seen here to be late or cleared after.
@@ -251,7 +275,11 @@ fn keep_spares(releases: u64, buffers: impl Iterator<Item = Vec<u8>>) {
     SPARES.with(|spares| {
         let mut spares = lock_spares(spares);
         if RELEASES.load(Relaxed) == releases && !under_pressure() {
-            buffers.for_each(|data| spares.put(data));
+            if reuse::mode().record_minimum().is_some() {
+                buffers.for_each(|data| spares.put_with(data, true));
+            } else {
+                buffers.for_each(|data| spares.put(data));
+            }
         }
     });
 }
@@ -1634,7 +1662,7 @@ pub(super) mod tests {
         alone_with_env(child, &[])
     }
 
-    fn alone_with_env(child: &str, env: &[(&str, &str)]) -> bool {
+    pub(in crate::modules::dstorage) fn alone_with_env(child: &str, env: &[(&str, &str)]) -> bool {
         if std::env::var_os(child).is_some() {
             return true;
         }

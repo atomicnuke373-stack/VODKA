@@ -587,6 +587,16 @@ test("v6 refuses submission errors even outside the last sample", () => {
     }
     assert.equal(read(submission(1) + stats + "mismatch=0" + tail, 1).samples, 1);
     assert.throws(() => read(submission(1) + intro + "refresh summary mism", 1), TrialError);
+    const store = " DEBUG larp_hle::modules::dstorage::store: dstorage store (on): " +
+        "BCPack and plain zlib requests served 1 (0.5 MB), 0.17 GB; checked 11, different ";
+    for (const issue of [" WARN dstorage store: a stored result differs from its decode",
+        store + "1", store + "123", store + "0x1", store + "-1", store + ""]) {
+        const row = issue + "\r\n";
+        for (const log of [row + submission(1), submission(1) + row, submission(1) + row + submission(2)]) {
+            assert.throws(() => read(log, 7), e => e instanceof TrialError && e.message === "Stored data comparison failed.");
+        }
+    }
+    assert.equal(read(submission(1) + store + "0\r\n", 1).samples, 1);
     const ok = intro + "unmatched=0 order_violations=0 sent_with_unsent_dependency=0\n";
     assert.equal(read(submission(1) + ok, 1).samples, 1);
     assert.throws(() => read(submission(1) + "ERROR promoted constant upload window mismatch\n"), TrialError);

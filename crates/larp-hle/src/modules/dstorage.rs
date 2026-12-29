@@ -52,6 +52,8 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 pub(super) fn report_overlap_at_exit() {
+    #[cfg(feature = "diagnostics")]
+    inflate_cache::records::report();
     if larp_gpu::joint::auditing() {
         static REPORTED: AtomicBool = AtomicBool::new(false);
         if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -2193,7 +2195,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // Probe the store before reading the archive or allocating decode space.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || {
+        match miss.as_ref().and_then(inflate_cache::records::Plan::for_miss) {
+            Some(plan) => w.get_planned(Some(plan)),
+            None => w.get(),
+        }
+    }));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -2211,7 +2218,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             })
         })?;
         if let Some(miss) = miss {
-            miss.remember_stored(bytes);
+            miss.remember_read(stored);
         }
         return Ok(Served::Stored);
     }

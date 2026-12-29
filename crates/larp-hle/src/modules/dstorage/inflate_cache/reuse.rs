@@ -1,5 +1,5 @@
 //! Keep the same shard limits, second chances and exact buffer ordering.
-//! Compare bookkeeping and cold output initialization. Keep codec and reads unchanged.
+//! Compare bookkeeping, scratch and optional verified store reads. Keep the codec unchanged.
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10,19 +10,30 @@ pub(super) enum Mode {
     Both,
     Scratch,
     Combined,
+    Records,
+    RecordsLarge,
+    CombinedRecords,
 }
 
 impl Mode {
+    pub(super) fn record_minimum(self) -> Option<usize> {
+        match self {
+            Self::Records | Self::CombinedRecords => Some(256 << 10),
+            Self::RecordsLarge => Some(1 << 20),
+            _ => None,
+        }
+    }
+
     pub(super) fn entries(self) -> bool {
-        matches!(self, Self::Entries | Self::Both | Self::Combined)
+        matches!(self, Self::Entries | Self::Both | Self::Combined | Self::CombinedRecords)
     }
 
     pub(super) fn spares(self) -> bool {
-        matches!(self, Self::Spares | Self::Both | Self::Combined)
+        matches!(self, Self::Spares | Self::Both | Self::Combined | Self::CombinedRecords)
     }
 
     pub(super) fn scratch(self) -> bool {
-        matches!(self, Self::Scratch | Self::Combined)
+        matches!(self, Self::Scratch | Self::Combined | Self::CombinedRecords)
     }
 }
 
@@ -33,6 +44,9 @@ fn select(request: Option<&str>, no_mods: Option<&str>, joint: bool) -> Mode {
         (Some("both"), Some("1"), false) => Mode::Both,
         (Some("scratch"), Some("1"), false) => Mode::Scratch,
         (Some("combined"), Some("1"), false) => Mode::Combined,
+        (Some("records"), Some("1"), false) => Mode::Records,
+        (Some("records_large"), Some("1"), false) => Mode::RecordsLarge,
+        (Some("combined_records"), Some("1"), false) => Mode::CombinedRecords,
         _ => Mode::Off,
     }
 }
@@ -94,6 +108,8 @@ mod tests {
         for (name, entries, spares, scratch) in [
             ("entries", true, false, false), ("spares", false, true, false), ("both", true, true, false),
             ("scratch", false, false, true), ("combined", true, true, true),
+            ("records", false, false, false), ("records_large", false, false, false),
+            ("combined_records", true, true, true),
         ] {
             let m = select(Some(name), Some("1"), false);
             assert_eq!((m.entries(), m.spares(), m.scratch()), (entries, spares, scratch));

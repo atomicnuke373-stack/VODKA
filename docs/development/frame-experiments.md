@@ -298,6 +298,18 @@ Run [the combined checks](check-experiments.md) and `cargo test --locked -p larp
 
 Use the same timed streaming path with a moving camera and a stationary control. Inspect cache hits, evictions, queue waits and returned bytes separately from capture-free measurements. A reduction in bookkeeping need not change frame time. Repeat combined runs with the recording experiments, then remove each factor in turn to isolate any regression.
 
+### Moving a verified store payload into RAM
+
+This trial only affects an existing plain zlib disk cache with `LARP_DSTORAGE_STORE_ZLIB=1`. Keep that setting the same in each pair. It remains off by default. Use a separate no-store control. Keep the RAM limit, store budget, file contents, worker count and codec fixed. This path requires an admitted file-backed miss, no pressure at selection, no joint replay and no continuation. Memory sources and BCPack retain their existing reads.
+
+- `LARP_INFLATE_REUSE=records` reads a header and a separate payload for verified results of at least 256 KiB. Compare with the unset control.
+- `records_large` raises that threshold to 1 MiB to trade fewer file calls against fewer saved copies.
+- `combined_records` adds the 256 KiB option to `combined`. Compare to `combined` directly.
+
+Keep one location pinned until both reads and verification finish. A split I/O error discards the partial buffers and retries the original contiguous read once. A bad header, key, path, length or CRC takes the original eviction path. The destination write must succeed before RAM handoff. Retain the verified prefix only and charge the actual vector capacity, using the normal full destination size for reservation. Reused storage can keep an initialized prefix for the next exact read. Every ordinary decoder still receives an empty vector. The existing shard lock rechecks pressure and duplicate admission. Neither persistent record layout nor shader identity changes.
+
+Use `LARP_DSTORAGE_CACHE_CHECK=1` in separate diagnostic runs. Reject any disagreement with decoding, including warnings after the final sample. The `dstorage: cumulative split store reads` snapshot at exit reports attempts, initialized and reused bytes, retries, and successful handoffs to RAM admission. A handoff may still lose a duplicate race. The snapshot does not wait for outstanding reads. Time store lookup, extra file operations, copying, request and frame tails separately. Compare memory pressure, RAM hits and startup again with short outputs, cache rotation, limited memory and a warm restart. Do not infer a frame-time improvement from copies avoided.
+
 ## Texture upload group shape
 
 The internal GPU detiling helper converts tiled compressed texture blocks to a linear copy footprint. The trial changes which coordinates neighbouring lanes visit. It leaves the shader body that calculates addresses, the bounds guard, source loads, destination stores, copy order, scratch limits, texture resolution and mip selection intact. Lighting, material, shadow and ray-tracing programs are unaffected.
