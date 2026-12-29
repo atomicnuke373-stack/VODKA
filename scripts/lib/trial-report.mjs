@@ -253,6 +253,12 @@ const holdGroups = [...commandGroups, ["LARP_UPLOAD_HOLDS", [
 ], [], ["UH_FIRST", "UH_INLINE", "UH_MISMATCH"]]];
 export const holdNames = Object.freeze([...commandNames,
     "UH_SOURCE", "UH_SCRATCH", "UH_MOVE", "UH_QUERIES", "UH_FIRST", "UH_INLINE", "UH_MISMATCH"]);
+const recoveryGroups = holdGroups.map(def => def[0] !== "LARP_INFLATE_PEERS" ? def : [
+    def[0], [...def[1], "ZLIB_RECOVERED"], def[2],
+    [...def[3], "ZLIB_DEFER", "ZLIB_RESUME", "ZLIB_FAILURE_PROBE", "ZLIB_PIN"],
+]);
+export const recoveryNames = Object.freeze([...holdNames,
+    "ZLIB_RECOVERED", "ZLIB_DEFER", "ZLIB_RESUME", "ZLIB_FAILURE_PROBE", "ZLIB_PIN"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -297,6 +303,7 @@ const versions = new Map([
     schema(24, recordNames, recordGroups),
     schema(25, commandNames, commandGroups),
     schema(26, holdNames, holdGroups),
+    schema(27, recoveryNames, recoveryGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -639,6 +646,12 @@ function describe(values, { revision, fields, definitions }) {
             skippedSources: counts.UH_SOURCE, skippedOutputs: counts.UH_SCRATCH,
             transfers: counts.UH_MOVE, avoidedQueries: counts.UH_QUERIES,
             first: counts.UH_FIRST, inline: counts.UH_INLINE, mismatch: counts.UH_MISMATCH,
+        };
+    }
+    if (revision >= 27) {
+        report.decodeRecovery = {
+            completed: counts.ZLIB_RECOVERED, delayed: counts.ZLIB_DEFER, available: counts.ZLIB_RESUME,
+            allocationFailures: counts.ZLIB_FAILURE_PROBE, retained: counts.ZLIB_PIN,
         };
     }
     return report;

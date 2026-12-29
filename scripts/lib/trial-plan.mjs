@@ -40,7 +40,7 @@ const settings = new Map([
     ["LARP_PSO_BIND_HANDOFF", ["spread", "wide", "1", "0"]],
     ["LARP_RT_TRANSIENT_POOL", ["combined", "locks", "sample", "empty", "borrow"]],
     ["LARP_BUFFER_HEAP_SEARCH", ["combined", "search", "bounds", "prefix", "refill"]],
-    ["LARP_INFLATE_PEERS", ["ready", "fresh", "standard"]],
+    ["LARP_INFLATE_PEERS", ["recover", "ready", "fresh", "standard"]],
     ["LARP_ROOT_LOOKUP", ["combined", "scratch", "probe"]],
     ["LARP_TEXTURE_INFO_REUSE", ["combined", "local", "rolling"]],
     ["LARP_TEXTURE_BUDGET_READS", ["combined", "totals", "pages"]],
@@ -189,6 +189,9 @@ function observations(plan, report) {
             seen: expected !== null && recorded.includes(expected),
         });
     }
+    result.decodeRecoveryWork = {
+        available: active("ZLIB_RESUME"), retained: active("ZLIB_PIN"), completed: active("ZLIB_RECOVERED"),
+    };
     result.uploadHoldWork = {
         sources: active("UH_SOURCE"), outputs: active("UH_SCRATCH"),
         transfers: active("UH_MOVE"), widths: active("UH_QUERIES"),
@@ -254,8 +257,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v26" || report.phase !== "play") {
-        throw new PlanError("Use a v26 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v27" || report.phase !== "play") {
+        throw new PlanError("Use a v27 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

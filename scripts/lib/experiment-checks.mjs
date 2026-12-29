@@ -357,6 +357,8 @@ const nodeSuites = [
         "v25 rejects a broken constant replay and refuses mixed or damaged samples",
         "v26 distinguishes upload owners from avoided references and descriptor calls",
         "v26 rejects an upload owner mismatch and refuses mixed or damaged samples",
+        "v27 counts a recovered destination separately from a retained candidate",
+        "v27 rejects failed writes and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -378,6 +380,7 @@ const nodeSuites = [
         "readback coverage requires a compact record or an active search or reuse path",
         "detile writes keep older shape comparisons and separate actual reductions",
         "upload hold coverage counts savings separately from first occurrences",
+        "the recovery arm preserves a ready comparison and requires a successful destination",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -725,12 +728,20 @@ const snapshotChecks = [
 const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
 const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for six paths";
 const peerReads = [
+    ...names("modules::dstorage::inflate_cache::tests", [
+        "allocation_releases_once_and_retries_once_or_returns_oom",
+        "retained_output_survives_the_release_without_a_second_allocation",
+        "ample_output_space_never_runs_the_recovery_probe",
+    ]),
     ...names("modules::dstorage::inflate_cache::prefetch::audit", [
         "prefetch27_unresolved_candidates_and_errors_never_count_as_writes",
     ]),
     ...names("modules::dstorage::inflate_cache::prefetch::tests", [
         "peer_trials_are_explicit_and_cannot_replace_joint_or_split_reads",
         "the_final_probe_can_retry_contention_but_never_bypasses_pressure",
+        "a_deferred_peer_can_resume_only_after_an_in_lock_pressure_check",
+        "a_pressure_sweep_or_changed_generation_cannot_supply_a_deferred_block",
+        "ordinary_peer_modes_skip_the_allocation_failure_probe",
         "prefetch27_declines_invalid_or_unsuitable_input_before_any_probe",
         "prefetch27_generation_and_each_dimension_are_authoritative",
         "prefetch27_does_not_wait_and_retries_only_after_a_busy_lookup_or_new_publication",
@@ -740,6 +751,7 @@ const peerReads = [
     ...names("modules::dstorage::inflate_cache::tests::replay27", [
         "prefetch27_forced_overlap_uses_the_peer_and_preserves_read_errors",
         "a_peer_published_after_reservation_avoids_only_the_second_decode",
+        "a_failed_reservation_releases_once_and_can_keep_the_finished_peer",
         "prefetch27_successful_short_writes_clear_every_remaining_held_byte",
     ]),
 ];

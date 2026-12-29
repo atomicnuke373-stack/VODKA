@@ -23,6 +23,8 @@ enum Window {
     BeforeDecode,
     LateControl,
     AfterReserve,
+    FailureControl,
+    Recovery,
     ShortRead,
     PastEof,
 }
@@ -39,7 +41,19 @@ pub(in crate::modules::dstorage) fn armed() -> bool {
 }
 
 pub(in crate::modules::dstorage) fn late_policy() -> Option<bool> {
-    WINDOW.get().map(|window| matches!(window, Window::AfterReserve | Window::ShortRead | Window::PastEof))
+    WINDOW.get().map(|window| matches!(window, Window::AfterReserve | Window::ShortRead | Window::PastEof | Window::FailureControl | Window::Recovery))
+}
+
+pub(in crate::modules::dstorage) fn recovery_policy() -> bool {
+    WINDOW.get() == Some(Window::Recovery)
+}
+
+pub(in crate::modules::dstorage) fn fail_reservation(request: &Request) -> bool {
+    if matches!(WINDOW.get(), Some(Window::FailureControl | Window::Recovery)) && !STARTED.get() {
+        complete_peer(request);
+        return true;
+    }
+    false
 }
 
 pub(in crate::modules::dstorage) fn after_reserve(request: &Request) {
@@ -71,7 +85,7 @@ pub(in crate::modules::dstorage) fn after_archive_read(
     }
     match window {
         Window::BeforeDecode => assert_eq!(*result, Ok(())),
-        Window::LateControl | Window::AfterReserve => {
+        Window::LateControl | Window::AfterReserve | Window::FailureControl | Window::Recovery => {
             assert_eq!(*result, Ok(()));
             return;
         }
@@ -246,11 +260,21 @@ fn check(window: Window) {
     // bytes but incurs an extra read or inflate and must fail these assertions.
     let reads = match window {
         Window::BeforeRead => 1,
-        Window::BeforeDecode | Window::ShortRead | Window::AfterReserve | Window::LateControl => 2,
+        Window::BeforeDecode | Window::ShortRead | Window::AfterReserve | Window::LateControl
+            | Window::FailureControl | Window::Recovery => 2,
         Window::PastEof => 0,
     };
-    let inflates = if window == Window::LateControl { 2 } else { 1 };
+    let control = matches!(window, Window::LateControl | Window::FailureControl);
+    let inflates = if control { 2 } else { 1 };
     assert_eq!((READS.get(), INFLATES.get()), (reads, inflates), "{window:?}");
+    if window == Window::Recovery {
+        // The source cache was swept. Only the in-flight request could
+        // still have held a copy of this exact decoded result.
+        assert!(!shard(&key).lock().unwrap().data.contains_key(&key));
+        assert!(matches!(result, Ok(Served::Decoded)));
+        assert_eq!(bytes, successful_image(&payload()));
+        return;
+    }
     let (data, touched) = shard(&key).lock().unwrap().data[&key].clone();
     assert_eq!(data.as_slice(), payload().as_slice());
     if fails {
@@ -260,7 +284,7 @@ fn check(window: Window) {
             assert!(!touched, "a failed physical read must never probe again");
         }
     } else {
-        assert_eq!(touched, window != Window::LateControl, "unexpected cache reuse for {window:?}");
+        assert_eq!(touched, !control, "unexpected cache reuse for {window:?}");
         assert!(matches!(result, Ok(Served::Decoded)));
         assert_eq!(bytes, successful_image(&payload()));
     }
@@ -298,6 +322,21 @@ fn a_peer_published_after_reservation_avoids_only_the_second_decode() {
     check(Window::AfterReserve);
     check(Window::ShortRead);
     check(Window::PastEof);
+}
+
+#[test]
+fn a_failed_reservation_releases_once_and_can_keep_the_finished_peer() {
+    if !alone_with_env("LARP_TEST_PEER_RECOVERY", &[("LARP_DSTORAGE_CACHE_CHECK", "0")]) {
+        return;
+    }
+    use super::super::{RELEASES, release_decoded};
+    use std::sync::atomic::Ordering::Relaxed;
+    for window in [Window::FailureControl, Window::Recovery] {
+        release_decoded();
+        let initial = RELEASES.load(Relaxed);
+        check(window);
+        assert_eq!(RELEASES.load(Relaxed), initial + 1);
+    }
 }
 
 #[test]

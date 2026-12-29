@@ -329,20 +329,44 @@ pub(super) fn required_scratch(
     }
 }
 
-fn allocate_output(
+enum Reservation {
+    Local(Vec<u8>),
+    Shared(Arc<Vec<u8>>),
+}
+
+fn reserve_or_share(
     request: &Request,
     mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
     release: impl FnOnce(),
-) -> Result<Vec<u8>, HRESULT> {
+    before_release: impl FnOnce() -> Option<Arc<Vec<u8>>>,
+) -> Result<Reservation, HRESULT> {
     let size = request.destination_size as usize;
     let mut data = Vec::new();
     if reserve(&mut data, size).is_err() {
+        // A completed peer can be retained by one ordinary in-flight Arc.
+        // The lookup releases its lock before the original pressure sweep.
+        let peer = before_release();
         release();
+        if let Some(data) = peer {
+            return Ok(Reservation::Shared(data));
+        }
         reserve(&mut data, size).map_err(|_| {
             super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
         })?;
     }
-    Ok(data)
+    Ok(Reservation::Local(data))
+}
+
+#[cfg(test)]
+fn allocate_output(
+    request: &Request,
+    reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+    release: impl FnOnce(),
+) -> Result<Vec<u8>, HRESULT> {
+    match reserve_or_share(request, reserve, release, || None)? {
+        Reservation::Local(data) => Ok(data),
+        Reservation::Shared(_) => unreachable!("no peer requested"),
+    }
 }
 
 pub(super) fn cold_scratch() -> bool {
@@ -705,7 +729,7 @@ impl Miss {
 
     pub(super) fn serve_checked<'a>(
         self, request: &Request, compressed: SourceBytes<'a>,
-        recheck: impl FnOnce(bool) -> Option<Arc<Vec<u8>>>,
+        mut recheck: impl FnMut(prefetch::Point) -> Option<Arc<Vec<u8>>>,
     ) -> Result<Entry<'a>, HRESULT> {
         let size = request.destination_size as usize;
         let Some((key, limit)) = self.0 else {
@@ -722,11 +746,23 @@ impl Miss {
         let releases = RELEASES.load(Relaxed);
         let (mut data, fresh) = match take_spare(size, limit) {
             Some(data) => (data, false),
-            None => (allocate_output(request, Vec::try_reserve_exact, release_decoded)?, true),
+            None => {
+                let reserve = |data: &mut Vec<u8>, size| {
+                    #[cfg(test)]
+                    if tests::replay27::fail_reservation(request) {
+                        return data.try_reserve_exact(usize::MAX);
+                    }
+                    data.try_reserve_exact(size)
+                };
+                match reserve_or_share(request, reserve, release_decoded, || recheck(prefetch::Point::Failed))? {
+                    Reservation::Local(data) => (data, true),
+                    Reservation::Shared(data) => return Ok(Entry::Decoded(data)),
+                }
+            }
         };
         #[cfg(test)]
         tests::replay27::after_reserve(request);
-        if let Some(peer) = recheck(fresh) {
+        if let Some(peer) = recheck(prefetch::Point::After(fresh)) {
             // Return a borrowed empty vector only under the same release
             // generation and pressure checks. Drop unused new storage.
             if !fresh {
@@ -1588,6 +1624,39 @@ pub(super) mod tests {
         *input.last_mut().unwrap() ^= 1;
         inflate_uninit(&input, &mut data, 8192).unwrap();
         assert_eq!(data, [0x33; 4096]);
+    }
+
+    #[test]
+    fn retained_output_survives_the_release_without_a_second_allocation() {
+        let (request, _) = memory_request(b"test", 8192);
+        let cache = std::cell::RefCell::new(Some(Arc::new(vec![0x35u8; 4133])));
+        let alive = Arc::downgrade(cache.borrow().as_ref().unwrap());
+        let calls = std::cell::Cell::new(0);
+        let result = reserve_or_share(&request, |local, size| {
+            assert_eq!((calls.replace(1), size), (0, 8192));
+            local.try_reserve_exact(usize::MAX)
+        }, || {
+            assert_eq!(calls.replace(3), 2);
+            drop(cache.borrow_mut().take());
+        }, || {
+            assert_eq!(calls.replace(2), 1);
+            cache.borrow().clone()
+        }).unwrap();
+        assert_eq!(calls.get(), 3);
+        let Reservation::Shared(output) = result else { panic!("expected an owned peer result") };
+        assert_eq!(alive.strong_count(), 1);
+        assert_eq!(output.as_slice(), &[0x35u8; 4133]);
+        drop(output);
+        assert!(alive.upgrade().is_none());
+    }
+
+    #[test]
+    fn ample_output_space_never_runs_the_recovery_probe() {
+        let (request, _) = memory_request(b"test", 8192);
+        let result = reserve_or_share(&request, Vec::try_reserve_exact, || panic!("release"),
+            || panic!("probe")).unwrap();
+        let Reservation::Local(data) = result else { panic!("unexpected peer") };
+        assert!(data.is_empty() && data.capacity() >= 8192);
     }
 
     #[test]

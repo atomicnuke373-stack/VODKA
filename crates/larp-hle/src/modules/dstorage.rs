@@ -2248,11 +2248,11 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Search the exact same admitted key again only for watched
         // file-to-buffer requests. A peer hit has already been stored.
         // It must not be counted or enqueued as another new decode.
-        let mut borrowed = false;
+        let mut borrowed = None;
         let entry = if let Some(watch) = overlap.as_mut() {
-            miss.serve_checked(request, source, |fresh| {
-                let peer = watch.after_reserve(fresh)?;
-                borrowed = true;
+            miss.serve_checked(request, source, |point| {
+                let peer = watch.at_reservation(point)?;
+                borrowed = Some(point);
                 Some(peer)
             })?
         } else {
@@ -2260,9 +2260,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         };
         if let inflate_cache::Entry::Decoded(bytes) = &entry {
             let result = write_decoded(request, into, None, |out| entry.fill(request, out));
-            if borrowed {
+            if let Some(point) = borrowed {
                 if let Some(watch) = &overlap {
-                    watch.finished_late(bytes.len(), result.is_ok());
+                    watch.finished_late(bytes.len(), result.is_ok(), point);
                 }
                 return result;
             }

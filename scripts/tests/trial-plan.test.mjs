@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { holdNames, reader } from "../lib/trial-report.mjs";
+import { recoveryNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = holdNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v26 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = recoveryNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v27 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
@@ -46,7 +46,7 @@ test("scatter has a matched parent and cannot appear in the ordinary copy group"
         assert.equal(arm.timing.set.LARP_CBV_SCRATCH_REUSE, name === "complete-combined" ? "index" : undefined);
         assert.equal(arm.timing.set.LARP_RT_TRANSIENT_POOL, name === "complete-combined" ? "combined" : undefined);
         assert.equal(arm.timing.set.LARP_BUFFER_HEAP_SEARCH, name === "complete-combined" ? "combined" : undefined);
-        assert.equal(arm.timing.set.LARP_INFLATE_PEERS, complete ? (name === "complete-combined" ? "ready" : "standard") : undefined);
+        assert.equal(arm.timing.set.LARP_INFLATE_PEERS, complete ? (name === "complete-combined" ? "recover" : "standard") : undefined);
         assert.equal(arm.timing.set.LARP_ROOT_LOOKUP, name === "complete-combined" ? "combined" : undefined);
         assert.equal(arm.timing.set.LARP_TEXTURE_INFO_REUSE, name === "complete-combined" ? "combined" : undefined);
         assert.equal(arm.timing.set.LARP_TEXTURE_BUDGET_READS, name === "complete-combined" ? "combined" : undefined);
@@ -88,7 +88,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 658);
+    assert.equal(tried, 659);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -230,7 +230,7 @@ test("complete comparisons preserve cache identity and separate work from reques
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v25" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v26" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;
@@ -279,8 +279,8 @@ test("the heap comparison treats search, skips and refill as distinct", () => {
 test("the peer control includes both early checks with only the extra probe varied", () => {
     const key = "LARP_INFLATE_PEERS";
     const arm = trialPlan("complete-combined");
-    assert.equal(arm.timing.set[key], "ready");
-    assert.deepEqual(arm.choices[key], ["omit", "fresh", "standard"]);
+    assert.equal(arm.timing.set[key], "recover");
+    assert.deepEqual(arm.choices[key], ["omit", "ready", "fresh", "standard"]);
     assert.equal(trialPlan("complete-control").diagnostics.set[key], "standard");
     assert.ok(trialPlan("direct-scatter-combined").timing.unset.includes(key));
     const first = { ZLIB_WATCH: 10, ZLIB_READ: 4, ZLIB_FRESH: 3, ZLIB_READY: 1 };
@@ -466,4 +466,21 @@ test("upload hold coverage counts savings separately from first occurrences", ()
     assert.deepEqual(trialCoverage("complete-control", report(first)).cumulative.otherWork, []);
     assert.deepEqual(trialCoverage("complete-control", report({ UH_SOURCE: 1 })).cumulative.otherWork, [key]);
     assert.ok(trialCoverage("complete-combined", report(first)).cumulative.observed.includes(key));
+});
+
+test("the recovery arm preserves a ready comparison and requires a successful destination", () => {
+    const key = "LARP_INFLATE_PEERS";
+    const old = trialPlan("complete-combined/" + key + "/ready");
+    assert.equal(old.timing.set[key], "ready");
+    assert.equal(old.matched, "complete-combined");
+    assert.deepEqual(trialPlan("combined").timing.set[key], undefined);
+    const first = { ZLIB_FAILURE_PROBE: 9, ZLIB_DEFER: 4, ZLIB_RESUME: 2, ZLIB_PIN: 3 };
+    const second = { ...first, ZLIB_RECOVERED: 1, ZLIB_DONE: 1 };
+    const x = trialCoverage("complete-combined", report(first, second));
+    assert.deepEqual(x.afterFirstSample.decodeRecoveryWork, { available: false, retained: false, completed: true });
+    assert.deepEqual(x.cumulative.decodeRecoveryWork, { available: true, retained: true, completed: true });
+    assert.ok(x.afterFirstSample.familyWork.includes(key));
+    const d = trialCoverage("complete-combined", report(first)).cumulative;
+    assert.ok(d.observed.includes(key));
+    assert.equal(d.decodeRecoveryWork.completed, false);
 });
