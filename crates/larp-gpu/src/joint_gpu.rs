@@ -468,6 +468,9 @@ impl Pair {
     }
 }
 
+#[cfg(not(feature = "continuation"))]
+pub(crate) mod retained;
+
 // Secondary victims of the four hot entries. Only the actual, unpacked
 // recording owns this cache. Never created for simulation, packing or refit
 // across recordings. The hash is advisory; compare the complete key.
@@ -475,6 +478,8 @@ pub(crate) struct Extra<const N: usize> {
     base: u64,
     end: u64,
     slots: [Option<(u64, [u32; N], u64)>; 16],
+    #[cfg(not(feature = "continuation"))]
+    table: Option<retained::Table<N>>,
     hits: u64,
     bytes: u64,
 }
@@ -494,6 +499,8 @@ impl<const N: usize> Extra<N> {
             base,
             end: base.checked_add(decoded)?,
             slots: [None; 16],
+            #[cfg(not(feature = "continuation"))]
+            table: None,
             hits: 0,
             bytes: 0,
         })
@@ -532,17 +539,37 @@ impl<const N: usize> Extra<N> {
     }
 
     pub(crate) fn keep(&mut self, item: (u64, [u32; N], u64)) {
-        self.slots[Self::slot(item.0, item.1)] = Some(item);
+        let slot = Self::slot(item.0, item.1);
+        #[cfg(not(feature = "continuation"))]
+        if let (Some(table), Some(old)) = (&mut self.table, self.slots[slot])
+            && (old.0, old.1) != (item.0, item.1)
+        {
+            table.keep(old);
+        }
+        self.slots[slot] = Some(item);
     }
 
     pub(crate) fn find(&mut self, source: u64, words: [u32; N], next: u64) -> Option<u64> {
-        let (old, params, output) = self.slots[Self::slot(source, words)]?;
+        let primary = self.slots[Self::slot(source, words)];
+        #[cfg(feature = "continuation")]
+        let (old, params, output) = primary?;
+        #[cfg(not(feature = "continuation"))]
+        let ((old, params, output), recovered) = match primary {
+            Some(item) if item.0 == source && item.1 == words => (item, false),
+            _ => (self.table.as_mut()?.find(source, words)?, true),
+        };
         if old != source || params != words || output < self.base || (output | next) & 255 != 0 {
             return None;
         }
         let len = Self::extent(source, words)?;
         if output.checked_add(len)? > next || next.checked_add(len)? > self.end {
             return None;
+        }
+        #[cfg(not(feature = "continuation"))]
+        if recovered {
+            retained::recovered();
+        } else if let Some(table) = &mut self.table {
+            table.resume();
         }
         self.hits += 1;
         self.bytes += len;

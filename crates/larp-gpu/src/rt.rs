@@ -5992,8 +5992,14 @@ impl<const N: usize> RecentDecodes<N> {
         #[cfg(not(feature = "compiler-trials"))]
         let reuse: Option<u64> = None;
         let out = if let Some(output) = reuse {
-            #[cfg(feature = "compiler-trials")]
+            #[cfg(feature = "continuation")]
             crate::joint_gpu::hit(1);
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if crate::joint::active() {
+                crate::joint_gpu::hit(1);
+            } else {
+                crate::joint_gpu::retained::reused();
+            }
             #[cfg(feature = "diagnostics")]
             {
                 self.counts.reused += 1;
@@ -6641,11 +6647,17 @@ fn record_jobs(
         let mut indices = RecentDecodes::default();
         #[cfg(feature = "compiler-trials")]
         let joint_active = crate::joint::active();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let reuse_mode = crate::joint_gpu::retained::mode(joint_active, cursor.packed);
         #[cfg(feature = "compiler-trials")]
         let mut index_roots = crate::joint_gpu::Roots::<5>::new(joint_active);
         #[cfg(feature = "compiler-trials")]
         if joint_active {
             indices.extra = crate::joint_gpu::Extra::new(base, decoded, cursor.packed);
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if !joint_active {
+            indices.extra = reuse_mode.cache(base, decoded, cursor.packed);
         }
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
@@ -6692,6 +6704,10 @@ fn record_jobs(
         #[cfg(feature = "compiler-trials")]
         if joint_active {
             positions.extra = crate::joint_gpu::Extra::new(base, decoded, cursor.packed);
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if !joint_active {
+            positions.extra = reuse_mode.cache(base, decoded, cursor.packed);
         }
         for job in &mut jobs {
             for &(g, (source, bias), vertices, stride) in &job.positions {
@@ -11945,6 +11961,88 @@ mod joint_rt_tests {
     fn joint_decode_raw_layout_keeps_holes_and_packed_forecast_unchanged() {
         exercise(index_key(127, true, 12, 310, 480), decoded_indices(127));
         exercise(position_key(65, 16, 8), decoded_positions(65));
+    }
+
+    #[cfg(not(feature = "continuation"))]
+    #[test]
+    fn overflow_rescues_a_real_eviction_without_reusing_storage_across_recordings() {
+        use crate::joint_gpu::retained::Mode;
+        fn run<const N: usize>(mode: Mode, roots: [u32; N], bytes: u64) -> (Vec<u64>, Vec<u64>, u64) {
+            let mut cache = RecentDecodes::default();
+            let mut cursor = DecodeCursor { base: 4096, at: 0, packed: false };
+            cache.extra = mode.cache(cursor.base, 9 * bytes, cursor.packed);
+            let mut addresses = Vec::new();
+            let mut dispatches = Vec::new();
+            for i in [0u64, 1, 2, 3, 4, 5, 0, 0, 6] {
+                // Distinct full SRV addresses. All map to the same direct bucket.
+                let src = 0x1000 | (i << 32);
+                let gpu = cursor.output(&mut cache, src, roots, bytes, |out| dispatches.push(out));
+                addresses.push(gpu);
+            }
+            (addresses, dispatches, cursor.at)
+        }
+        fn check<const N: usize>(roots: [u32; N], bytes: u64) {
+            let (direct, work, raw) = run(Mode::Direct, roots, bytes);
+            assert_eq!(work.len(), 8);
+            assert_ne!(direct[0], direct[6]);
+            for mode in [Mode::Spill, Mode::Adaptive] {
+                for _ in 0..2 {
+                    let (addr, calls, after) = run(mode, roots, bytes);
+                    assert_eq!(&calls[..6], &work[..6]);
+                    assert_eq!(calls.len(), 7);
+                    assert_eq!(addr[0], addr[6]);
+                    assert_eq!(addr[6], addr[7]);
+                    assert_eq!(addr[8], direct[8]);
+                    assert_eq!(calls[6], 4096 + bytes * 8);
+                    assert_eq!((after, raw), (bytes * 9, bytes * 9));
+                }
+            }
+        }
+        check(index_key(127, true, 12, 310, 480), decoded_indices(127));
+        check(position_key(65, 16, 8), decoded_positions(65));
+    }
+
+    #[cfg(not(feature = "continuation"))]
+    #[test]
+    fn recovered_addresses_always_name_an_earlier_complete_decode() {
+        use crate::joint_gpu::retained::Mode;
+        fn replay(mode: Mode, period: u64, stride: u64) -> usize {
+            let base = 4096;
+            let mut cache = RecentDecodes::default();
+            let mut cursor = DecodeCursor { base, at: 0, packed: false };
+            let keys: Vec<_> = (0..512)
+                .map(|i| {
+                    let j = (i + i / 53) % period;
+                    let vertices = 1 + (j as u32 % 11) * 63;
+                    let src = 0x10000 + (j % 37) * stride;
+                    let words = position_key(vertices, 8 + 4 * (j as u32 % 5), (j % 4) * 4);
+                    (src, words, decoded_positions(vertices))
+                })
+                .collect();
+            let bytes = keys.iter().map(|entry| entry.2).sum::<u64>();
+            cache.extra = mode.cache(base, bytes, false);
+            let mut written = std::collections::BTreeMap::new();
+            for (source, words, size) in keys {
+                let next = base + cursor.at;
+                let output = cursor.output(&mut cache, source, words, size, |addr| {
+                    assert_eq!(addr, next);
+                    assert!(written.insert(addr, (source, words, size)).is_none());
+                });
+                assert_eq!(written.get(&output), Some(&(source, words, size)));
+                assert!(output <= next);
+                assert_eq!(base + cursor.at, next + size);
+            }
+            assert_eq!(cursor.at, bytes);
+            written.len()
+        }
+        for stride in [0, 16, 256, 65536, 1 << 32] {
+            for period in [1, 4, 6, 13, 31, 64, 127, 257, 512] {
+                let control = replay(Mode::Direct, period, stride);
+                for mode in [Mode::Spill, Mode::Adaptive] {
+                    assert!(replay(mode, period, stride) <= control);
+                }
+            }
+        }
     }
 
     #[test]
