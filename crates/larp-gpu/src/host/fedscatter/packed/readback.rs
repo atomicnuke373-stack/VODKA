@@ -7,7 +7,9 @@ use crate::device_test::{submit, warp, warp_heap_buffer};
 use crate::host::transition;
 use windows::Win32::Graphics::Direct3D12::*;
 
-const MODES: [Mode; 5] = [Mode::Original, Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced];
+const MODES: [Mode; 6] = [
+    Mode::Original, Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced, Mode::Trimmed,
+];
 const POISON: u32 = 0xcdcd_cdcd;
 const SLOTS: usize = 103;
 
@@ -147,5 +149,5 @@ fn warp_checks_vector_snapshots_and_padding_on_both_queues() {
     for kind in [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE] {
         verify(&device, kind);
     }
-    eprintln!("WARP fed snapshots verified 103 slots on both queues for five paths");
+    eprintln!("WARP fed snapshots verified 103 slots on both queues for six paths");
 }

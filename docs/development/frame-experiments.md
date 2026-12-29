@@ -65,7 +65,7 @@ Only recording and the exact runtime switch are involved. No new shader, pipelin
 
 Before the first submission of a list, VODKA snapshots CPU-written parts of the fed buffer into private slots. A dispatch reads the original payload and fills any remaining requested words with zero. The original implementation uses one 64-thread group per aligned snapshot. This trial retains its run planner, sources, destination slabs, 16-byte table entries, aliasing rules, barrier scopes and lifetime. It never joins two destination slots or changes the data seen by the game.
 
-Use the ordinary `LARP_SNAPSHOT_SCATTER` setting first. The four new values require a native Windows `compiler-trials` build without continuation, `LARP_NO_MODS=1` and no joint comparison.
+Use the ordinary `LARP_SNAPSHOT_SCATTER` setting first. The five new values require a native Windows `compiler-trials` build without continuation, `LARP_NO_MODS=1` and no joint comparison.
 
 | Value | Schedule |
 | --- | --- |
@@ -75,6 +75,7 @@ Use the ordinary `LARP_SNAPSHOT_SCATTER` setting first. The four new values requ
 | `pair` | Two slots per group, 32 lanes each |
 | `quad` | Four slots per group, 16 lanes each |
 | `balanced` | Four for runs of at least four slots up to 512 bytes each, two for runs of at least two up to 1 KiB each, one otherwise |
+| `trimmed` | Same slot widths as balanced, with fewer stripes for short transfers |
 
 In balanced mode the shortest slot determines how many groups share each slot along the second dispatch axis, up to 16. A long slot beside short slots does not multiply work for every short neighbour. The run's end limits partial groups. Use [Load4](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-byteaddressbuffer-load4) and [Store4](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-rwbyteaddressbuffer-store4) only for complete groups of four words. Use individual operations at a source or destination edge. Never read a padding word, extend a write into allocation rounding or read a source for a zero-only slot.
 
@@ -84,9 +85,13 @@ An unaligned, oversized, overly fragmented or short batch still uses the existin
 
 A synthetic model covered 423,287 slots across 2,304 batches. Fixed four-slot groups reduced the total number of groups but left a one MiB slot with as many as 4,096 loop iterations per lane. The balanced schedule cut that maximum to 64 on this input and used 250,226 groups against the original 423,287. In 44 batches it used more groups than the original, deliberately splitting long slots. This counts dispatch geometry. Occupancy, divergence, table traffic, compilation and driver scheduling require a real adapter.
 
-An in-memory translation of the helper's indexing and memory operations checked 76,020 slots with short tails, unaligned vector starts, zero-only slots and addresses near the 32-bit limit. It rejected 11 injected errors. Separate shape assertions catch extra work that leaves the same bytes. These checks cannot validate the shader compiler.
+For `trimmed`, cap the stripe count at half the rows of the longest slot rounded up, with at least one stripe. This skips repeated table loads for a few extra words. It can turn one loop iteration into two. Using the shortest slot for this cap can turn two into three if a 257-word slot shares a run with a 513-word slot. A fixed budget of one group per slot also made the longest transfer take up to 1,024 iterations. Keep both alternatives out of the trial.
 
-Run the [Windows checks](check-experiments.md) including both WARP variants. Each requires the original shader and all four alternatives to compile and execute on direct and compute queues. Compare all payload, padding and guard words of 103 slots per path. Require the exact completion line. Test the production prelude's list replay and cross-queue barriers separately on hardware. Require `vector fed snapshots recorded` with the selected mode in a separate diagnostic run before timing. Check registration of any fallback, CPU recording time, GPU duration, slow-frame tails, geometry, lighting and motion. Leave the ordinary path selected pending repeatable measurements and visual review.
+In a separate 4,096-batch model with 743,630 slots, balanced used 436,907 groups. Trimmed used 435,547 and reduced batches exceeding the original group count from 101 to 41. The maximum remained 64 iterations on this input. Compare both modes on uniform medium slots as well as mixed batches. Less parallel work can still cost time.
+
+An in-memory translation of the helper's indexing and memory operations checked 95,025 slots across the five new schedules with short tails, unaligned vector starts, zero-only slots and addresses near the 32-bit limit. It rejected 11 injected errors. Separate shape assertions catch extra work that leaves the same bytes. These checks cannot validate the shader compiler.
+
+Run the [Windows checks](check-experiments.md) including both WARP variants. Each requires the original shader and all five alternatives to compile and execute on direct and compute queues. Compare all payload, padding and guard words of 103 slots per path. Require the exact completion line. Test the production prelude's list replay and cross-queue barriers separately on hardware. Require `vector fed snapshots recorded` with the selected mode in a separate diagnostic run before timing. Check registration of any fallback, CPU recording time, GPU duration, slow-frame tails, geometry, lighting and motion. Leave the ordinary path selected pending repeatable measurements and visual review.
 
 ## Command-list close queue
 

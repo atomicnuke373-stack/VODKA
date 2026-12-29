@@ -56,7 +56,7 @@ void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
 "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Mode { Original, Vector, Pair, Quad, Balanced }
+pub(super) enum Mode { Original, Vector, Pair, Quad, Balanced, Trimmed }
 
 fn select(value: &str, native: bool, unmodified: bool, joint: bool) -> Mode {
     if !native || !unmodified || joint {
@@ -67,13 +67,14 @@ fn select(value: &str, native: bool, unmodified: bool, joint: bool) -> Mode {
         "pair" => Mode::Pair,
         "quad" => Mode::Quad,
         "balanced" => Mode::Balanced,
+        "trimmed" => Mode::Trimmed,
         _ => Mode::Original,
     }
 }
 
 pub(super) fn requested() -> Mode {
     let Ok(value) = std::env::var("LARP_SNAPSHOT_SCATTER") else { return Mode::Original };
-    if !matches!(value.as_str(), "vector" | "pair" | "quad" | "balanced") {
+    if !matches!(value.as_str(), "vector" | "pair" | "quad" | "balanced" | "trimmed") {
         return Mode::Original;
     }
     select(
@@ -122,15 +123,23 @@ fn shape(mode: Mode, count: u32, extent: Extent) -> Shape {
         Mode::Vector => 0,
         Mode::Pair => 1,
         Mode::Quad => 2,
-        Mode::Balanced if count >= 4 && extent.max <= 128 => 2,
-        Mode::Balanced if count >= 2 && extent.max <= 256 => 1,
-        Mode::Balanced => 0,
+        Mode::Balanced | Mode::Trimmed if count >= 4 && extent.max <= 128 => 2,
+        Mode::Balanced | Mode::Trimmed if count >= 2 && extent.max <= 256 => 1,
+        Mode::Balanced | Mode::Trimmed => 0,
     };
     let groups = count.div_ceil(1 << log_slots);
     // Size the second dimension from the shortest entry. One very large
     // slot should not cause extra stripes across a whole batch of tiny ones.
-    let stripes = if mode == Mode::Balanced {
-        extent.min.div_ceil(256 >> log_slots).clamp(1, 16)
+    let stripes = if matches!(mode, Mode::Balanced | Mode::Trimmed) {
+        let rows = extent.min.div_ceil(256 >> log_slots).clamp(1, 16);
+        if mode == Mode::Trimmed {
+            // Limit repeated table loads. Take the cap from the LONGEST
+            // slot so a mixed run never grows from two turns to three.
+            // An empty slot must still leave a valid dispatch dimension.
+            rows.min(extent.max.div_ceil(512 >> log_slots).max(1))
+        } else {
+            rows
+        }
     } else {
         1
     };
@@ -167,6 +176,7 @@ mod tests {
     fn native_snapshot_trials_exclude_previous_and_mixed_choices() {
         for (name, mode) in [
             ("vector", Mode::Vector), ("pair", Mode::Pair), ("quad", Mode::Quad), ("balanced", Mode::Balanced),
+            ("trimmed", Mode::Trimmed),
         ] {
             assert_eq!(select(name, true, true, false), mode);
             assert_eq!(select(name, false, true, false), Mode::Original);
@@ -200,6 +210,28 @@ mod tests {
     }
 
     #[test]
+    fn trim_limits_table_reads_without_a_third_turn() {
+        for count in [1, 2, 3, 4, 5, 17, MOST_GROUPS] {
+            for min in [0, 1, 64, 65, 128, 129, 256, 257, 512, 513, 4096, 262_144] {
+                for max in [min, min + 1, min + 256, min + 512, 262_144] {
+                    let e = Extent { min, max };
+                    let a = shape(Mode::Balanced, count, e);
+                    let b = shape(Mode::Trimmed, count, e);
+                    assert_eq!((a.log_slots, a.groups), (b.log_slots, b.groups));
+                    let turns = |s: Shape| max.div_ceil((256 >> s.log_slots) * s.stripes);
+                    assert!((1..=a.stripes).contains(&b.stripes));
+                    assert!(turns(b) <= turns(a).max(2));
+                }
+            }
+        }
+        let stripes = |count, min, max| shape(Mode::Trimmed, count, Extent { min, max }).stripes;
+        assert_eq!(stripes(4, 65, 128), 1);
+        assert_eq!(stripes(3, 129, 256), 1);
+        assert_eq!(stripes(3, 257, 513), 2);
+        assert_eq!(stripes(1, 262_144, 262_144), 16);
+    }
+
+    #[test]
     fn large_outlier_never_multiplies_work_for_short_neighbours() {
         for count in [1, 2, 3, 4, 5, 17, MOST_GROUPS - 1, MOST_GROUPS] {
             let s = shape(Mode::Balanced, count, Extent { min: 1, max: 262_144 });
@@ -218,7 +250,7 @@ mod tests {
 
     #[test]
     fn shapes_keep_partial_groups_and_the_maximum_table_address() {
-        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced] {
+        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced, Mode::Trimmed] {
             for n in 1..=MOST_GROUPS {
                 let s = shape(mode, n, Extent::new(64));
                 let slots = 1u32 << s.log_slots;
@@ -233,7 +265,7 @@ mod tests {
 
     #[test]
     fn every_stripe_and_lane_own_each_word_exactly_once() {
-        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced] {
+        for mode in [Mode::Vector, Mode::Pair, Mode::Quad, Mode::Balanced, Mode::Trimmed] {
             for size in [1, 2, 3, 4, 5, 31, 64, 65, 127, 128, 129, 255, 256, 257, 1025, 4097, 262_144] {
                 let count = if size > 4097 { 1 } else { 5 };
                 let s = shape(mode, count, Extent::new(size));

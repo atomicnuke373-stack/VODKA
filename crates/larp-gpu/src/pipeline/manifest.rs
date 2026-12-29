@@ -1519,7 +1519,7 @@ mod tests {
             for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));
                 assert!(affects_blobs(OsStr::new(&format!("{spelling}_EXTRA"))));
-                for value in ["0", "off", "false", "no", "1", "vector", "pair", "quad", "balanced"] {
+                for value in ["0", "off", "false", "no", "1", "vector", "pair", "quad", "balanced", "trimmed"] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                     assert_eq!(base.identity(), changed.identity());

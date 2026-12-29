@@ -31,11 +31,11 @@ The first command only prints the plan and works on other platforms. The second 
 | Promoted constants | 14 continuation controls and 21 tests in each trial build |
 | Command-list closes | 10 continuation controls and 18 tests in each trial build |
 | Slab sizes | 11 continuation controls and 19 tests in each trial build |
-| Fed snapshot planning | Five continuation controls and 11 tests in each trial build |
+| Fed snapshot planning | Five continuation controls and 12 tests in each trial build |
 | WARP | Eleven separate runs with their exact completion messages, including both builds of the clamp, split and fed snapshot tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 619 Rust test executions including repeated controls, 41 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 621 Rust test executions including repeated controls, 41 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -108,7 +108,7 @@ A negative `callsAvoided` means extra recorded calls. Check six-part late fallba
 
 ## Combined hardware comparison
 
-Check the [fed snapshot shader](frame-experiments.md#fed-snapshot-shader) on its ordinary path first. Keep the rest of the group fixed when adding each of the vector, pair, quad and balanced schedules. Verify the actual dispatch and the unchanged fallback for odd byte counts.
+Check the [fed snapshot shader](frame-experiments.md#fed-snapshot-shader) on its ordinary path first. Keep the rest of the group fixed when adding each of the vector, pair, quad, balanced and trimmed schedules. Verify the actual dispatch and the unchanged fallback for odd byte counts.
 
 Keep slot reuse enabled for [reuse of equal-sized buffers](buffer-experiments.md#reuse-of-equal-sized-buffers). Add the short and long sizing trials separately to the same complete group. Compare the previous bump-only bins with reuse disabled in a separate pair. Confirm that shortened heaps were published before attributing any memory change to sizing.
 

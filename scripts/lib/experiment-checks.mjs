@@ -329,6 +329,7 @@ const snapshotChecks = [
     ...names("host::fedscatter::packed::tests", [
         "native_snapshot_trials_exclude_previous_and_mixed_choices",
         "balance_tracks_both_extremes_in_each_contiguous_run",
+        "trim_limits_table_reads_without_a_third_turn",
         "large_outlier_never_multiplies_work_for_short_neighbours",
         "fixed_schedules_keep_distinct_widths_even_for_large_slots",
         "shapes_keep_partial_groups_and_the_maximum_table_address",
@@ -336,7 +337,7 @@ const snapshotChecks = [
     ]),
 ];
 const snapshotReadback = "host::fedscatter::packed::readback::warp_checks_vector_snapshots_and_padding_on_both_queues";
-const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for five paths";
+const snapshotMarker = "WARP fed snapshots verified 103 slots on both queues for six paths";
 
 const binBase = [
     ...names("ownedslab::tests", [
