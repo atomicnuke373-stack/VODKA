@@ -481,3 +481,22 @@ The hook subtracts the final drop from the chosen band with saturation. The firs
 A valid Play record needs the usual complete stream plus `textureGuard` equal to `unchanged` on the final `end`, at least two `textureSamples` and positive `bandChoices` between the first and last samples. The first counter is sampled just after its timestamp and later counters just before theirs, always before writing the record. Reject a missing marker. A `detail-rejected` event preserves the reason and counts without completing the run. Check for a coarser choice, manual reduction, simulated budget, missing hook, reset counter or insufficient coverage. A simulated limit is useful for diagnosis only. Record the physical adapter and memory independently.
 
 This measures the streaming request. It cannot verify the texture actually shown, the internal resolution, ray tracing, shadows or motion. Check the matched images and clips separately and keep performance runs capture-free. Repeat on real 8 GB and larger adapters before comparing memory behavior.
+
+## Searching the ray tracing instance table
+
+During top-level construction, the conversion shader maps each named bottom-level structure to its current GPU address and position offset. The normal shader uses a binary search. Each new address depends on the preceding read. On an unmodified Windows hardware RT trial, `LARP_RT_INSTANCE_SEARCH` can ask for the midpoint and both possible next probes together. Strict comparison preserves the first occurrence of a key when the submission path hides pending builds by repeating an earlier key.
+
+| Value | Additional probes |
+| --- | --- |
+| Unset | Original binary search |
+| `two` | Pair the first four binary steps in two rounds |
+| `three` | Pair the first six steps in three rounds |
+| `wide` | Pair steps whenever both children are in bounds, up to sixteen rounds |
+
+Each round needs three valid entries. The original loop handles the remainder, including empty tables. The shorter chain costs one extra key read per pair. Limit the pairs near the top to share more of those reads between nearby lanes. The actual balance depends on occupancy, compiler scheduling, table size and address locality. No extra GPU storage or CPU table construction is needed.
+
+This path requires `compiler-trials` without `continuation`, native Windows, `LARP_RT=hardware` and `LARP_NO_MODS=1`. Keep the joint and decode comparison overrides absent. Check the selected mode in the startup log and reject a fallback for timing. A missing source anchor, compile failure or rejected pipeline retries the original shader. The alternate pass uses the same roots, dispatches, ordering, visibility masks and outputs. It compiles at device setup, outside prepared title programs and saved pipeline identities. Keep the same cache for a paired comparison and verify a separate warm restart.
+
+The [focused checks](check-experiments.md) include a private WARP test that compiles all four paths directly. It checks the full instance descriptors, missing-name counts, position offsets and untouched padding for 26 tables, from empty to 65,535 entries. It includes zero names, hidden duplicates, mixed high and low halves of addresses, four input alignments and a partial final group. This exercises conversion only. Check actual ray tracing and motion on NVIDIA and AMD separately.
+
+For separate diagnostics use the existing `VODKA_TEST_INSTANCE_TIMES=1`, `LARP_CARD_TIMES=1`, `LARP_EVIDENCE_TELEMETRY=1` with a valid inventory and hardware RT. Compare complete timestamp intervals on the same queue with similar table sizes, instance counts and repeated-array waits. Reject missing or truncated intervals. Do not combine queue times into a predicted frame gain. Alternate capture-free runs with timing diagnostics off and inspect images and motion separately.

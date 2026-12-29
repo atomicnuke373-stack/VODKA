@@ -335,6 +335,32 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const instanceBase = [
+    "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
+    "rt::generation_tests::only_instance_tables_can_await_a_foreign_first_build",
+    "rt::prebuilt_tests::unconfirmed_names_miss_without_disturbing_sorted_lookups",
+    ...names("rt::build_batch_tests", [
+        "instance_dispatches_bind_once_and_wait_for_prior_work_or_a_reused_array",
+        "instance_upload_reuses_only_the_same_snapshot_and_retries_failure",
+    ]),
+];
+const instanceChecks = [
+    ...instanceBase,
+    ...names("rt::instance_times::tests", [
+        "instance_timing_requires_all_four_exact_switches",
+        "instance_timing_marks_only_nonempty_batches_once",
+        "instance_timing_rejects_truncated_or_missing_intervals",
+    ]),
+    ...names("rt::instance_search::tests", [
+        "only_explicit_native_unmodified_hardware_runs_select_a_variant",
+        "original_shader_is_the_only_fallback_and_keeps_the_tail_and_outputs",
+        "paired_pivots_match_every_rank_and_keep_both_children_in_range",
+        "settled_fixtures_cover_hidden_duplicates_misses_and_all_root_offsets",
+    ]),
+];
+const instanceReadback = "rt::instance_search::tests::warp_verifies_the_instance_lookup_and_every_output_word";
+const instanceMarker = "WARP instance conversion verified for 26 tables and four search paths";
+
 const detailChecks = [
     "pipeline::manifest::tests::the_environment_leaves_out_runtime_knobs",
     ...names("cardmem::detail::tests", [
@@ -625,6 +651,11 @@ export function plan() {
         suite("Texture guard diagnostics", gpu, "compiler-trials,diagnostics", detailChecks),
         suite("Play evidence", "larp", "compiler-trials", detailPlay),
         suite("Play evidence diagnostics", "larp", "compiler-trials,diagnostics", detailPlay),
+        suite("Instance lookup control", gpu, "continuation", instanceBase),
+        suite("Instance lookup", gpu, "compiler-trials", instanceChecks),
+        suite("Instance lookup diagnostics", gpu, "compiler-trials,diagnostics", instanceChecks),
+        suite("Instance readback", gpu, "compiler-trials", [instanceReadback], instanceMarker),
+        suite("Instance diagnostic readback", gpu, "compiler-trials,diagnostics", [instanceReadback], instanceMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

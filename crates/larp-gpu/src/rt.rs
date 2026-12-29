@@ -101,6 +101,8 @@ mod decode_dispatch;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod input_writes;
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod instance_search;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 pub(crate) mod record_storage;
 mod prebuild;
 
@@ -406,6 +408,9 @@ fn make_ready() -> Option<Ready> {
 fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let instances = instance_search::make(device)?;
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
     let sparse = if off() {
