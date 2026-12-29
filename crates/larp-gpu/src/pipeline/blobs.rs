@@ -553,10 +553,57 @@ impl BlobSource {
     }
 }
 
+// Only the writer queue needs shared ownership. A validated file can
+// stay in its original Vec for the synchronous driver attempt. The slice
+// excludes the header and borrows its owner until create() returns.
+enum Storage {
+    Shared(Arc<[u8]>),
+    File(Vec<u8>),
+}
+
+impl Storage {
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::File(file) => &file[HEADER..],
+        }
+    }
+}
+
+fn borrow_reads(value: Option<&str>, continuation: bool) -> bool {
+    !continuation && value == Some("borrow")
+}
+
+fn borrow_enabled() -> bool {
+    static BORROW: OnceLock<bool> = OnceLock::new();
+    *BORROW.get_or_init(|| {
+        let raw = std::env::var("LARP_PIPELINE_BLOB_READ").ok();
+        let enabled = borrow_reads(raw.as_deref(), cfg!(feature = "continuation"));
+        if enabled {
+            tracing::info!("pipeline blobs: retaining validated disk buffers through driver creation");
+        }
+        enabled
+    })
+}
+
+fn from_file(bytes: Vec<u8>, borrow: bool) -> Found {
+    let Some(payload) = validated_payload(&bytes) else {
+        return Found::Damaged;
+    };
+    // Preserve at least the native word alignment provided by Arc<[u8]>.
+    // A Vec<u8> has no such type-level guarantee.
+    let storage = if borrow && payload.as_ptr().align_offset(align_of::<usize>()) == 0 {
+        Storage::File(bytes)
+    } else {
+        Storage::Shared(Arc::from(payload))
+    };
+    Found::Blob(storage, BlobSource::Disk)
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>, BlobSource),
+    Blob(Storage, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -566,7 +613,7 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone(), BlobSource::Queued);
+        return Found::Blob(Storage::Shared(blob.clone()), BlobSource::Queued);
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
@@ -575,8 +622,7 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
+        Ok(bytes) => from_file(bytes, borrow_enabled()),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -759,11 +805,12 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob, source) => {
+        Found::Blob(owner, source) => {
+            let blob = owner.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(&blob) })
+                create(Attempt { name, cached: Some(blob) })
             };
             match made {
                 Ok(pso) => {
@@ -1392,6 +1439,59 @@ mod tests {
         assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (1, 0));
         BlobSource::Disk.accepted(&loaded, &disk);
         assert_eq!((loaded.load(Relaxed), disk.load(Relaxed)), (2, 1));
+    }
+
+    #[test]
+    fn borrowing_a_disk_buffer_is_opt_in_and_development_only() {
+        assert!(borrow_reads(Some("borrow"), false));
+        assert!(!borrow_reads(Some("borrow"), true));
+        for value in [None, Some(""), Some("1"), Some("borrow "), Some("off")] {
+            assert!(!borrow_reads(value, false));
+        }
+    }
+
+    #[test]
+    fn disk_attempt_keeps_exact_payload_and_a_live_owner() {
+        for n in [1, 15, 16, 4097, 65536, 1 << 20] {
+            let data: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+            for borrow in [false, true] {
+                let file = [header(&data).as_slice(), data.as_slice()].concat();
+                let at = file[HEADER..].as_ptr();
+                let aligned = at.align_offset(align_of::<usize>()) == 0;
+                let Found::Blob(owner, BlobSource::Disk) = from_file(file, borrow) else {
+                    panic!("expected a verified disk entry");
+                };
+                assert_eq!(owner.payload(), data.as_slice());
+                if borrow && aligned {
+                    assert!(matches!(&owner, Storage::File(_)));
+                    assert_eq!(owner.payload().as_ptr(), at);
+                } else {
+                    assert!(matches!(&owner, Storage::Shared(_)));
+                }
+                let attempt = Attempt { name: "verified-test", cached: Some(owner.payload()) };
+                assert_eq!(attempt.cached, Some(data.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn both_disk_paths_reject_incomplete_or_mutated_entries() {
+        let data = b"do not forward an unverified payload";
+        let entry = [header(data).as_slice(), data.as_slice()].concat();
+        for borrow in [false, true] {
+            for len in 0..entry.len() {
+                assert!(matches!(from_file(entry[..len].to_vec(), borrow), Found::Damaged));
+            }
+            for i in 0..entry.len() {
+                let mut bad = entry.clone();
+                bad[i] ^= 0x80;
+                assert!(matches!(from_file(bad, borrow), Found::Damaged));
+            }
+            let mut longer = entry.clone();
+            longer.push(0);
+            assert!(matches!(from_file(longer, borrow), Found::Damaged));
+            assert!(matches!(from_file(header(&[]).to_vec(), borrow), Found::Damaged));
+        }
     }
 
     #[test]

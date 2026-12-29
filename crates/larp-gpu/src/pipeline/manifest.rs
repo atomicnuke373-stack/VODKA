@@ -226,7 +226,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_DRIVER_CACHE_TRIM", "LARP_DRIVER_CACHE_WARM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
-    // Resource placement and which thread records the same command lists.
+    // Runtime allocation, read ownership and recording never change a description.
+    "LARP_COPY_SLAB_SEARCH", "LARP_TIGHT_HASH_BUFFERS", "LARP_PIPELINE_BLOB_READ",
     "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
     "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
@@ -1111,7 +1112,16 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
                 affects_blobs(key)
             }
         })
-        .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
+        .map(|(key, value)| {
+            // The presence of a PSO override can affect release eligibility.
+            // Keep that distinction. Its value only changes synchronization
+            // after the first bind and cannot change a pipeline description.
+            if key.eq_ignore_ascii_case(OsStr::new("LARP_PSO_BIND_HANDOFF")) {
+                (b"LARP_PSO_BIND_HANDOFF".to_vec(), b"0".to_vec())
+            } else {
+                (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec())
+            }
+        })
         .collect();
     env.sort();
     env
@@ -1542,6 +1552,38 @@ mod tests {
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
             }
         }
+    }
+
+    #[test]
+    fn buffer_and_read_trials_preserve_the_same_warm_entries() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_COPY_SLAB_SEARCH", "LARP_TIGHT_HASH_BUFFERS", "LARP_PIPELINE_BLOB_READ"] {
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                for value in ["0", "1", "rank", "bound", "join", "rescue", "observe", "borrow"] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity());
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handoff_keeps_override_presence_separate_but_reuses_the_control() {
+        let identity = |key: &str, value: &str| {
+            let mut changed = parts();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            changed.identity()
+        };
+        let control = identity("LARP_PSO_BIND_HANDOFF", "0");
+        assert_ne!(control, parts().identity());
+        assert_eq!(control, identity("LARP_PSO_BIND_HANDOFF", "1"));
+        assert_eq!(control, identity("larp_pso_bind_handoff", "1"));
+        assert_ne!(control, identity("LARP_PSO_BIND_HANDOFF_EXTRA", "1"));
+        assert_ne!(identity("LARP_SHADER_REPLACE", "one"), identity("LARP_SHADER_REPLACE", "two"));
     }
 
     #[test]
