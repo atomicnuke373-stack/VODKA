@@ -999,28 +999,53 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires a D3D12 device"]
+    #[ignore = "requires a hardware D3D12 device and debug layer, run alone"]
     fn gpu_matches_cpu_detile_byte_for_byte() {
+        verify_detile_output(false);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 WARP, run in a separate test process"]
+    fn warp_matches_cpu_detile_byte_for_byte() {
+        verify_detile_output(true);
+    }
+
+    fn verify_detile_output(warp: bool) {
         use windows::core::Interface;
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use std::mem::ManuallyDrop;
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_0};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM,
             DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC,
         };
-        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+        use std::time::{Duration, Instant};
 
         // SAFETY: the device, queue, buffers and list live until the fence completes.
         unsafe {
-            let mut debug = None;
-            D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
-            let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
-            debug.EnableDebugLayer();
-            let mut device = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
-            let device: ID3D12Device = device.expect("D3D12 device");
-            let messages: ID3D12InfoQueue = device.cast().expect("debug messages");
-            messages.ClearStoredMessages();
+            let mut device: Option<ID3D12Device> = None;
+            let _debug = if warp {
+                let adapter = CreateDXGIFactory1::<IDXGIFactory4>()
+                    .and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>())
+                    .expect("D3D12 WARP adapter");
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)
+                    .expect("D3D12 WARP device");
+                None
+            } else {
+                let mut debug = None;
+                D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
+                let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
+                debug.EnableDebugLayer();
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("D3D12 device");
+                Some(debug)
+            };
+            let device = device.expect("D3D12 device");
+            let messages = if warp {
+                None
+            } else {
+                let queue: ID3D12InfoQueue = device.cast().expect("debug messages");
+                Some(queue)
+            };
             // Compile every exact variant on the same device. No silent
             // substitution of the control on a failed candidate compile.
             let trial = |shape: shape::Shape| {
@@ -1129,9 +1154,15 @@ mod tests {
                 (516, 272, 16, Swizzle::SW_4KB_D, DXGI_FORMAT_BC3_UNORM),
                 (516, 288, 16, Swizzle::SW_64KB_D, DXGI_FORMAT_BC7_UNORM),
             ];
-            for (pass, (width, height, bpe, swizzle, format)) in passes.iter()
-                .flat_map(|pass| cases.into_iter().map(move |case| (pass, case)))
-            {
+            // No scratch resource can leak across device or test boundaries.
+            let pool = Mutex::new(ScratchPool::new());
+            let mut checked = 0usize;
+            let matrix = passes.iter().flat_map(|pass| {
+                cases.into_iter().flat_map(move |case| {
+                    [false, true].map(|batch| (pass, case, batch))
+                })
+            });
+            for (pass, (width, height, bpe, swizzle, format), batch) in matrix {
                 let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, 1);
                 assert!(supports(&layout, 0));
                 let m = &layout.mips[0];
@@ -1187,20 +1218,22 @@ mod tests {
                     ))
                 };
                 let (first, first_at, first_scratch) =
-                    output_buffer(output_bytes as u64, make_output).expect("first scratch output");
+                    output_buffer_in(&pool, output_bytes as u64, 1, 1, make_output)
+                        .expect("first scratch output");
                 let (output, output_at, scratch) =
-                    output_buffer(output_bytes as u64, make_output).expect("scratch output");
+                    output_buffer_in(&pool, output_bytes as u64, 1, 1, make_output)
+                        .expect("scratch output");
                 assert_ne!(output_at, 0, "test a nonzero scratch offset");
                 assert!(Arc::ptr_eq(&first_scratch, &scratch));
                 let readback = buffer(
                     &device,
                     D3D12_HEAP_TYPE_READBACK,
-                    output_bytes as u64,
+                    2 * output_bytes as u64,
                     D3D12_RESOURCE_FLAG_NONE,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                 );
                 let mut tiled = vec![0u8; layout.size as usize];
-                let mut seed = 0x9e37_79b9u32;
+                let mut seed = 0x9e37_79b9u32 ^ checked as u32;
                 for byte in &mut tiled {
                     seed ^= seed << 13;
                     seed ^= seed >> 17;
@@ -1232,19 +1265,21 @@ mod tests {
                 let texture_location = copy_location(&texture, None);
                 let readback_location = copy_location(&readback, Some(footprint));
                 // Two independent detiles overwrite the same subresource.
-                // A reversed copy order would leave zeros in the readback.
-                let zeros = buffer(
+                // Preserve the first write as well. Complementary bytes
+                // distinguish reordering from a missing or stale dispatch.
+                let inverted = buffer(
                     &device,
                     D3D12_HEAP_TYPE_UPLOAD,
                     layout.size,
                     D3D12_RESOURCE_FLAG_NONE,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                 );
-                zeros.Map(0, None, Some(&mut ptr)).expect("map zeros");
-                std::ptr::write_bytes(ptr.cast::<u8>(), 0, tiled.len());
-                zeros.Unmap(0, None);
+                inverted.Map(0, None, Some(&mut ptr)).expect("map inverted");
+                let inverse: Vec<u8> = tiled.iter().map(|b| !*b).collect();
+                std::ptr::copy_nonoverlapping(inverse.as_ptr(), ptr.cast::<u8>(), inverse.len());
+                inverted.Unmap(0, None);
                 let previous = Prepared {
-                    raw: zeros,
+                    raw: inverted,
                     output: first,
                     output_end: first_at + output_bytes as u64,
                     _scratch: first_scratch,
@@ -1256,7 +1291,16 @@ mod tests {
                     params: prepared.params,
                 };
                 let wave = [previous, prepared];
-                record_wave_with(Some(pass), &list, &wave, true, Some, |d| {
+                record_wave_with(Some(pass), &list, &wave, batch, Some, |d| {
+                    if d.footprint.Offset == first_at {
+                        list.CopyBufferRegion(
+                            &readback,
+                            output_bytes as u64,
+                            &d.output,
+                            first_at,
+                            output_bytes as u64,
+                        );
+                    }
                     let from = copy_location(&d.output, Some(d.footprint));
                     list.CopyTextureRegion(&texture_location, 0, 0, 0, &from, None);
                 });
@@ -1267,14 +1311,29 @@ mod tests {
                 )]);
                 list.CopyTextureRegion(&readback_location, 0, 0, 0, &texture_location, None);
                 list.Close().expect("close");
-                queue.ExecuteCommandLists(&[Some(list.cast().expect("command list"))]);
                 let fence: ID3D12Fence =
                     device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
-                let event = CreateEventW(None, false, false, None).expect("event");
-                queue.Signal(&fence, 1).expect("signal");
-                fence.SetEventOnCompletion(1, event).expect("fence event");
-                WaitForSingleObject(event, INFINITE);
-                let _ = CloseHandle(event);
+                let commands = [Some(list.cast::<ID3D12CommandList>().expect("command list"))];
+                // This test runs alone. If signaling or waiting fails after
+                // submission, retain all referenced objects until process exit
+                // instead of unwinding them while the device may still read.
+                let submitted = ManuallyDrop::new((
+                    wave, texture, readback, alloc, list, pass.root.clone(), pass.pipeline.clone(),
+                    queue.clone(), fence.clone(), device.clone(),
+                ));
+                let start = Instant::now();
+                queue.ExecuteCommandLists(&commands);
+                queue.Signal(&fence, 1).expect("signal readback");
+                let completed = loop {
+                    let value = fence.GetCompletedValue();
+                    if value != 0 {
+                        break value;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(60), "readback fence timeout");
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                assert_eq!(completed, 1, "readback fence or device failure");
+                let (_, _, readback, ..) = ManuallyDrop::into_inner(submitted);
 
                 let mut expected = vec![0u8; row_bytes * m.height as usize];
                 layout
@@ -1282,16 +1341,27 @@ mod tests {
                     .expect("CPU detile");
                 let mut ptr = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut ptr)).expect("map readback");
-                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), output_bytes);
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), 2 * output_bytes);
+                let (final_copy, first_copy) = bytes.split_at(output_bytes);
                 for y in 0..m.height as usize {
-                    assert_eq!(
-                        &bytes[y * row_pitch..y * row_pitch + row_bytes],
-                        &expected[y * row_bytes..(y + 1) * row_bytes],
-                        "{width}x{height} {bpe}B swizzle {:?}, {:?}, row {y}",
-                        swizzle, pass.shape
-                    );
+                    let row = y * row_pitch..y * row_pitch + row_bytes;
+                    let reference = &expected[y * row_bytes..(y + 1) * row_bytes];
+                    for (index, actual) in [first_copy, final_copy].into_iter().enumerate() {
+                        let mismatch = actual[row.clone()].iter().zip(reference).position(|(&a, &b)| {
+                            a != if index == 0 { !b } else { b }
+                        });
+                        assert_eq!(
+                            mismatch, None,
+                            "{width}x{height} {bpe}B {swizzle:?} {:?}, batch={batch}, write {index}, row {y}",
+                            pass.shape
+                        );
+                    }
                 }
                 readback.Unmap(0, None);
+                checked += 1;
+                let Some(messages) = messages.as_ref() else {
+                    continue;
+                };
                 let mut errors = Vec::new();
                 for i in 0..messages.GetNumStoredMessages() {
                     let mut size = 0;
@@ -1317,6 +1387,8 @@ mod tests {
                 );
                 messages.ClearStoredMessages();
             }
+            assert_eq!(checked, passes.len() * cases.len() * 2);
+            eprintln!("detile parity warp={warp} cases={checked} writes={}", checked * 2);
         }
     }
 }

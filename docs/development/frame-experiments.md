@@ -100,3 +100,15 @@ The process selects one internal compute pass and retains the shape alongside it
 Run `cargo test --locked -p larp-gpu --lib --features compiler-trials detile_gpu` for coverage and mapping checks. Run the ignored `gpu_matches_cpu_detile_byte_for_byte` test alone with the D3D12 debug layer on each target adapter. It explicitly builds all three variants and checks CPU reference bytes, including an odd block height and partial row widths. Check both upload batching modes, memory pressure, the CPU path, a moving-camera streaming route and a stationary negative control.
 
 The internal FXC compute helper is independent of prepared game programs. The runtime switch carries no game translation or pipeline description changes. A rebuilt executable may still change the startup manifest. Verify preparation and the warm restart separately.
+
+### Software direct readback
+
+On a separate Windows machine with [Microsoft WARP](https://learn.microsoft.com/en-us/windows/win32/direct3darticles/directx-warp), run this ignored test by itself in a fresh process. No title, caches or display are needed.
+
+```powershell
+cargo test --locked -p larp-gpu --lib --features compiler-trials detile_gpu::tests::warp_matches_cpu_detile_byte_for_byte -- --ignored --exact --test-threads=1 --nocapture
+```
+
+Require one test passed and `detile parity warp=true cases=66 writes=132`. A missing WARP device, failed shader compile, failed fence or one differing byte fails the test. Zero matching tests is inconclusive. It checks all three passes on eleven layouts through both the ordinary and grouped upload paths. The first scratch write has its own readback and the final texture must match the second write. Row padding is excluded. Each case uses new input bytes to expose stale output.
+
+Run the separate hardware test with the debug layer enabled on each supported GPU. The software check provides no information about physical adapter frame times, memory pressure or visual parity in motion.
