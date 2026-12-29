@@ -9,6 +9,8 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::hostmem::Pool;
 
+mod shape;
+
 const SHADER: &str = r#"
 cbuffer Params : register(b0) {
     uint width, height, row_pitch, bpe;
@@ -38,6 +40,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 "#;
 
 struct Pass {
+    shape: shape::Shape,
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
 }
@@ -254,10 +257,24 @@ fn pass() -> Option<&'static Pass> {
 
 fn make_pass() -> windows::core::Result<Pass> {
     let host = crate::host::host().ok_or_else(windows::core::Error::empty)?;
+    let shape = shape::requested();
+    if let Some(source) = shape.source(SHADER) {
+        match make_pass_with(&host.device, &source, shape) {
+            Ok(pass) => {
+                tracing::info!(?shape, "GPU mip detile workgroup trial ready");
+                return Ok(pass);
+            }
+            Err(error) => tracing::warn!(?shape, %error, "GPU mip detile trial unavailable, trying rows"),
+        }
+    }
     make_pass_for(&host.device)
 }
 
 fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
+    make_pass_with(device, SHADER, shape::Shape::Rows)
+}
+
+fn make_pass_with(device: &ID3D12Device, source: &str, shape: shape::Shape) -> windows::core::Result<Pass> {
     let params = [
         crate::host::root_param_constants(0, 24),
         crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
@@ -266,7 +283,7 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
     let root = crate::host::root_signature_from_params(device, &params)?;
     // SAFETY: the descriptions and compiled bytes live through their calls.
     unsafe {
-        let code = crate::host::compile(SHADER, s!("main"), s!("cs_5_1"))?;
+        let code = crate::host::compile(source, s!("main"), s!("cs_5_1"))?;
         let pipeline = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -275,7 +292,7 @@ fn make_pass_for(device: &ID3D12Device) -> windows::core::Result<Pass> {
             },
             ..Default::default()
         })?;
-        Ok(Pass { root, pipeline })
+        Ok(Pass { shape, root, pipeline })
     }
 }
 
@@ -534,7 +551,7 @@ unsafe fn record_wave_with<'a, O>(
             }
             Command::Dispatch(d) => {
                 // SAFETY: the wave bound the pass and prepare reserved this UAV range.
-                unsafe { dispatch(list, d) };
+                unsafe { dispatch(list, d, pass.expect("bound detile pass").shape) };
             }
             Command::Copy(op) => copy(op),
         },
@@ -542,7 +559,7 @@ unsafe fn record_wave_with<'a, O>(
 }
 
 // SAFETY: caller supplies an open list and keeps prepared resources alive through execution.
-unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
+unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared, shape: shape::Shape) {
     // SAFETY: the list is open, the resources live through the submission, and
     // prepare established row, source, and output bounds.
     unsafe {
@@ -555,7 +572,8 @@ unsafe fn dispatch(list: &ID3D12GraphicsCommandList, prepared: &Prepared) {
             2,
             prepared.output.GetGPUVirtualAddress() + prepared.footprint.Offset,
         );
-        list.Dispatch(prepared.params[0].div_ceil(64), prepared.params[1], 1);
+        let (x, y) = shape.groups(prepared.params[0], prepared.params[1], prepared.params[3]);
+        list.Dispatch(x, y, 1);
     }
 }
 
@@ -1003,7 +1021,17 @@ mod tests {
             let device: ID3D12Device = device.expect("D3D12 device");
             let messages: ID3D12InfoQueue = device.cast().expect("debug messages");
             messages.ClearStoredMessages();
-            let pass = make_pass_for(&device).expect("detile shader");
+            // Compile every exact variant on the same device. No silent
+            // substitution of the control on a failed candidate compile.
+            let trial = |shape: shape::Shape| {
+                let source = shape.source(SHADER).expect("unchanged control template");
+                make_pass_with(&device, &source, shape).expect("trial detile shader")
+            };
+            let passes = [
+                make_pass_for(&device).expect("detile shader"),
+                trial(shape::Shape::Tile),
+                trial(shape::Shape::Format),
+            ];
             let queue: ID3D12CommandQueue = device
                 .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                     Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -1087,7 +1115,7 @@ mod tests {
                 }
             }
 
-            for (width, height, bpe, swizzle, format) in [
+            let cases = [
                 (512, 512, 8, Swizzle::SW_256B_S, DXGI_FORMAT_BC1_UNORM),
                 (512, 512, 16, Swizzle::SW_256B_D, DXGI_FORMAT_BC3_UNORM),
                 (512, 512, 8, Swizzle::SW_64KB_S, DXGI_FORMAT_BC4_UNORM),
@@ -1096,7 +1124,14 @@ mod tests {
                 (1024, 1024, 16, Swizzle::SW_64KB_S, DXGI_FORMAT_BC7_UNORM),
                 (384, 256, 16, Swizzle::SW_4KB_S, DXGI_FORMAT_BC6H_UF16),
                 (512, 512, 8, Swizzle::SW_4KB_D, DXGI_FORMAT_BC4_UNORM),
-            ] {
+                // Width tails, row fallback, four-row and eight-row tiles.
+                (516, 260, 8, Swizzle::SW_4KB_S, DXGI_FORMAT_BC1_UNORM),
+                (516, 272, 16, Swizzle::SW_4KB_D, DXGI_FORMAT_BC3_UNORM),
+                (516, 288, 16, Swizzle::SW_64KB_D, DXGI_FORMAT_BC7_UNORM),
+            ];
+            for (pass, (width, height, bpe, swizzle, format)) in passes.iter()
+                .flat_map(|pass| cases.into_iter().map(move |case| (pass, case)))
+            {
                 let layout = layout_with(swizzle, Dimension::Tex2d, width, height, 1, bpe, 1);
                 assert!(supports(&layout, 0));
                 let m = &layout.mips[0];
@@ -1221,7 +1256,7 @@ mod tests {
                     params: prepared.params,
                 };
                 let wave = [previous, prepared];
-                record_wave_with(Some(&pass), &list, &wave, true, Some, |d| {
+                record_wave_with(Some(pass), &list, &wave, true, Some, |d| {
                     let from = copy_location(&d.output, Some(d.footprint));
                     list.CopyTextureRegion(&texture_location, 0, 0, 0, &from, None);
                 });
@@ -1252,8 +1287,8 @@ mod tests {
                     assert_eq!(
                         &bytes[y * row_pitch..y * row_pitch + row_bytes],
                         &expected[y * row_bytes..(y + 1) * row_bytes],
-                        "{width}x{height} {bpe}B swizzle {:?}, row {y}",
-                        swizzle
+                        "{width}x{height} {bpe}B swizzle {:?}, {:?}, row {y}",
+                        swizzle, pass.shape
                     );
                 }
                 readback.Unmap(0, None);

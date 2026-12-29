@@ -71,3 +71,23 @@ Run `LARP_INFLATE_REUSE` in a development build without `continuation`, with `LA
 Run `cargo test --locked -p larp-hle --lib inflate_cache` with and without `continuation`. Check full shards, active copies, simultaneous requests, short decoded prefixes, allocation failures, pressure release and normal recovery. The paired tests compare allocation identity, held bytes, reference bits, FIFO order and the exact retired buffers. The buffer ceiling and one-eighth slack rule stay unchanged.
 
 Use the same timed streaming path with a moving camera and a stationary control. Inspect cache hits, evictions, queue waits and returned bytes separately from capture-free measurements. A reduction in bookkeeping need not change frame time. Repeat combined runs with the recording experiments, then remove each factor in turn to isolate any regression.
+
+## Texture upload group shape
+
+The internal GPU detiling helper converts tiled compressed texture blocks to a linear copy footprint. The trial changes which coordinates neighbouring lanes visit. It leaves the shader body that calculates addresses, the bounds guard, source loads, destination stores, copy order, scratch limits, texture resolution and mip selection intact. Lighting, material, shadow and ray-tracing programs are unaffected.
+
+Use a native Windows `compiler-trials` build without `continuation`, `LARP_NO_MODS=1` and joint comparisons unset. Keep normal GPU detiling enabled. Set `LARP_DETILE_GROUP` before device creation.
+
+| Value | Work per group |
+| --- | --- |
+| Unset or 0 | Original row of 64 compressed blocks |
+| `tile` | 16 × 4 when block height is a multiple of four |
+| `format` | Also use 8 × 8 for 16-byte blocks when block height is a multiple of eight |
+
+Other heights use a single row through the [linear lane index](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sv-groupindex). This keeps group count at or below the original. Smaller tiles can improve read locality while scattering writes for short elements. A narrower shape is only selected for 16-byte blocks in the format comparison. Smaller group counts and locality estimates do not establish better GPU times.
+
+The process selects one internal compute pass and retains the shape alongside its pipeline. A missing template or a failed trial compilation or pipeline creation leaves the original row pass available. The original CPU fallback remains available if the row pass is unavailable. A readiness log confirms which trial compiled. Verify that eligible uploads occurred before interpreting timings.
+
+Run `cargo test --locked -p larp-gpu --lib --features compiler-trials detile_gpu` for coverage and mapping checks. Run the ignored `gpu_matches_cpu_detile_byte_for_byte` test alone with the D3D12 debug layer on each target adapter. It explicitly builds all three variants and checks CPU reference bytes, including an odd block height and partial row widths. Check both upload batching modes, memory pressure, the CPU path, a moving-camera streaming route and a stationary negative control.
+
+The internal FXC compute helper is independent of prepared game programs. The runtime switch carries no game translation or pipeline description changes. A rebuilt executable may still change the startup manifest. Verify preparation and the warm restart separately.
