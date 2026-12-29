@@ -6264,11 +6264,15 @@ pub(crate) mod decode_pack {
         jobs: &[Job], stock: u64, indices: &mut RecentDecodes<5>, positions: &mut RecentDecodes<4>,
     ) -> Option<(TransientUav, u64)> {
         use crate::joint_gpu::{Extra, retained};
-        if stock <= PAGE || retained::mode(crate::joint::active(), false) != retained::Mode::Compact {
+        if stock <= PAGE {
             return None;
         }
-        let mut ix = RecentDecodes { extra: Some(Extra::forecast(stock)?), ..Default::default() };
-        let mut pos = RecentDecodes { extra: Some(Extra::forecast(stock)?), ..Default::default() };
+        let mode = retained::mode(crate::joint::active(), false);
+        if !matches!(mode, retained::Mode::Compact | retained::Mode::Indexed | retained::Mode::Guided) {
+            return None;
+        }
+        let mut ix = RecentDecodes { extra: Some(Extra::forecast_for(stock, mode)?), ..Default::default() };
+        let mut pos = RecentDecodes { extra: Some(Extra::forecast_for(stock, mode)?), ..Default::default() };
         let plan = predict_with(jobs, stock, &mut ix, &mut pos)?;
         page_saving(plan)?;
         // Preserve the original pooling decision even across 16 and 32 MiB.
@@ -6284,6 +6288,8 @@ pub(crate) mod decode_pack {
         let pos = pos.extra?.for_recording(base, plan.bytes)?;
         // Only install after both resets succeed. No hot entries, counters
         // or output addresses from the dry run can reach the real commands.
+        // Optional overflow hints describe the same immutable request
+        // order. The replay still verifies every actual key and extent.
         indices.extra = Some(ix);
         positions.extra = Some(pos);
         #[cfg(feature = "diagnostics")]
@@ -6293,7 +6299,7 @@ pub(crate) mod decode_pack {
         }
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| tracing::info!(
-            raw_bytes = stock, requested_bytes = plan.bytes, held_bytes = held,
+            ?mode, raw_bytes = stock, requested_bytes = plan.bytes, held_bytes = held,
             "RT compact decode allocation selected"
         ));
         Some((out, plan.bytes))
@@ -6441,36 +6447,38 @@ pub(crate) mod decode_pack {
         #[cfg(not(feature = "continuation"))]
         #[test]
         fn compact_recording_matches_forecast_with_collisions_and_a_final_overflow_hit() {
-            use crate::joint_gpu::Extra;
-            // Six full addresses collide at every direct index. The seventh
-            // request is for A, displaced by B and absent from the hot four.
-            let src: Vec<_> = (0u64..6).map(|i| (i << 32) | 0x1000).collect();
-            let jobs = [batch(&src[..3]), batch(&src[3..]), batch(&[src[0]])];
-            let stock = 14 * 512;
-            let mut ix = RecentDecodes { extra: Some(Extra::forecast(stock).unwrap()), ..Default::default() };
-            let mut pos = RecentDecodes { extra: Some(Extra::forecast(stock).unwrap()), ..Default::default() };
-            let p = predict_with(&jobs, stock, &mut ix, &mut pos).unwrap();
-            assert_eq!((p.bytes, p.index_hits, p.position_hits), (12 * 512, 1, 1));
-            let base = 0x1_0000_1000;
-            let mut ix = RecentDecodes { extra: ix.extra.unwrap().for_recording(base, p.bytes), ..Default::default() };
-            let mut pos = RecentDecodes { extra: pos.extra.unwrap().for_recording(base, p.bytes), ..Default::default() };
-            let mut cursor = DecodeCursor { base, at: 0, packed: true };
-            let mut writes = Vec::new();
-            for &src in src.iter().chain(&src[..1]) {
-                let out = cursor.output(&mut ix, src, index_key(43, false, 4, 22, 256), 512, |v| writes.push(v));
-                if src == 0x1000 {
-                    assert_eq!(out, base);
+            use crate::joint_gpu::{Extra, retained::Mode};
+            for mode in [Mode::Compact, Mode::Indexed, Mode::Guided] {
+                // Six full addresses collide at every direct index. The seventh
+                // request is for A, displaced by B and absent from the hot four.
+                let src: Vec<_> = (0u64..6).map(|i| (i << 32) | 0x1000).collect();
+                let jobs = [batch(&src[..3]), batch(&src[3..]), batch(&[src[0]])];
+                let stock = 14 * 512;
+                let mut ix = RecentDecodes { extra: Some(Extra::forecast_for(stock, mode).unwrap()), ..Default::default() };
+                let mut pos = RecentDecodes { extra: Some(Extra::forecast_for(stock, mode).unwrap()), ..Default::default() };
+                let p = predict_with(&jobs, stock, &mut ix, &mut pos).unwrap();
+                assert_eq!((p.bytes, p.index_hits, p.position_hits), (12 * 512, 1, 1));
+                let base = 0x1_0000_1000;
+                let mut ix = RecentDecodes { extra: ix.extra.unwrap().for_recording(base, p.bytes), ..Default::default() };
+                let mut pos = RecentDecodes { extra: pos.extra.unwrap().for_recording(base, p.bytes), ..Default::default() };
+                let mut cursor = DecodeCursor { base, at: 0, packed: true };
+                let mut writes = Vec::new();
+                for &src in src.iter().chain(&src[..1]) {
+                    let out = cursor.output(&mut ix, src, index_key(43, false, 4, 22, 256), 512, |v| writes.push(v));
+                    if src == 0x1000 {
+                        assert_eq!(out, base);
+                    }
                 }
-            }
-            assert_eq!(cursor.at, 6 * 512);
-            for &src in src.iter().chain(&src[..1]) {
-                let out = cursor.output(&mut pos, src, position_key(22, 8, 8), 512, |v| writes.push(v));
-                if src == 0x1000 {
-                    assert_eq!(out, base + 6 * 512);
+                assert_eq!(cursor.at, 6 * 512);
+                for &src in src.iter().chain(&src[..1]) {
+                    let out = cursor.output(&mut pos, src, position_key(22, 8, 8), 512, |v| writes.push(v));
+                    if src == 0x1000 {
+                        assert_eq!(out, base + 6 * 512);
+                    }
                 }
+                assert_eq!(cursor.at, p.bytes);
+                assert_eq!(writes, (0..12).map(|i| base + 512 * i).collect::<Vec<_>>());
             }
-            assert_eq!(cursor.at, p.bytes);
-            assert_eq!(writes, (0..12).map(|i| base + 512 * i).collect::<Vec<_>>());
         }
 
         #[test]

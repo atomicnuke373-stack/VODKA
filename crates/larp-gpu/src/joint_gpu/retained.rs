@@ -2,6 +2,9 @@
 //! The original direct slots stay authoritative. A collision can preserve
 //! the displaced result in a separate, bounded table. Never persist addresses.
 
+mod guide;
+
+use guide::{Action, Guide};
 use super::Extra;
 use std::sync::{Once, OnceLock};
 
@@ -17,6 +20,8 @@ pub(crate) enum Mode {
     Spill,
     Adaptive,
     Compact,
+    Indexed,
+    Guided,
 }
 
 fn select(
@@ -27,6 +32,8 @@ fn select(
         (Some("spill"), Some("hardware"), Some("1"), false, true) => Mode::Spill,
         (Some("adaptive"), Some("hardware"), Some("1"), false, true) => Mode::Adaptive,
         (Some("compact"), Some("hardware"), Some("1"), false, true) => Mode::Compact,
+        (Some("indexed"), Some("hardware"), Some("1"), false, true) => Mode::Indexed,
+        (Some("guided"), Some("hardware"), Some("1"), false, true) => Mode::Guided,
         _ => Mode::Off,
     }
 }
@@ -58,7 +65,7 @@ impl Mode {
             return None;
         }
         let mut cache = Extra::new(base, bytes, packed)?;
-        if matches!(self, Self::Spill | Self::Adaptive | Self::Compact) {
+        if matches!(self, Self::Spill | Self::Adaptive | Self::Compact | Self::Indexed | Self::Guided) {
             cache.table = Some(Table::new(self == Self::Adaptive));
         }
         Some(cache)
@@ -75,13 +82,21 @@ pub(super) enum Layout {
 impl<const N: usize> Extra<N> {
     // Reserve both tables before the dry run. No retry, resize or lazy
     // admission is permitted after choosing the smaller GPU allocation.
+    #[cfg(test)]
     pub(crate) fn forecast(stock: u64) -> Option<Self> {
+        Self::forecast_for(stock, Mode::Compact)
+    }
+
+    pub(crate) fn forecast_for(stock: u64, mode: Mode) -> Option<Self> {
         if !matches!(N, 4 | 5) || stock == 0 || stock & 255 != 0 {
             return None;
         }
         let mut table = Table::new(false);
         table.entries.try_reserve_exact(SLOTS).ok()?;
         table.entries.resize(SLOTS, None);
+        // Optional, bounded CPU hints. A failed reservation retains the
+        // full compact comparison and its original allocation checks.
+        table.guide = Guide::new(mode);
         Some(Self {
             base: 0,
             end: stock,
@@ -104,6 +119,9 @@ impl<const N: usize> Extra<N> {
         let table = self.table.as_mut()?;
         if table.entries.len() != SLOTS || table.failed || table.adaptive {
             return None;
+        }
+        if let Some(guide) = &mut table.guide {
+            guide.seal();
         }
         table.entries.fill(None);
         table.resume();
@@ -135,6 +153,7 @@ fn slot<const N: usize>(src: u64, words: [u32; N]) -> usize {
 
 pub(super) struct Table<const N: usize> {
     entries: Vec<Option<Entry<N>>>,
+    guide: Option<Guide>,
     adaptive: bool,
     failed: bool,
     misses: u8,
@@ -143,7 +162,7 @@ pub(super) struct Table<const N: usize> {
 
 impl<const N: usize> Table<N> {
     fn new(adaptive: bool) -> Self {
-        Self { entries: Vec::new(), adaptive, failed: false, misses: 0, pause: 0 }
+        Self { entries: Vec::new(), guide: None, adaptive, failed: false, misses: 0, pause: 0 }
     }
 
     pub(super) fn keep(&mut self, item: Entry<N>) {
@@ -157,7 +176,19 @@ impl<const N: usize> Table<N> {
             }
             self.entries.resize(SLOTS, None);
         }
-        self.entries[slot(item.0, item.1)] = Some(item);
+        let action = self.guide.as_mut().map_or(Action::Hash, |g| g.action(true));
+        let at = match action {
+            Action::Skip => return,
+            Action::Hash => slot(item.0, item.1),
+            Action::Slot(i) => {
+                debug_assert_eq!(i, slot(item.0, item.1));
+                i
+            }
+        };
+        self.entries[at] = Some(item);
+        if let Some(guide) = &mut self.guide {
+            guide.saved(at);
+        }
     }
 
     pub(super) fn resume(&mut self) {
@@ -173,11 +204,22 @@ impl<const N: usize> Table<N> {
             self.pause -= 1;
             return None;
         }
-        if let Some(item) = self.entries[slot(src, words)]
-            && (item.0, item.1) == (src, words)
-        {
+        let action = self.guide.as_mut().map_or(Action::Hash, |g| g.action(false));
+        let at = match action {
+            Action::Skip => return None,
+            Action::Hash => slot(src, words),
+            Action::Slot(i) => {
+                debug_assert_eq!(i, slot(src, words));
+                i
+            }
+        };
+        let found = self.entries[at].filter(|item| (item.0, item.1) == (src, words));
+        if let Some(guide) = &mut self.guide {
+            guide.looked(found.is_some().then_some(at));
+        }
+        if found.is_some() {
             self.resume();
-            return Some(item);
+            return found;
         }
         if self.adaptive {
             self.misses += 1;
@@ -210,7 +252,10 @@ mod tests {
 
     #[test]
     fn explicit_native_development_only() {
-        for (name, policy) in [("direct", Mode::Direct), ("spill", Mode::Spill), ("adaptive", Mode::Adaptive), ("compact", Mode::Compact)] {
+        for (name, policy) in [
+            ("direct", Mode::Direct), ("spill", Mode::Spill), ("adaptive", Mode::Adaptive),
+            ("compact", Mode::Compact), ("indexed", Mode::Indexed), ("guided", Mode::Guided),
+        ] {
             assert_eq!(select(Some(name), Some("hardware"), Some("1"), false, true), policy);
             assert_eq!(select(Some(name), Some("hardware"), Some("1"), true, true), Mode::Off);
             assert_eq!(select(Some(name), Some("hardware"), Some("1"), false, false), Mode::Off);
@@ -293,6 +338,95 @@ mod tests {
             assert!(c.for_recording(256, 4096).is_none());
         }
         assert!(Extra::<5>::new(256, 8192, false).unwrap().for_recording(256, 4096).is_none());
+    }
+
+    #[test]
+    fn captured_slots_are_rechecked_with_fresh_addresses_and_all_words() {
+        let words = [65, 16, 8, 0];
+        let src = 0x1000;
+        let other = src | (1 << 32);
+        for mode in [Mode::Indexed, Mode::Guided] {
+            let mut learned = Extra::forecast_for(8192, mode).unwrap();
+            assert!(learned.table.as_ref().unwrap().guide.is_some());
+            learned.keep((src, words, 0));
+            learned.keep((other, words, 1024));
+            assert_eq!(learned.find(src, words, 2048), Some(0));
+            let base = 0x1_0000_1000;
+            let mut replay = learned.for_recording(base, 2048).unwrap();
+            assert!(replay.slots.iter().all(Option::is_none));
+            assert!(replay.table.as_ref().unwrap().entries.iter().all(Option::is_none));
+            replay.keep((src, words, base));
+            replay.keep((other, words, base + 1024));
+            assert_eq!(replay.find(src, words, base + 2048), Some(base));
+            assert_eq!(replay.find(other, words, base + 2048), Some(base + 1024));
+
+            // A hint can name a slot, never a valid output address.
+            for word in 0..4 {
+                let mut t = Table::new(false);
+                t.guide = Guide::new(mode);
+                t.keep((src, words, 0));
+                assert_eq!(t.find(src, words), Some((src, words, 0)));
+                t.guide.as_mut().unwrap().seal();
+                t.entries.fill(None);
+                t.keep((src, words, base));
+                t.entries[slot(src, words)].as_mut().unwrap().1[word] ^= 1;
+                assert_eq!(t.find(src, words), None);
+            }
+        }
+    }
+
+    #[test]
+    fn late_collisions_and_repeated_reads_match_the_unhinted_table() {
+        for mode in [Mode::Indexed, Mode::Guided] {
+            for count in [7usize, 31, 341, 342, 1031] {
+                let mut table = Table::<5>::new(false);
+                table.guide = Guide::new(mode);
+                let mut expected = Vec::new();
+                let base = 0x2_0000_0000u64;
+                for pass in 0..2 {
+                    let origin = if pass == 0 { 0 } else { base };
+                    for i in 0..count {
+                        let id = (i * 43) % 131;
+                        let source = 0x1000 | ((id as u64) << 32);
+                        let words = [65, 1, 8, 32 + id as u32, 4096];
+                        table.keep((source, words, origin + i as u64 * 512));
+                        for key in [source, source ^ (1 << 36)] {
+                            let found = table.find(key, words).map(|e| (e.0, e.1, e.2 - origin));
+                            if pass == 0 {
+                                expected.push(found);
+                            } else {
+                                let index = i * 2 + usize::from(key != source);
+                                assert_eq!(found, expected[index]);
+                            }
+                        }
+                    }
+                    if pass == 0 {
+                        table.entries.fill(None);
+                        table.guide.as_mut().unwrap().seal();
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lookup_1029_can_still_read_the_first_collision() {
+        let words = [65, 16, 8, 0];
+        let source = 0x1000;
+        let mut t = Table::<4>::new(false);
+        t.guide = Guide::new(Mode::Guided);
+        assert!(t.guide.is_some());
+        for base in [0, 0x1_0000_1000] {
+            if base != 0 {
+                t.entries.fill(None);
+                t.guide.as_mut().unwrap().seal();
+            }
+            t.keep((source, words, base));
+            for _ in 1..1029 {
+                assert_eq!(t.find(source ^ (1 << 32), words), None);
+            }
+            assert_eq!(t.find(source, words), Some((source, words, base)));
+        }
     }
 
     #[test]

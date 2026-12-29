@@ -309,6 +309,19 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const decoderGuide = [
+    ...names("joint_gpu::retained::guide::tests", [
+        "indexed_and_guided_preserve_shared_and_overwritten_producers",
+        "one_event_beyond_the_prefix_keeps_all_early_writes",
+        "trimming_covers_every_short_collision_history",
+    ]),
+    ...names("joint_gpu::retained::tests", [
+        "captured_slots_are_rechecked_with_fresh_addresses_and_all_words",
+        "late_collisions_and_repeated_reads_match_the_unhinted_table",
+        "lookup_1029_can_still_read_the_first_collision",
+    ]),
+    "rt::decode_pack::tests::compact_recording_matches_forecast_with_collisions_and_a_final_overflow_hit",
+];
 const decoderSpace = names("host::decoder_space::tests", [
     "remember_only_the_largest_valid_skipped_range",
     "each_group_uses_one_range_and_preserves_the_other_cursor",
@@ -330,7 +343,7 @@ const warp = [
     ["Geometry bounds", "rt::meshlet_bounds_tests::warp_checks_geometry_inputs",
         "WARP geometry inputs verified with bounds and output guards"],
     ["Compact geometry", "rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs",
-        "WARP compact positions verified for four input paths"],
+        "WARP compact positions verified for four input paths and three reuse policies"],
 ];
 
 const features = feature => feature ? ["--features", feature] : [];
@@ -388,6 +401,8 @@ export function plan() {
         ...warp.map(([title, name, marker]) => suite(title, gpu, "compiler-trials", [name], marker)),
         suite("Decoder upload space", gpu, "compiler-trials", decoderSpace),
         suite("Decoder upload diagnostics", gpu, "compiler-trials,diagnostics", decoderSpace),
+        suite("Decoder overflow hints", gpu, "compiler-trials", decoderGuide),
+        suite("Decoder overflow diagnostics", gpu, "compiler-trials,diagnostics", decoderGuide),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

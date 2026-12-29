@@ -282,7 +282,7 @@ mod tests {
             cpu_overhaul_tests::warp_heap_buffer, decoded_positions, pass, position_key,
         };
         use crate::host::transition;
-        use crate::joint_gpu::Extra;
+        use crate::joint_gpu::{Extra, retained::Mode as Reuse};
         use windows::Win32::Graphics::Direct3D12::*;
 
         const DATA: u64 = 10 * 1024;
@@ -308,7 +308,9 @@ mod tests {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: kind, ..Default::default()
             }).unwrap();
-            for mode in [None, Some(Mode::Changed), Some(Mode::Span), Some(Mode::Word)] {
+            for (reuse, mode) in [Reuse::Compact, Reuse::Indexed, Reuse::Guided].into_iter().flat_map(|reuse| {
+                [None, Some(Mode::Changed), Some(Mode::Span), Some(Mode::Word)].map(|mode| (reuse, mode))
+            }) {
                 let input = buffer(DATA, D3D12_HEAP_TYPE_UPLOAD);
                 let poison = buffer(raw, D3D12_HEAP_TYPE_UPLOAD);
                 let output = buffer(raw, D3D12_HEAP_TYPE_DEFAULT);
@@ -348,7 +350,15 @@ mod tests {
                 list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
                 list.SetComputeRootSignature(&shader.root);
                 let mut cache = RecentDecodes::<4>::default();
-                cache.extra = Some(Extra::forecast(raw).unwrap().for_recording(base, compact).unwrap());
+                let mut forecast = RecentDecodes::<4> {
+                    extra: Some(Extra::forecast_for(raw, reuse).unwrap()), ..Default::default()
+                };
+                let mut predicted = DecodeCursor { base: 0, at: 0, packed: true };
+                for (i, count) in REQUESTS {
+                    predicted.output(&mut forecast, start + i * STEP, position_key(count, 8, 0), size, |_| {});
+                }
+                assert_eq!(predicted.at, compact);
+                cache.extra = Some(forecast.extra.unwrap().for_recording(base, compact).unwrap());
                 let mut cursor = DecodeCursor { base, at: 0, packed: true };
                 let mut trial = mode.map(|mode| Inputs::<4> { mode, pass: Pass::Positions, last: None });
                 let mut expected = vec![0xcdu8; raw as usize];
@@ -388,9 +398,9 @@ mod tests {
                 let actual = std::slice::from_raw_parts(ptr.cast::<u8>(), raw as usize);
                 let difference = actual.iter().zip(&expected).position(|(a, b)| a != b);
                 readback.Unmap(0, None);
-                assert_eq!(difference, None, "unexpected position or modified padding in {mode:?}");
+                assert_eq!(difference, None, "unexpected position or modified padding in {mode:?} with {reuse:?}");
             }
         }
-        eprintln!("WARP compact positions verified for four input paths");
+        eprintln!("WARP compact positions verified for four input paths and three reuse policies");
     }
 }

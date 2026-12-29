@@ -17,6 +17,8 @@ Use the `compiler-trials` feature without `continuation`, native Windows, `LARP_
 | `spill` | Keep the direct slots. On a conflicting eviction lazily reserve up to 64 overflow entries per decoder. |
 | `adaptive` | Also pause the overflow lookups and inserts for 128 primary misses after 96 consecutive overflow misses. A validated direct hit resumes immediately. |
 | `compact` | Predict a tighter GPU allocation with the spill table and reuse its reserved storage during actual recording. See below. |
+| `indexed` | Reuse the overflow slot numbers from the compact prediction. |
+| `guided` | Also skip stores that no successful lookup can consume during a complete replay. |
 
 A simple hash replacement lost some direct hits in synthetic comparisons. The overflow design keeps the original direct slot on every eviction. A different hash chooses one backup candidate. Both paths check the complete key and the extent of the prior output and current reservation before use. A failed allocation leaves the direct path working. Storage belongs to this call and decoder only. No data is carried into a refit or another list. In the direct, spill and adaptive comparisons every request advances the original raw cursor, even on hits. GPU barriers, root writes on dispatch, geometry, shaders and ray-tracing quality remain unchanged.
 
@@ -27,6 +29,16 @@ The compact comparison uses the same collision recovery as spill. It makes one a
 The original raw request determines eligibility for pooling and the initial D3D12 resource state, including the 16 and 32 MiB thresholds. The smaller actual request governs capacity and accounting. Failed preparation, an unsuitable buffer or a lost table falls back to the raw allocation before recording. The first successful selection logs the raw, requested and held sizes. Only the held size reflects the actual backing, and a single allocation cannot establish a reduction in peak VRAM.
 
 Run `cargo test --locked -p larp-gpu --lib --features compiler-trials compact`. Test storage loss, an invalid extent, more than four interleaved views, matching addresses with changed root words, and a final reuse after all reserved output has been written. Compare spill and compact on the same GPU, then repeat under the same low-memory conditions. Inspect peak local and shared memory, CPU recording cost and allocation retries. A full preparation and a warm restart are separate checks.
+
+### Remember the overflow search
+
+In the compact modes the same batch visits indices, then positions in identical order. The forecast and recording both start from empty tables. Patching geometry addresses cannot change the source or the words in a decoder key. Use one private sequence of at most 1,024 one-byte hints per decoder. Each represents an overflow store, a candidate slot or a failed lookup. The four hot entries and sixteen direct slots always follow the ordinary path. Check every candidate against the actual full address, root words and current allocation extent. No source, GPU output address or equality result can authorize a hit from the forecast.
+
+The indexed comparison avoids repeating the slot calculation. The guided comparison walks a complete sequence backwards before recording, retaining the last producer of each successful lookup. A longer sequence must retain **every** producer. A later ordinary lookup can still consume an early store. In that case use the untrimmed prefix and recompute every hash beyond it. A failed hint allocation keeps the full compact calculation. A failed compact reservation still takes the raw path.
+
+In a synthetic replay of 5,000,144 requests across 6,077 eligible batches, 109,080 of 2,120,681 overflow operations needed the slot calculation again. Trimming retained 624,461 of 1,048,335 stores. All 479,381 matching reads agreed with the unhinted reference. A separate collision test forced 151,461 successful reads beyond the prefix. Trimming an incomplete sequence failed at operation index 1,029. The test for this failure keeps an early write live across 1,028 misses.
+
+These are replay counts. The forecast still calculates the original hashes. The extra CPU allocations, recording the hints, reading them and scanning them backwards all have costs. Compare `compact`, `indexed` and `guided` under identical uploads and hit rates. Confirm `RT decoder replay used overflow hints` in a separate diagnostic run, compare dispatches and reuse totals, then check CPU and GPU times with diagnostics off. No shader, cache, startup database or visual setting changes.
 
 ### Checks
 
@@ -206,7 +218,7 @@ Direct3D 12 permits [partial root constants](https://learn.microsoft.com/en-us/w
 
 Run `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests` and the existing `position_constants_first_bind_repeats_and_all_change_masks` test. Compare with geometry reuse unset, then repeat with `LARP_RT_DECODE_REUSE=compact`. Check byte identity and CPU recording time separately. An extra scan can be slower when most inputs change. Include a stream of unrelated geometry and inspect command counts in a separate diagnostic run.
 
-For the isolated WARP check, use `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs -- --ignored --exact --nocapture --test-threads=1`. Require one passed test and `WARP compact positions verified for four input paths`. It binds the position shader on a fresh list for each path. Eleven requests must resolve to eight dispatches with the correct addresses, position bytes and untouched padding. The fixture exercises compact recording directly, independent of the runtime allocation threshold. It cannot measure hardware RT performance.
+For the isolated WARP check, use `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs -- --ignored --exact --nocapture --test-threads=1`. Require one passed test and `WARP compact positions verified for four input paths and three reuse policies`. It predicts the output and binds the position shader on a fresh list for each of the twelve combinations. Eleven requests must resolve to eight dispatches with the correct addresses, position bytes and untouched padding. The fixture exercises compact recording directly, independent of the runtime allocation threshold. It cannot measure hardware RT performance.
 
 ## Group ray-tracing decoder calls
 
