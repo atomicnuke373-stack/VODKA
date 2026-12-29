@@ -44,10 +44,11 @@ The first command only prints the plan and works on other platforms. The second 
 | Fed snapshot planning | Five continuation controls and 12 tests in each trial build |
 | Triangle copies | Ten tests in each trial build |
 | Submission boundaries | 12 continuation controls and 21 tests in each trial build |
+| Pipeline file reads | 15 tests in each trial build |
 | WARP | Twenty separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1140 Rust test executions including repeated controls, 54 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1170 Rust test executions including repeated controls, 54 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -198,7 +199,7 @@ For the control, leave every switch below unset. For the first combined comparis
 | `LARP_COPY_SLAB_SEARCH` | `bound` | `rank`, then separate `rescue` and `join` memory trials |
 | `LARP_COPY_SLAB_BATCH` | `native` | Check actual device support and eligible groups separately |
 | `LARP_TIGHT_HASH_BUFFERS` | `1` | Check driver support and padding with `observe` separately |
-| `LARP_PIPELINE_BLOB_READ` | `borrow` | Compare cold creation and warm cache loading separately |
+| `LARP_PIPELINE_BLOB_READ` | `borrow` | Compare `reuse` separately on cold and warm loads |
 | `LARP_SPLIT_COMMANDS` | `combined` | `short`, `prefix` and separate `observe` coverage |
 | `LARP_CLAMP_SINGLE` | `all` | `split`, `guarded` and separate `observe` coverage |
 | `LARP_RT_DECODE_REUSE` | `compact` | `indexed`, `guided`, `pooled`, `spill`, `adaptive`, `direct` |

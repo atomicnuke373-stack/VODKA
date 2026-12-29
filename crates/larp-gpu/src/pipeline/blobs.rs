@@ -43,6 +43,9 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod reads;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -559,6 +562,8 @@ impl BlobSource {
 enum Storage {
     Shared(Arc<[u8]>),
     File(Vec<u8>),
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    Pooled(reads::Held),
 }
 
 impl Storage {
@@ -566,6 +571,8 @@ impl Storage {
         match self {
             Self::Shared(bytes) => bytes,
             Self::File(file) => &file[HEADER..],
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            Self::Pooled(held) => held.payload(),
         }
     }
 }
@@ -624,11 +631,16 @@ fn read(name: &str) -> Found {
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
+    let path = path_of(dir, name);
+    let original = || std::fs::read(&path).map(|bytes| from_file(bytes, borrow_enabled()));
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let loaded = if reads::enabled() { reads::read(&path) } else { original() };
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    let loaded = original();
+    let found = match loaded {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => from_file(bytes, borrow_enabled()),
+        Ok(found) => found,
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -1328,6 +1340,8 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         "pipelines: {checkpoint} cache reuse"
     );
     crate::host::cache_statistics::report_play_cache(checkpoint);
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    reads::report(checkpoint);
 }
 
 /// Checkpoint a short startup even if the next sweep or normal exit

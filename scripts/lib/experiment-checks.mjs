@@ -835,6 +835,20 @@ const boundaryChecks = [
         "mixed_dependencies_keep_the_control_and_every_added_boundary_is_closed",
     ]),
 ];
+const blobReadChecks = [
+    ...core.filter(n => n.startsWith("pipeline::blobs::tests::")),
+    "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
+    ...names("pipeline::blobs::reads::tests", [
+        "reuse_requires_an_explicit_supported_run",
+        "bins_bound_retained_capacity_and_take_the_smallest_fit",
+        "a_reused_spare_never_extends_a_shorter_payload",
+        "live_owners_survive_overlapping_reads",
+        "busy_slots_neither_wait_nor_receive_a_return",
+        "malformed_entries_never_recycle_or_reach_the_caller",
+        "unavailable_sizes_and_refused_reservations_preserve_the_stream",
+        "interrupted_chunks_resume_but_partial_errors_discard_the_spare",
+    ]),
+];
 const warp = [
     ["Indirect geometry", "rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues",
         "WARP decoder dispatch verified for 992 direct and 352 indirect outputs"],
@@ -970,6 +984,8 @@ export function plan() {
         suite("Submission boundaries control", gpu, "continuation", boundaryBase),
         suite("Submission boundaries", gpu, "compiler-trials", boundaryChecks),
         suite("Submission boundary diagnostics", gpu, "compiler-trials,diagnostics", boundaryChecks),
+        suite("Pipeline file reads", gpu, "compiler-trials", blobReadChecks),
+        suite("Pipeline file read diagnostics", gpu, "compiler-trials,diagnostics", blobReadChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

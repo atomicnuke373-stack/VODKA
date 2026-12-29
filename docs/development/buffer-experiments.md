@@ -141,6 +141,16 @@ This avoids one payload allocation and copy for a qualifying disk hit. It still 
 
 Run `cargo test --locked -p larp-gpu --lib pipeline::blobs` and `cargo test --locked -p larp-gpu --lib pipeline::manifest`. Repeat with `--features continuation`. Check `cargo test --locked -p larp-gpu --test v072_cache_compat` against the complete staged shader pack. Verify accepted disk reads separately from queued entries and fresh compiles. Compare read times, driver creation times, startup, process peak memory, frame time tails and matched visuals on equal warm restarts. Test forced rejection and damaged files only with isolated fixtures.
 
+### Reusing file allocations
+
+Compare `LARP_PIPELINE_BLOB_READ=reuse` directly with `borrow`. This trial requires `compiler-trials` without continuation, native Windows, hardware RT, mods disabled and no joint session. Use the same preparation, adapter, driver, worker count and warm cache for each leg. Also compare a separate cold pair. Keep the setting fixed through the whole process.
+
+A reader can take one empty allocation from its size class without waiting. A verified aligned payload keeps that allocation exclusively through the creation attempt. After the last use it can return the allocation, with length zero. The seven size classes top out at 4, 8, 16, 32, 64, 128 and 256 KiB including the header and a byte for EOF. Each can hold at most four spare allocations. Their combined **idle capacity** is limited to 2,080,768 bytes of system memory. Live allocations and allocator overhead are additional. No GPU memory is reserved.
+
+A busy class uses a fresh allocation. Missing or oversized size hints and refused reservations use the regular whole-stream validation. Reject a size mismatch on a bounded read, including short reads, before offering any payload to the driver. Keep the aligned copy fallback, queued writes, error handling, driver retry policy, entry format and warm identity unchanged. Inspect both normal and forced rejection paths during offline preparation and a separate restart.
+
+In diagnostics compare the cumulative `pipeline blobs: read allocation trial` counters at the same checkpoint. `reused` and `fresh` count validated aligned bounded reads. `reused_bytes` includes headers. `bypassed` counts attempts on the whole-stream fallback, even if they subsequently fail. Compare separately with disk acceptances, failure counts, read time, startup time, frame time tails and peak system commit. Reuse alone cannot establish an improvement.
+
 ## Observing the Direct3D cache
 
 Set `LARP_LOG_D3D12_CACHE=1` only for a native development diagnostic run. The [ID3D12DeviceStatistics interface](https://microsoft.github.io/DirectX-Specs/d3d/D3D12DeviceCacheStatistics.html) is optional. VODKA asks the existing device during pipeline preparation and at startup, render-phase and exit checkpoints. No polling in the draw path, cache registration, shader downloads or changes to the driver. The flag uses the existing runtime-only log prefix.
