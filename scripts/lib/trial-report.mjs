@@ -160,6 +160,12 @@ const buildGroup = [
 ];
 const buildGroups = [...completeGroups, buildGroup];
 export const buildNames = Object.freeze([...detailNames, ...buildGroup.slice(1).flat()]);
+const blockPaths = ["TRI_QUADS", "TRI_TILES", "TRI_LINEAR"];
+const blockTotals = ["TRI_BLOCKS", "TRI_EDGES"];
+const blockGroups = buildGroups.map(([key, work, fallback, seen = []]) =>
+    key === "LARP_RT_TRIANGLE_COPIES" ? [key, [...work, ...blockPaths], fallback, [...seen, ...blockTotals]] :
+        [key, work, fallback, seen]);
+export const blockNames = Object.freeze([...buildNames, ...blockPaths, ...blockTotals]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -177,7 +183,7 @@ const versions = new Map([
     ["v3", new Set(recordingNames)], ["v4", new Set(transferNames)],
     ["v5", new Set(routeNames)], ["v6", new Set(submissionNames)],
     ["v7", new Set(detailNames)],
-    ["v8", new Set(buildNames)],
+    ["v8", new Set(buildNames)], ["v9", new Set(blockNames)],
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -254,7 +260,8 @@ function describe(values, fields, extended) {
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === buildNames ? buildGroups : fields === detailNames ? completeGroups :
+    const definitions = fields === blockNames ? blockGroups : fields === buildNames ? buildGroups :
+        fields === detailNames ? completeGroups :
         fields === submissionNames ? submissionGroups : fields === routeNames ? routedGroups :
         fields === transferNames ? transferGroups :
         fields === recordingNames ? currentGroups : extended ? expanded : groups;
@@ -273,7 +280,8 @@ function describe(values, fields, extended) {
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
     if (!extended) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    const hasDetails = fields === detailNames || fields === buildNames;
+    const hasBuilds = fields === buildNames || fields === blockNames;
+    const hasDetails = fields === detailNames || hasBuilds;
     const hasSubmissions = fields === submissionNames || hasDetails;
     const hasRoutes = fields === routeNames || hasSubmissions;
     const hasTransfers = fields === transferNames || hasRoutes;
@@ -362,7 +370,7 @@ function describe(values, fields, extended) {
             },
         };
     }
-    if (fields === buildNames) {
+    if (hasBuilds) {
         report.buildOrder = {
             waits: {
                 inline: counts.ORDER_INLINE,
@@ -391,6 +399,12 @@ function describe(values, fields, extended) {
                 checked: counts.SPAN_CHECK,
                 mismatch: counts.SPAN_MISMATCH,
             },
+        };
+    }
+    if (fields === blockNames) {
+        report.triangleBlocks = {
+            quads: counts.TRI_QUADS, tiles: counts.TRI_TILES, linear: counts.TRI_LINEAR,
+            blocks: counts.TRI_BLOCKS, edges: counts.TRI_EDGES,
         };
     }
     return report;
@@ -524,7 +538,8 @@ export function reader() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
             const extended = version !== "v1";
-            const fields = version === "v8" ? buildNames : version === "v7" ? detailNames :
+            const fields = version === "v9" ? blockNames : version === "v8" ? buildNames :
+                version === "v7" ? detailNames :
                 version === "v6" ? submissionNames : version === "v5" ? routeNames :
                 version === "v4" ? transferNames :
                 version === "v3" ? recordingNames : extended ? allNames : names;

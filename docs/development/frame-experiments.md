@@ -374,7 +374,7 @@ The explicit WARP check exercises the same internal compute shaders as the GPU g
 cargo test --locked -p larp-gpu --lib --features compiler-trials rt::meshlet_bounds_tests::warp_checks_geometry_inputs -- --ignored --exact --test-threads=1 --nocapture
 ```
 
-Require one passed test and `WARP geometry inputs verified with 195 guarded dispatches including packed reads and paired triangle copies`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.
+Require one passed test and `WARP geometry inputs verified with 323 guarded dispatches including packed reads, paired and block triangle copies`. A fresh fence and owned resource references cover each submission. Reject a [removed device](https://learn.microsoft.com/en-us/windows/win32/api/d3d12/nf-d3d12-id3d12fence-getcompletedvalue), failed signal or timeout before accessing results. Only the test binary contains the checks. They do not exercise hardware acceleration structure builds, traversal, cache reuse, visuals or frame rate.
 
 ### Packed index reads
 
@@ -397,6 +397,16 @@ Use the original dispatch for short, transformed, differently formatted or unsup
 The WARP check compares the original pass and both variants to independent bytes on twenty meshes. It includes all even index offsets within 16 bytes, short and odd lists, different strides, shared corners, invalid indices, nonfinite payloads, signed zero, header gaps and guards beyond the last triangle. Repeat on NVIDIA and AMD, including an 8 GB card. Verify matching positions and ray-query results, then inspect shadows and reflections in stills and motion separately from timed runs.
 
 The pass is compiled during device setup. There is no change to translation, replacement programs, the position layout, driver blob keys or the offline job list. Changing the runtime switch in the same binary keeps manifest identity. Verify Full preparation and a separate warm restart on the actual package because a rebuild can affect startup identity.
+
+### Aligned vertex copies
+
+Compare `LARP_RT_TRIANGLE_COPIES=quads` and `tiles` with the original and the two pair choices above. These are separate runtime choices on the same independent hardware RT trial build. Both new modes keep the original code for transformed positions, formats other than float3, counts below 128 triangles, unsupported layouts and any failed setup. For untransformed float3, test independent index buffers with aligned 16-bit and 32-bit entries and nonindexed streams. Both modes preserve the geometry header and all output offsets.
+
+- `quads` peels up to three leading vertices so the main stores start on a 16-byte boundary. Each lane reads four indices and writes four positions as three [Store4 operations](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/sm5-object-rwbyteaddressbuffer-store4). If a group of 16-bit indices begins in the high half of a word it reads the three aligned words containing the indices. The last few vertices use individual stores.
+- `tiles` uses the same reads but stages each group in 3 KiB of shared memory. Consecutive lanes write neighboring 16-byte blocks. Every lane of a group, including the unused lanes in a short tile, must reach the same [group barriers](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/groupmemorybarrierwithgroupsync). Measure the cost of these waits and shared storage alongside shader duration and memory transactions.
+- With no indices and a 12-byte stride both modes copy the original dwords directly, finishing a partial vector with individual words. The input and output addresses remain dword aligned. All paths keep the active group count in word 12 as a thread count. Word 13 is zero for generic, one for paired, two for aligned blocks or three for the linear stream.
+
+The WARP suite adds 40 synthetic comparisons against the original and both new shaders plus eight forced one-group repeats to test reuse across tiles. Require every output byte and the surrounding guards. Inspect separate captures, then compare uninstrumented GPU and frame time with the same camera, RT, shadows and native resolution. Shader setup, driver fallback and cache checks are the same as for the paired paths.
 
 ## Repeated pipeline bookkeeping
 

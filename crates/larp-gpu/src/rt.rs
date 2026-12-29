@@ -10434,7 +10434,7 @@ mod meshlet_bounds_tests {
         let device = crate::device_test::warp().expect("D3D12 WARP device");
         verify_geometry(&device);
         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
-        eprintln!("WARP geometry inputs verified with 195 guarded dispatches including packed reads and paired triangle copies");
+        eprintln!("WARP geometry inputs verified with 323 guarded dispatches including packed reads, paired and block triangle copies");
         #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         eprintln!("WARP geometry inputs verified with bounds and output guards");
     }
@@ -10515,10 +10515,20 @@ mod meshlet_bounds_tests {
             } else {
                 let width = constants[8] as usize;
                 let bias = constants[9] as usize;
-                let lanes = if constants[13] == 1 { 2 * lanes + 2 } else { lanes };
+                // Back the final padded tile even in the forced one-group
+                // repeat case. Include head vertices and a partial final word.
+                let lanes = match constants[13] {
+                    1 => 2 * lanes + 2,
+                    2 | 3 => constants[0] as usize + 4 * 64 + 4,
+                    _ => lanes,
+                };
                 let header = (constants[3] as usize + 2) * 4;
                 let first = constants[1] as usize;
-                (bias + lanes * 3 * width, header + (first + lanes) * 36)
+                let mut span = bias + lanes * 3 * width;
+                if matches!(constants[13], 2 | 3) && width == 0 {
+                    span = constants[7] as usize + lanes * 3 * constants[5] as usize;
+                }
+                (span, header + (first + lanes) * 36)
             };
             // A halfword at the end still uses its complete aligned dword.
             let in_size = input.len().max(input_span).max(256).next_multiple_of(4) as u64;
@@ -10846,7 +10856,7 @@ mod meshlet_bounds_tests {
         {
             super::triangle_copies::readback(device, &triangles, &mut dispatch);
             super::packed_reads::readback(device, &decode, &mut dispatch);
-            assert_eq!(dispatched, 195);
+            assert_eq!(dispatched, 323);
         }
         #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         assert_eq!(dispatched, 33);

@@ -304,6 +304,9 @@ const nodeSuites = [
         "v8 keeps live build routes unique and subtracts the first diagnostic snapshot",
         "v8 rejects all build disagreements even without a warning or before a later sample",
         "v8 requires all build fields with integer totals and a single schema",
+        "v9 distinguishes tiled, linear and four-vertex dispatches from generic copies",
+        "v9 reports a single triangle switch for mixed choices and keeps earlier diagnostics",
+        "v9 rejects missing triangle counters, invalid values, mixed versions and previous failures",
         "published Rust field names and the reader agree",
     ]],
     ["experiment-checks", [
@@ -904,8 +907,15 @@ const pairChecks = [
         "launches_step_after_the_group_limit_and_fit_the_pool",
         "partial_position_updates_clear_both_dispatch_words",
     ]),
+    ...names("rt::triangle_copies::blocks::tests", [
+        "guards_leave_unsupported_constants_and_failed_installations_untouched",
+        "every_vertex_belongs_to_exactly_one_block_or_edge",
+        "linear_words_and_limited_dispatches_cover_the_end_without_wrapping",
+        "block_programs_keep_the_generic_tail_and_synchronize_complete_groups",
+        "alternation_restores_every_root_word_after_linear_and_tiled_work",
+    ]),
 ];
-const geometryMarker = "WARP geometry inputs verified with 195 guarded dispatches including packed reads and paired triangle copies";
+const geometryMarker = "WARP geometry inputs verified with 323 guarded dispatches including packed reads, paired and block triangle copies";
 const geometryTest = "rt::meshlet_bounds_tests::warp_checks_geometry_inputs";
 const boundaryBase = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",

@@ -2,18 +2,24 @@
 //! order and header writer. The translated programs still see 36 bytes
 //! per triangle. The original shader is a complete fallback.
 
+mod blocks;
+
 use super::{ID3D12Device, MOST_GROUPS, Pass, TRIANGLES, TRIANGLES_ROOT, pass};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
     Pairs,
     Shared,
+    Quads,
+    Tiles,
 }
 
 fn choose(value: Option<&str>) -> Option<Mode> {
     match value? {
         "pairs" => Some(Mode::Pairs),
         "shared" => Some(Mode::Shared),
+        "quads" => Some(Mode::Quads),
+        "tiles" => Some(Mode::Tiles),
         _ => None,
     }
 }
@@ -31,7 +37,7 @@ pub(super) fn make(device: &ID3D12Device) -> Option<(Pass, Option<Mode>)> {
 fn install<T>(mode: Option<Mode>, mut compile: impl FnMut(&str) -> Option<T>) -> Option<(T, Option<Mode>)> {
     if let Some(mode) = mode {
         if let Some(p) = source(TRIANGLES, mode).and_then(|s| compile(&s)) {
-            tracing::info!(?mode, "host ray tracing: paired triangle copy trial enabled");
+            tracing::info!(?mode, "host ray tracing: triangle copy trial enabled");
             return Some((p, Some(mode)));
         }
         tracing::warn!(?mode, "host ray tracing: using original triangle copies");
@@ -44,6 +50,9 @@ fn install<T>(mode: Option<Mode>, mut compile: impl FnMut(&str) -> Option<T>) ->
 // previous root image in sync even when large and small jobs alternate.
 #[inline]
 pub(super) fn launch(installed: Option<Mode>, groups: u32, mut words: [u32; 16]) -> (u32, [u32; 16]) {
+    if matches!(installed, Some(Mode::Quads | Mode::Tiles)) {
+        return blocks::launch(groups, words);
+    }
     let [count, first, geometry, geometries, format, stride, vertices, vbias,
         width, ibias, transform, _, threads, spare, _, _] = words;
     if installed.is_none() || format != 6 || width != 2 || transform != 0 || vertices == 0
@@ -126,6 +135,10 @@ fn source(base: &str, mode: Mode) -> Option<String> {
     {
         return None;
     }
+    if matches!(mode, Mode::Quads | Mode::Tiles) {
+        let fallback = &main[header.len()..];
+        return Some(blocks::source(functions, header, fallback, mode));
+    }
     let mut pairs = PAIRS.to_owned();
     let reuse = if mode == Mode::Shared {
         for axis in ["x", "y", "z"] {
@@ -149,6 +162,8 @@ enum Path {
     Refused,
     Generic,
     Paired(Mode, u32, u32),
+    Blocks { tiled: bool, blocks: u32, edges: u32, saved: u32 },
+    Linear(u32),
 }
 
 #[cfg(any(test, feature = "diagnostics"))]
@@ -156,6 +171,20 @@ fn classify(selected: bool, installed: Option<Mode>, words: &[u32; 16], groups: 
     let Some(mode) = installed else {
         return if selected { Path::Refused } else { Path::Original };
     };
+    if matches!(mode, Mode::Quads | Mode::Tiles) {
+        let saved = words[0].div_ceil(64).clamp(1, MOST_GROUPS).saturating_sub(groups);
+        if words[13] == 3 {
+            return Path::Linear(saved);
+        }
+        if words[13] == 2 {
+            // The copy starts at word geometries + 2 + 9 * first.
+            let lead = (words[3] + 2 + 9 * words[1]) & 3;
+            let vertices = 3 * words[0];
+            let blocks = (vertices - lead) / 4;
+            return Path::Blocks { tiled: mode == Mode::Tiles, blocks, edges: vertices - 4 * blocks, saved };
+        }
+        return Path::Generic;
+    }
     if words[13] != 1 {
         return Path::Generic;
     }
@@ -178,9 +207,20 @@ pub(super) fn issued(installed: Option<Mode>, words: &[u32; 16], groups: u32) {
             match mode {
                 Mode::Pairs => c::TRI_PAIR.add(1),
                 Mode::Shared => c::TRI_SHARED.add(1),
+                Mode::Quads | Mode::Tiles => unreachable!("only paired modes issue a paired call"),
             }
             c::TRI_PAIRS.add(u64::from(pairs));
             c::TRI_GROUPS_AVOIDED.add(u64::from(avoided));
+        }
+        Path::Blocks { tiled, blocks, edges, saved } => {
+            if tiled { c::TRI_TILES.add(1) } else { c::TRI_QUADS.add(1) }
+            c::TRI_BLOCKS.add(u64::from(blocks));
+            c::TRI_EDGES.add(u64::from(edges));
+            c::TRI_GROUPS_AVOIDED.add(u64::from(saved));
+        }
+        Path::Linear(saved) => {
+            c::TRI_LINEAR.add(1);
+            c::TRI_GROUPS_AVOIDED.add(u64::from(saved));
         }
     }
 }
@@ -216,7 +256,8 @@ mod tests {
         for v in [None, Some(""), Some("1"), Some("0"), Some("Pairs"), Some("shared ")] {
             assert_eq!(choose(v), None);
         }
-        for (name, mode) in [("pairs", Mode::Pairs), ("shared", Mode::Shared)] {
+        for (name, mode) in [("pairs", Mode::Pairs), ("shared", Mode::Shared),
+            ("quads", Mode::Quads), ("tiles", Mode::Tiles)] {
             assert_eq!(choose(Some(name)), Some(mode));
             let mut calls = Vec::new();
             let installed = install(Some(mode), |s| {
@@ -406,4 +447,5 @@ pub(super) fn readback(
         }
     }
     assert_eq!(eligible, 16);
+    blocks::readback(device, original, dispatch);
 }
