@@ -8,12 +8,18 @@ enum Admission {
     Off,
     Eager,
     Repeat,
+    Paired,
+    Roots,
+    Combined,
 }
 
 fn select(value: Option<&str>, no_mods: Option<&str>, joint: bool) -> Admission {
     match (value, no_mods, joint) {
         (Some("eager"), Some("1"), false) => Admission::Eager,
         (Some("repeat"), Some("1"), false) => Admission::Repeat,
+        (Some("paired"), Some("1"), false) => Admission::Paired,
+        (Some("roots"), Some("1"), false) => Admission::Roots,
+        (Some("combined"), Some("1"), false) => Admission::Combined,
         _ => Admission::Off,
     }
 }
@@ -23,6 +29,11 @@ pub(super) struct Recent {
     used: bool,
     // Two full identities per bucket. A collision only causes a missed hint.
     ids: [[usize; 2]; 16],
+    // Conservative exceptions to the pairing of a noted name and a
+    // kept pointer. A set bit always requires the ordinary lookup.
+    exceptions: u64,
+    roots: [usize; 4],
+    next_root: u8,
 }
 
 impl Default for Recent {
@@ -42,7 +53,7 @@ impl Default for Recent {
 
 impl Recent {
     fn new(mode: Admission) -> Self {
-        Self { mode, used: false, ids: [[0; 2]; 16] }
+        Self { mode, used: false, ids: [[0; 2]; 16], exceptions: 0, roots: [0; 4], next_root: 0 }
     }
 
     // Aligned objects tend to have the same low bits.
@@ -60,10 +71,49 @@ impl Recent {
         id == a || id == b
     }
 
-    /// Only after the two ordinary set insertions for the same base PSO.
+    #[inline]
+    fn exception(id: usize) -> u64 {
+        1u64 << ((id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58)
+    }
+
+    /// A raw variant may put the COM reference directly on the list
+    /// without recording its pointer in the hold set. Mark all non-base
+    /// first notes from bind_selected, including missing interfaces.
+    #[inline]
+    pub(super) fn separate(&mut self, id: usize) {
+        if matches!(self.mode, Admission::Paired | Admission::Combined) {
+            self.exceptions |= Self::exception(id);
+        }
+    }
+
+    /// A duplicate name implies a prior hold-set insertion unless the
+    /// original note could have been separate. Alternative draw paths
+    /// always call keep_unk after noting the pipeline. A collision just
+    /// loses a shortcut for the rest of this host list.
+    #[inline]
+    pub(super) fn paired(&self, id: usize, first_name: bool) -> bool {
+        !first_name && id != 0
+            && matches!(self.mode, Admission::Paired | Admission::Combined)
+            && (self.exceptions == 0 || self.exceptions & Self::exception(id) == 0)
+    }
+
+    #[inline]
+    pub(super) fn has_root(&self, id: usize) -> bool {
+        matches!(self.mode, Admission::Roots | Admission::Combined) && id != 0 && self.roots.contains(&id)
+    }
+
+    #[inline]
+    pub(super) fn recorded_root(&mut self, id: usize) {
+        if matches!(self.mode, Admission::Roots | Admission::Combined) && id != 0 {
+            self.roots[self.next_root as usize] = id;
+            self.next_root = (self.next_root + 1) & 3;
+        }
+    }
+
+    /// Only with both sets populated for this base PSO and host list.
     #[inline]
     pub(super) fn recorded(&mut self, id: usize, first_name: bool) {
-        if self.mode == Admission::Off || (first_name && self.mode == Admission::Repeat) || id == 0 {
+        if self.mode == Admission::Off || (first_name && self.mode != Admission::Eager) || id == 0 {
             return;
         }
         let pair = &mut self.ids[Self::bucket(id)];
@@ -75,6 +125,11 @@ impl Recent {
     /// to the host list leaves both sets and the actual holds intact.
     #[inline]
     pub(super) fn clear(&mut self) {
+        self.exceptions = 0;
+        if matches!(self.mode, Admission::Roots | Admission::Combined) {
+            self.roots = [0; 4];
+            self.next_root = 0;
+        }
         if self.used {
             self.ids.fill([0; 2]);
             self.used = false;
@@ -89,7 +144,10 @@ mod tests {
 
     #[test]
     fn only_explicit_unmodified_independent_trials() {
-        for (raw, expected) in [("eager", Admission::Eager), ("repeat", Admission::Repeat)] {
+        for (raw, expected) in [
+            ("eager", Admission::Eager), ("repeat", Admission::Repeat),
+            ("paired", Admission::Paired), ("roots", Admission::Roots), ("combined", Admission::Combined),
+        ] {
             assert_eq!(select(Some(raw), Some("1"), false), expected);
             for mods in [None, Some("0"), Some("yes")] {
                 assert_eq!(select(Some(raw), mods, false), Admission::Off);
@@ -123,7 +181,10 @@ mod tests {
 
     #[test]
     fn ordinary_reads_and_com_holds_are_unchanged_across_mixed_bindings() {
-        for mode in [Admission::Off, Admission::Eager, Admission::Repeat] {
+        for mode in [
+            Admission::Off, Admission::Eager, Admission::Repeat,
+            Admission::Paired, Admission::Roots, Admission::Combined,
+        ] {
             let mut recent = Recent::new(mode);
             let mut notes = FastSet::default();
             let mut holds = FastSet::default();
@@ -144,7 +205,17 @@ mod tests {
                         (false, false)
                     } else {
                         let first = !root && notes.insert(id);
-                        let new_hold = !raw && holds.insert(id);
+                        if first && !ordinary {
+                            recent.separate(id);
+                        }
+                        let covered = (ordinary && recent.paired(id, first)) || (root && recent.has_root(id));
+                        if covered {
+                            assert!(holds.contains(&id));
+                        }
+                        let new_hold = !raw && !covered && holds.insert(id);
+                        if root && !covered {
+                            recent.recorded_root(id);
+                        }
                         if ordinary {
                             recent.recorded(id, first);
                         }
@@ -167,18 +238,68 @@ mod tests {
     #[test]
     fn real_state_invalidates_on_list_change_and_recording_reset() {
         let mut s = Box::<super::super::State>::default();
-        s.pipeline_holds = Recent::new(Admission::Repeat);
+        s.pipeline_holds = Recent::new(Admission::Combined);
         for list in [1, 2, 1] {
             s.select_kept_list(list);
             assert!(!s.pipeline_holds.contains(0x1234));
+            assert!(!s.pipeline_holds.has_root(0x9876));
+            assert_eq!(s.pipeline_holds.exceptions, 0);
+            s.pipeline_holds.separate(0x5555);
+            s.pipeline_holds.recorded_root(0x9876);
             assert!(s.noted_pipelines.insert(0x1234));
             assert!(s.kept_ptrs.insert(0x1234));
             s.pipeline_holds.recorded(0x1234, false);
             s.select_kept_list(list);
             assert!(s.pipeline_holds.contains(0x1234));
+            assert!(s.pipeline_holds.has_root(0x9876));
+            assert!(!s.pipeline_holds.paired(0x5555, false));
         }
         s.reset(std::ptr::null());
         assert!(!s.pipeline_holds.contains(0x1234));
+        assert!(!s.pipeline_holds.has_root(0x9876));
+        assert_eq!(s.pipeline_holds.exceptions, 0);
         assert!(s.noted_pipelines.is_empty() && s.kept_ptrs.is_empty());
+    }
+
+    #[test]
+    fn separate_notes_can_only_disable_the_paired_lookup() {
+        let mut recent = Recent::new(Admission::Paired);
+        let id = 0x1000;
+        let same = (2..2048).map(|n| n * 4096).find(|&key| Recent::exception(key) == Recent::exception(id)).unwrap();
+        let other = (2..2048).map(|n| n * 4096).find(|&key| Recent::exception(key) != Recent::exception(id)).unwrap();
+        assert!(!recent.paired(id, true) && !recent.paired(0, false));
+        recent.separate(id);
+        assert!(!recent.paired(id, false) && !recent.paired(same, false));
+        assert!(recent.paired(other, false));
+        for key in 1..16384 {
+            recent.separate(key);
+        }
+        assert_eq!(recent.exceptions, u64::MAX);
+        assert!(!recent.paired(other, false));
+        recent.clear();
+        assert_eq!(recent.exceptions, 0);
+        assert!(recent.paired(other, false));
+        assert!(!Recent::new(Admission::Roots).paired(other, false));
+    }
+
+    #[test]
+    fn recent_roots_preserve_high_bits_and_never_imply_a_pipeline_hold() {
+        let mut recent = Recent::new(Admission::Roots);
+        for id in [1usize, 2, 3, 4] {
+            let key = (id << 32) | 64;
+            assert!(!recent.has_root(key));
+            recent.recorded_root(key);
+            assert!(recent.has_root(key));
+            assert!(!recent.contains(key));
+        }
+        assert!(!recent.has_root(0) && !recent.has_root(64));
+        recent.recorded_root(64);
+        assert!(!recent.has_root((1usize << 32) | 64));
+        assert!(recent.has_root((2usize << 32) | 64));
+        recent.clear();
+        assert!(!recent.has_root(64) && recent.next_root == 0);
+        let mut other = Recent::new(Admission::Paired);
+        other.recorded_root(64);
+        assert!(!other.has_root(64));
     }
 }

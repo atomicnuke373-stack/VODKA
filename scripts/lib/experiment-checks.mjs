@@ -140,6 +140,8 @@ const trials = [
         "cold_streams_stay_empty_and_collisions_require_full_identity",
         "ordinary_reads_and_com_holds_are_unchanged_across_mixed_bindings",
         "real_state_invalidates_on_list_change_and_recording_reset",
+        "separate_notes_can_only_disable_the_paired_lookup",
+        "recent_roots_preserve_high_bits_and_never_imply_a_pipeline_hold",
     ]),
 ];
 

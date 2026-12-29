@@ -131,15 +131,20 @@ The driver still receives the same pipeline changes, root bindings and draw comm
 
 Use a Windows build with `compiler-trials`, without `continuation`, `LARP_NO_MODS=1` and no joint trial. Select `LARP_PSO_HOLD_REUSE` before launch.
 
-| Selection | When a pipeline enters the hint table |
+| Selection | Behaviour on one command list |
 | --- | --- |
 | Unset or 0 | Never |
 | `eager` | After both ordinary bookkeeping operations on the first eligible switch |
 | `repeat` | After both operations and a repeated name lookup on the same list |
+| `paired` | Repeat plus avoiding the second set lookup for a known paired name |
+| `roots` | Repeat plus four recent root signature holds |
+| `combined` | Repeat with both changes |
 
-Each of the 16 buckets holds two complete addresses. Low address bits alone give poor distribution for aligned objects. A collision can only miss the shortcut. A list change or full reset clears the hints alongside the two sets. A same-list flush moves the COM references to the host list and preserves membership. Variants, missing COM interfaces and the first-bind guard keep their original handling. The added storage is 32 pointer slots and control state per recording in the trial build. No new heap allocation is required. The setting does not change prepared programs, cache layout or keys.
+A previous name insertion normally also records the hold. A raw variant can instead pin its object on the list directly. First notes of non-base objects and missing interfaces set a bit in a 64-bit exception mask. The mask can only force an ordinary lookup, including on collisions. Every alternate draw path that records a new name must either pair it with a hold or flag the exception. Root signatures use their own four full addresses. They never establish pipeline membership.
 
-Run `cargo test --locked -p larp-gpu --lib --features compiler-trials draw::pipeline_holds::tests`. Repeat ordinary recording and reset coverage with the control and continuation builds. Compare CPU recording time on short lists, all-new pipelines and alternating materials. In a separate trace check identical bind counts, names, order and first-bind waits. The hint can miss on long cycles and costs a probe when active. Never attribute a reduction in bookkeeping to faster driver calls. Compare both modes and remove this factor from the combined run if the full change regresses.
+Each of the 16 buckets holds two complete addresses. Low address bits alone give poor distribution for aligned objects. A collision can only miss the shortcut. A list change or full reset clears the hints alongside the two sets. A same-list flush moves the COM references to the host list and preserves membership. Variants, missing COM interfaces and the first-bind guard keep their original handling. The added storage is 36 pointer slots, a 64-bit mask and control state per recording in the trial build. No new heap allocation is required. The setting does not change prepared programs, cache layout or keys.
+
+Run `cargo test --locked -p larp-gpu --lib --features compiler-trials draw::pipeline_holds::tests`. Repeat ordinary recording and reset coverage with the control and continuation builds. Compare CPU recording time on short lists, all-new pipelines and alternating materials. In a separate trace check identical bind counts, names, order and first-bind waits. The hint can miss on long cycles and costs a probe when active. Never attribute a reduction in bookkeeping to faster driver calls. Compare both admission policies. If the combined trial regresses, test paired and roots separately under the same conditions. Check the cost of the extra comparisons and storage on lists with little reuse before changing the trial.
 
 ## Ray-tracing preparation inputs
 

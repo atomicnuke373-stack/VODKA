@@ -10662,7 +10662,19 @@ impl State {
             self.sent.begin(compute, sent_epochs);
             self.select_kept_list(list_id);
             // Root signatures shared by consecutive PSOs are already held.
-            self.keep_unk(list, root, p.root_unk.as_ref());
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let known_root = p.root_unk.is_some() && self.pipeline_holds.has_root(root);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let known_root = false;
+            if known_root {
+                debug_assert!(self.kept_ptrs.contains(&root));
+            } else {
+                self.keep_unk(list, root, p.root_unk.as_ref());
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                if p.root_unk.is_some() {
+                    self.pipeline_holds.recorded_root(root);
+                }
+            }
         } else {
             self.sent.sync_epochs(compute, sent_epochs, p.write_sensitive_params, p.rtas_params);
         }
@@ -10729,12 +10741,24 @@ impl State {
                 debug_assert!(self.kept_ptrs.contains(&self.host_pipeline));
             } else {
                 let first_name = self.noted_pipelines.insert(self.host_pipeline);
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                if first_name && (!base || p.pso_unk.is_none()) {
+                    self.pipeline_holds.separate(self.host_pipeline);
+                }
                 if first_name {
                     list.used_pipeline(&p.name);
                 }
                 // The title may release the pipeline before it submits the list.
                 if base {
-                    self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    let paired = p.pso_unk.is_some() && self.pipeline_holds.paired(self.host_pipeline, first_name);
+                    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                    let paired = false;
+                    if paired {
+                        debug_assert!(self.kept_ptrs.contains(&self.host_pipeline));
+                    } else {
+                        self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+                    }
                     #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
                     if p.pso_unk.is_some() {
                         self.pipeline_holds.recorded(self.host_pipeline, first_name);

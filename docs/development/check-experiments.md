@@ -20,11 +20,11 @@ The first command only prints the plan and works on other platforms. The second 
 | Diagnostic tools | 11 pipeline tests, 5 PresentMon tests and 5 verification tests |
 | Default | 47 GPU library tests and 8 streaming tests |
 | Continuation | 60 GPU library tests and 8 streaming tests |
-| Combined development build | 86 GPU library tests |
+| Combined development build | 88 GPU library tests |
 | WARP | Four separate exact tests with their completion messages |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 213 Rust test executions including repeated controls, 21 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 215 Rust test executions including repeated controls, 21 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -43,7 +43,7 @@ For the control, leave every switch below unset. For the first combined comparis
 | `LARP_RT_DECODE_REUSE` | `compact` | `spill`, `adaptive`, `direct` |
 | `LARP_RT_INPUT_WRITES` | `span` | `changed`, `word` |
 | `LARP_ROOT_CONSTANT_SCAN` | `both` | `index`, `groups` |
-| `LARP_PSO_HOLD_REUSE` | `repeat` | `eager` on short and long lists |
+| `LARP_PSO_HOLD_REUSE` | `combined` | `paired`, `roots`, `repeat`, `eager` |
 | `LARP_INFLATE_REUSE` | `both` | `entries`, `spares` |
 | `LARP_RESIDENCY_TRACKING` | `combined` | `drain`, `split`, `timeline`, `probe` |
 | `LARP_DETILE_GROUP` | `format` | `tile`, ordinary and grouped copies |
