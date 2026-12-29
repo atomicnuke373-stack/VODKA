@@ -6779,6 +6779,30 @@ impl Drop for Scratch {
     }
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+fn decoder_argument_range(used: u64, size: u64, words: usize) -> Option<(u64, u64)> {
+    if words == 0 || words > 12 * 1024 {
+        return None;
+    }
+    let at = used.checked_next_multiple_of(16)?;
+    let end = at.checked_add((words as u64 * 4).next_multiple_of(16))?;
+    (end <= size).then_some((at, end))
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+#[test]
+fn indirect_arguments_never_cross_a_list_scratch_chunk() {
+    assert_eq!(decoder_argument_range(17, 416, 96), Some((32, 416)));
+    assert_eq!(decoder_argument_range(17, 415, 96), None);
+    assert_eq!(decoder_argument_range(0, 49152, 12 * 1024), Some((0, 49152)));
+    assert_eq!(decoder_argument_range(16, 49152, 12 * 1024), None);
+    assert_eq!(decoder_argument_range(0, 1 << 20, 12 * 1024 + 1), None);
+    assert_eq!(decoder_argument_range(0, 1 << 20, 0), None);
+    for used in [u64::MAX - 15, u64::MAX - 7, u64::MAX] {
+        assert_eq!(decoder_argument_range(used, u64::MAX, 12), None);
+    }
+}
+
 const SCRATCH_CHUNK: u64 = 4 << 20;
 /// A list's first chunk: most
 /// lists put a few constants or a rectangle's corners there, and every
@@ -20929,6 +20953,34 @@ impl HostList {
                 })
             }
         }
+    }
+
+    /// A read-only indirect argument range held by this list. The usual
+    /// trial can use only the current chunk. A failed fit must not advance
+    /// to another chunk or allocate. The separate growth trial uses the
+    /// ordinary scratch allocator and its usual pressure policy.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pub(crate) fn decoder_arguments(&self, words: usize, grow: bool) -> Option<(ID3D12Resource, u64, *mut u8)> {
+        if words == 0 || words > 12 * 1024 {
+            return None;
+        }
+        if grow {
+            let (buffer, offset, _, data) = self.scratch_words(words)?;
+            return Some((buffer.to_owned(), offset, data));
+        }
+        if !self.has_dirty(DIRTY_SCRATCH) {
+            return None;
+        }
+        self.record.session().scratch(|s| {
+            let (chunk, size) = s.chunks.get(s.current)?;
+            let (at, end) = decoder_argument_range(s.used, *size, words)?;
+            if chunk.data == 0 {
+                return None;
+            }
+            let address = chunk.data.checked_add(at as usize)?;
+            s.used = end;
+            Some((chunk.buffer.clone(), at, address as *mut u8))
+        })
     }
 
     /// The bytes of scratch chunks the list holds now (after a reset:

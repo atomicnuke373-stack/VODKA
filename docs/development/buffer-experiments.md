@@ -1,6 +1,6 @@
 # Buffer experiments
 
-See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all eleven development settings.
+See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all twelve development settings.
 
 These are development controls. The normal search stays selected when the variable is absent, unrecognized or the binary uses the continuation feature. Shared resources, bump placement, shader code and graphics settings stay unchanged. Each comparison starts a new process.
 

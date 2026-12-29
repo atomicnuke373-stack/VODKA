@@ -1,6 +1,6 @@
 # Frame experiments
 
-See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all eleven development settings.
+See the [combined Windows checks and hardware comparison](check-experiments.md) for the common control and all twelve development settings.
 
 These switches are for a Windows development build. Leave them unset in controls. Change one factor for diagnosis, then compare the complete group against the same unchanged control. Never use a diagnostic trace as a scored run.
 
@@ -175,3 +175,34 @@ Direct3D 12 permits [partial root constants](https://learn.microsoft.com/en-us/w
 Run `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests` and the existing `position_constants_first_bind_repeats_and_all_change_masks` test. Compare with geometry reuse unset, then repeat with `LARP_RT_DECODE_REUSE=compact`. Check byte identity and CPU recording time separately. An extra scan can be slower when most inputs change. Include a stream of unrelated geometry and inspect command counts in a separate diagnostic run.
 
 For the isolated WARP check, use `cargo test --locked -p larp-gpu --lib --features compiler-trials rt::input_writes::tests::warp_replays_compact_positions_with_partial_inputs -- --ignored --exact --nocapture --test-threads=1`. Require one passed test and `WARP compact positions verified for four input paths`. It binds the position shader on a fresh list for each path. Eleven requests must resolve to eight dispatches with the correct addresses, position bytes and untouched padding. The fixture exercises compact recording directly, independent of the runtime allocation threshold. It cannot measure hardware RT performance.
+
+## Group ray-tracing decoder calls
+
+Measure the CPU cost of issuing the two private decoder passes. [Direct3D 12 indirect execution](https://learn.microsoft.com/en-us/windows/win32/direct3d12/indirect-drawing) can carry the input and output addresses, all constants and a dispatch in one record. The group still executes every required shader dispatch. Each geometry keeps the address chosen by the existing decoder, including hits and compact allocations. Game shaders, ray counts, resolution, shadows and acceleration structure builds stay unchanged.
+
+Use the independent, unmodified native hardware RT build described above. Set `LARP_RT_DECODE_DISPATCH` once before startup.
+
+| Value | When to group |
+| --- | --- |
+| Unset or 0 | Original per-dispatch recording |
+| `indices` | Packed indices only, at least eight actual calls |
+| `positions` | Quantised positions only, at least eight actual calls |
+| `both` | Both decoders, each checked independently |
+| `dense` | Both decoders, at least 32 calls per phase |
+| `grow` | Same threshold as both, but allow the ordinary list scratch allocator to acquire another chunk |
+
+Only phases with up to 1,024 original requests can collect work. The recorded calls use a temporary CPU vector. Request exactly 48 argument bytes for each actual miss after checking all records. In the normal trial a batch must fit in the current list scratch chunk. A failed fit never advances that chunk. Filling it can still make a later allocation grow, so check total memory per list. Track both system memory and local memory. The growth comparison can cost a new 4 MiB chunk and should be measured separately.
+
+The two command signatures use the actual decoder roots. Each record carries the full 64-bit raw SRV, the full UAV, four or five constants and a three-word dispatch. The four-word case ends with one padding word. Indirect execution ends the phase because the API clears the modified roots. Input reuse on later passes begins from fresh state. The argument slice is CPU-written and held until the recording is released. A missing signature, allocation refusal, unsupported list, inconsistent group count or overlapping output keeps the whole phase direct. The direct fallback retains incremental root updates when selected. There is no partial indirect retry after submission.
+
+### Verify dispatch and fallback
+
+Run the combined checks and require `WARP decoder dispatch verified for 32 direct and 32 indirect outputs`. For a focused repeat use the following command.
+
+```powershell
+cargo test --locked --jobs 2 -p larp-gpu --lib --features compiler-trials -- --exact --ignored --no-capture --test-threads=1 rt::decode_dispatch::tests::warp_compares_indirect_geometry_on_direct_and_compute_queues
+```
+
+The software test compares each half of a readback with a CPU reference on direct and compute queues. Inspect all padding and guard bytes. A separate test checks the compact cursor, including the minimum group sizes. The isolated WARP test uses a private upload buffer. Production scratch lifetime, cold costs, real queue pressure and acceleration structures require physical tests.
+
+Confirm successful signatures and actual grouped use for both constant counts in an unscored run. Compare short and long geometry batches, frequent reuse, sparse misses, many distinct meshes and a full scratch chunk. Check direct fallback, duplicate outputs, GPU validation messages, time inside preparation, decoder GPU time and per-list memory. Verify matched geometry, shadows and reflections before attributing any change to performance. A lower count of CPU API calls alone cannot predict frame rate. No translation, shader cache, prepared description or startup database format changes are required.

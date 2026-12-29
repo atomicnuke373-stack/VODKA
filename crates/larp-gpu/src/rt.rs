@@ -97,6 +97,8 @@
 //! instance array).
 
 #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod decode_dispatch;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
 mod input_writes;
 mod prebuild;
 
@@ -170,6 +172,8 @@ struct Ready {
     rt_host: &'static crate::vendor::HostPolicy,
     decode: Pass,
     positions: Pass,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    dispatch: decode_dispatch::Programs,
     /// The empty top level (built and run before anything could bind it),
     /// and its cached GPU virtual address.
     empty: ID3D12Resource,
@@ -371,7 +375,11 @@ fn make_ready() -> Option<Ready> {
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let dispatch = decode_dispatch::Programs::prepare(&host.device, &decode, &positions);
     Some(Ready {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        dispatch,
         prebuild: prebuild::Memo::configured(),
         device,
         rt_host: crate::vendor::policy(),
@@ -6788,6 +6796,8 @@ fn record_jobs(
         if !joint_active && indices.extra.is_none() {
             indices.extra = reuse_mode.cache(base, decoded, cursor.packed);
         }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut index_batch = if joint_active { None } else { ready.dispatch.indices(&jobs) };
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
         }
@@ -6797,6 +6807,12 @@ fn record_jobs(
                 let vertex_count = unsafe { job.geometries[g].Anonymous.Triangles.VertexCount };
                 let constants = index_key(triangles, swap, bias, vertex_count, ib_bytes);
                 let gpu = cursor.output(&mut indices, source, constants, decoded_indices(triangles), |next| {
+                    let groups = triangles.div_ceil(2).div_ceil(64).max(1);
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    if let Some(batch) = &mut index_batch {
+                        batch.push(source, next, constants, groups);
+                        return;
+                    }
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
                         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
@@ -6820,7 +6836,7 @@ fn record_jobs(
                             }
                         }
                         l.list.SetComputeRootUnorderedAccessView(2, next);
-                        l.list.Dispatch(triangles.div_ceil(2).div_ceil(64).max(1), 1, 1);
+                        l.list.Dispatch(groups, 1, 1);
                     }
                 });
                 job.geometries[g].Anonymous.Triangles.IndexBuffer = gpu;
@@ -6830,6 +6846,14 @@ fn record_jobs(
                 job.decode_counts.indices = std::mem::take(&mut indices.counts);
             }
         }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if let Some(batch) = index_batch {
+            // SAFETY: only the index pass has been bound since preparation.
+            // DecodeCursor supplied disjoint outputs in this live buffer.
+            unsafe { batch.finish(l, &mut index_inputs) };
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut position_batch = if joint_active { None } else { ready.dispatch.positions(&jobs) };
         if jobs.iter().any(|j| !j.positions.is_empty()) {
             ready.positions.bind(l);
         }
@@ -6849,6 +6873,14 @@ fn record_jobs(
             for &(g, (source, bias), vertices, stride) in &job.positions {
                 let constants = position_key(vertices, stride, bias);
                 let gpu = cursor.output(&mut positions, source, constants, decoded_positions(vertices), |next| {
+                    let groups = vertices.div_ceil(64).max(1);
+                    #[cfg(feature = "diagnostics")]
+                    C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    if let Some(batch) = &mut position_batch {
+                        batch.push(source, next, constants, groups);
+                        return;
+                    }
                     // SAFETY: an open list, live buffers (the copy is held by the list).
                     unsafe {
                         #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
@@ -6872,10 +6904,8 @@ fn record_jobs(
                             }
                         }
                         l.list.SetComputeRootUnorderedAccessView(2, next);
-                        l.list.Dispatch(vertices.div_ceil(64).max(1), 1, 1);
+                        l.list.Dispatch(groups, 1, 1);
                     }
-                    #[cfg(feature = "diagnostics")]
-                    C[C_POSITION_VERTICES].fetch_add(u64::from(vertices), Ordering::Relaxed);
                 });
                 job.geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = gpu;
             }
@@ -6883,6 +6913,12 @@ fn record_jobs(
             {
                 job.decode_counts.positions = std::mem::take(&mut positions.counts);
             }
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if let Some(batch) = position_batch {
+            // SAFETY: fresh position pass and independent input state. No
+            // subsequent decoder can inherit the cleared indirect bindings.
+            unsafe { batch.finish(l, &mut position_inputs) };
         }
         #[cfg(feature = "compiler-trials")]
         debug_assert_eq!(cursor.at, packed_len.unwrap_or(decoded));
