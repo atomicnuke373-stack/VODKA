@@ -78,7 +78,34 @@ export const recordingNames = Object.freeze([...allNames,
     "RT_GUIDE_EXTRA", "RT_GUIDE_REFUSED",
     "RT_POOL_READY", "RT_POOL_SHORT", "RT_POOL_BYPASS", "RT_POOL_READY_BYTES",
 ]);
-const versions = new Map([["v1", new Set(names)], ["v2", new Set(allNames)], ["v3", new Set(recordingNames)]]);
+const transfers = [
+    ["LARP_HEAP_SCATTER_GROUP",
+        ["HEAP_PAGES", "HEAP_GROUPS", "HEAP_SAVED", "HEAP_INDEXED", "HEAP_SPLIT", "HEAP_BANDS"],
+        ["HEAP_DECLINED"], ["HEAP_CONTROL"]],
+    ["LARP_SNAPSHOT_RANGES", ["SNAP_LOCAL", "SNAP_SPILL"], [], ["SNAP_CHECK", "SNAP_MISMATCH"]],
+    ["LARP_SNAPSHOT_RETURN", ["RETURN_BORROW", "RETURN_VIEW", "RETURN_JOIN", "RETURN_SPILL"],
+        ["RETURN_REBUILD"], ["RETURN_CHECK", "RETURN_MISMATCH"]],
+    ["LARP_SNAPSHOT_SCAN", ["SCAN_SMALL", "SCAN_PARTS"], [], ["SCAN_OWNERS", "SCAN_WAITS", "SCAN_CHECK", "SCAN_MISMATCH"]],
+    ["LARP_SNAPSHOT_MERGE", ["MERGE_LAZY", "MERGE_ALLOC", "MERGE_ACCEPT", "MERGE_STREAM_BYTES"],
+        ["MERGE_DECLINE"], ["MERGE_CHECK"]],
+];
+const transferGroups = [...currentGroups, ...transfers];
+export const transferNames = Object.freeze([...recordingNames,
+    ...transfers.flatMap(([, work, fallback, observations]) => [...work, ...fallback, ...observations]),
+]);
+const mismatches = ["SNAP_MISMATCH", "RETURN_MISMATCH", "SCAN_MISMATCH"];
+// An error can arrive after the last complete sample. Fail closed on
+// a reported comparison failure even if that counter never reached disk.
+const invalidOutput = [
+    "missing snapshot comparison result", "CPU snapshot gap mismatch", "snapshot comparison order mismatch",
+    "snapshot return group mismatch", "snapshot return span mismatch",
+    "snapshot merge budget mismatch", "snapshot merge prefix mismatch",
+    "snapshot merge output mismatch", "snapshot merge store mismatch",
+];
+const versions = new Map([
+    ["v1", new Set(names)], ["v2", new Set(allNames)],
+    ["v3", new Set(recordingNames)], ["v4", new Set(transferNames)],
+]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
 const tag = "VODKA trials";
@@ -154,7 +181,8 @@ function describe(values, fields, extended) {
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === recordingNames ? currentGroups : extended ? expanded : groups;
+    const definitions = fields === transferNames ? transferGroups :
+        fields === recordingNames ? currentGroups : extended ? expanded : groups;
     for (const [key, active, other, checks = []] of definitions) {
         const hit = active.some(name => values[name] > 0n);
         const missed = other.some(name => values[name] > 0n);
@@ -170,7 +198,23 @@ function describe(values, fields, extended) {
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
     if (!extended) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    if (fields === recordingNames) report.recording = recording(values);
+    if (fields === recordingNames || fields === transferNames) report.recording = recording(values);
+    if (fields === transferNames) {
+        // Preserve independently sampled totals. Never subtract allocations
+        // across a sample boundary and present them as saved bytes.
+        report.transfers = {
+            groupsRecorded: counts.HEAP_GROUPS,
+            groupsAvoided: counts.HEAP_SAVED,
+            indexedPages: counts.HEAP_INDEXED,
+            splitPages: counts.HEAP_SPLIT,
+            bandPages: counts.HEAP_BANDS,
+            protectedWaits: counts.SCAN_WAITS,
+            deferredPageRequests: counts.MERGE_LAZY,
+            temporaryPageBytes: String(values.MERGE_ALLOC * 65536n),
+            budgetRefusals: counts.MERGE_DECLINE,
+            streamedBytes: counts.MERGE_STREAM_BYTES,
+        };
+    }
     return report;
 }
 
@@ -221,6 +265,7 @@ export function reader() {
     function line(raw) {
         if (raw.length > maximum || raw.includes("\0")) fail("Invalid diagnostic line.");
         if (raw.includes(dropped)) fail("The logger dropped events. Repeat the diagnostic.");
+        if (invalidOutput.some(message => raw.includes(message))) fail("Snapshot comparison failed.");
         const at = raw.indexOf(tag);
         if (at === -1 && (!raw.includes(target) || summary(raw, phase, samples, version, seen))) return;
         const prefix = raw.slice(0, at);
@@ -248,6 +293,9 @@ export function reader() {
             }
             current[item[1]] = value;
         }
+        if (parts[2] === "v4" && mismatches.some(key => current[key] !== 0n)) {
+            fail("Snapshot comparison failed.");
+        }
         phase = scope;
         version = parts[2];
         seen.clear();
@@ -271,7 +319,8 @@ export function reader() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
             const extended = version !== "v1";
-            const fields = version === "v3" ? recordingNames : extended ? allNames : names;
+            const fields = version === "v4" ? transferNames :
+                version === "v3" ? recordingNames : extended ? allNames : names;
             const delta = samples < 2 ? null :
                 describe(Object.fromEntries(fields.map(name => [name, last[name] - first[name]])), fields, extended);
             return {

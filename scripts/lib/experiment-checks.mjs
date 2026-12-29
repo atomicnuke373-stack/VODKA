@@ -261,6 +261,10 @@ const nodeSuites = [
         "v3 counts observed placement, hints and capacity without inferring timing",
         "v3 never mixes incomplete samples with older writers",
         "v3 notices planning and refusal before the first completed command",
+        "v4 separates recorded work from original pages and checks",
+        "v4 never credits a refusal or an overlap wait as a faster path",
+        "any snapshot mismatch invalidates the entire input even after its last sample",
+        "v4 validates every unsigned total and preserves older formats separately",
         "published Rust field names and the reader agree",
     ]],
     ["experiment-checks", [
@@ -821,7 +825,10 @@ export function plan() {
         suite("Comparison pool diagnostics", gpu, "compiler-trials,diagnostics", scanChecks),
         suite("Heap group control", gpu, "continuation", heapBase),
         suite("Heap group scheduling", gpu, "compiler-trials", heapChecks),
-        suite("Heap group diagnostics", gpu, "compiler-trials,diagnostics", heapChecks),
+        suite("Heap group diagnostics", gpu, "compiler-trials,diagnostics", [
+            ...heapChecks,
+            "host::heap_groups::tests::counters_distinguish_tables_packed_constants_and_one_width",
+        ]),
         suite("Heap upload readback", gpu, "compiler-trials", [heapReadback], heapMarker),
         suite("Heap upload diagnostic readback", gpu, "compiler-trials,diagnostics", [heapReadback], heapMarker),
         suite("Merge runs control", gpu, "continuation", mergeBase),

@@ -46,6 +46,10 @@ impl Mode {
 
     pub(super) fn page(self) -> Vec<u8> {
         if matches!(self, Mode::Lazy | Mode::Combined | Mode::Check) {
+            #[cfg(feature = "diagnostics")]
+            if self != Mode::Check {
+                crate::trial_counts::MERGE_LAZY.add(1);
+            }
             Vec::new()
         } else {
             vec![0; PAGE]
@@ -57,6 +61,10 @@ pub(super) fn slice(buffer: &mut Vec<u8>, n: usize) -> &mut [u8] {
     debug_assert!(n <= PAGE);
     if buffer.is_empty() {
         buffer.resize(PAGE, 0);
+        #[cfg(feature = "diagnostics")]
+        if mode() != Mode::Check {
+            crate::trial_counts::MERGE_ALLOC.add(1);
+        }
     }
     &mut buffer[..n]
 }
@@ -90,8 +98,17 @@ pub(super) fn within(
     });
     if mode == Mode::Check {
         let expected = reference(now, was);
-        assert_eq!(accepted, expected.len() <= limit);
-        assert!(runs == expected[..expected.len().min(limit)]);
+        assert_eq!(accepted, expected.len() <= limit, "snapshot merge budget mismatch");
+        assert!(runs == expected[..expected.len().min(limit)], "snapshot merge prefix mismatch");
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::MERGE_CHECK.add(1);
+    } else {
+        #[cfg(feature = "diagnostics")]
+        if accepted {
+            crate::trial_counts::MERGE_ACCEPT.add(1);
+        } else {
+            crate::trial_counts::MERGE_DECLINE.add(1);
+        }
     }
     accepted.then_some(runs)
 }
@@ -127,8 +144,13 @@ pub(super) fn stream(
         true
     });
     if let Some((expected, writes)) = checked {
-        assert!(title == expected.as_slice());
-        assert!(runs[before..] == writes[..]);
+        assert!(title == expected.as_slice(), "snapshot merge output mismatch");
+        assert!(runs[before..] == writes[..], "snapshot merge store mismatch");
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::MERGE_CHECK.add(1);
+    } else {
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::MERGE_STREAM_BYTES.add(now.len().min(was.len()) as u64);
     }
 }
 

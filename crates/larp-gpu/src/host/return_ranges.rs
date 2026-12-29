@@ -74,17 +74,28 @@ pub(super) fn groups<'a, T>(
 ) -> Cow<'a, [Group<T>]> {
     if let Some(existing) = existing {
         if matches!(mode, Mode::Borrow | Mode::Combined | Mode::Stream) {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::RETURN_BORROW.add(existing.len() as u64);
             return Cow::Borrowed(existing);
         }
         if mode == Mode::Check {
             let reference = original();
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::RETURN_CHECK.add(1);
             if !same(existing, &reference) {
+                #[cfg(feature = "diagnostics")]
+                crate::trial_counts::RETURN_MISMATCH.add(1);
                 tracing::error!("snapshot return group mismatch");
             }
             return Cow::Owned(reference);
         }
     }
-    Cow::Owned(original())
+    let rebuilt = original();
+    #[cfg(feature = "diagnostics")]
+    if matches!(mode, Mode::Borrow | Mode::Combined | Mode::Stream) {
+        crate::trial_counts::RETURN_REBUILD.add(rebuilt.len() as u64);
+    }
+    Cow::Owned(rebuilt)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -219,10 +230,23 @@ pub(super) fn plan(input: &[Span], path: Path, mode: Mode) -> Option<Plan<'_>> {
                 out
             }
         };
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::RETURN_CHECK.add(1);
         if candidate.as_slice() != reference.as_slice() || prepare(input, path, false).as_slice() != reference.as_slice() {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::RETURN_MISMATCH.add(1);
             tracing::error!("snapshot return span mismatch on {path:?}");
         }
         return None;
+    }
+    #[cfg(feature = "diagnostics")]
+    if !input.is_empty() {
+        use crate::trial_counts as c;
+        match &candidate {
+            Plan::Borrowed(_) => c::RETURN_VIEW.add(1),
+            Plan::Local(list) if list.spilled() => c::RETURN_SPILL.add(1),
+            Plan::Local(_) => c::RETURN_JOIN.add(1),
+        }
     }
     Some(candidate)
 }

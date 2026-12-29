@@ -147,13 +147,24 @@ pub(super) fn plan(
     match mode {
         Mode::Original => Plan::Control(snapshot_parts(pending, range, inside)),
         Mode::Inline | Mode::Bounds => {
-            Plan::Local(compact(pending, range, inside, mode == Mode::Bounds))
+            let local = compact(pending, range, inside, mode == Mode::Bounds);
+            #[cfg(feature = "diagnostics")]
+            if local.spilled() {
+                crate::trial_counts::SNAP_SPILL.add(1);
+            } else {
+                crate::trial_counts::SNAP_LOCAL.add(1);
+            }
+            Plan::Local(local)
         }
         Mode::Check => {
             let ordinary = snapshot_parts(pending, range, inside);
             let local = compact(pending, range, inside, true);
             let expected = ordinary.iter().copied().filter(|&(a, b)| a < b);
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::SNAP_CHECK.add(1);
             if !expected.eq(local.iter().copied()) {
+                #[cfg(feature = "diagnostics")]
+                crate::trial_counts::SNAP_MISMATCH.add(1);
                 tracing::error!("CPU snapshot gap mismatch, original ranges retained");
             }
             Plan::Control(ordinary)

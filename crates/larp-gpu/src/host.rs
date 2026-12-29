@@ -12187,6 +12187,8 @@ impl SubmitCopies {
         }
         let mut last = 0;
         let mut ranges = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::SCAN_OWNERS.add(self.scan_owners.len() as u64);
         for (owner, shadow) in self.scan_owners.drain() {
             let writes = &self.gpu_writes[&owner];
             ranges.clear();
@@ -12199,6 +12201,8 @@ impl SubmitCopies {
         // subsequent writes out while we pick and wait for this point.
         if last > finished() {
             sendprep::blocked();
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::SCAN_WAITS.add(1);
             relay_wait(WHY_READ, |_| finished() >= last);
             self.snapshot(&line());
         }
@@ -14895,6 +14899,8 @@ impl Host {
                                 // entry order within one page of this source can vary.
                                 std::ptr::copy_nonoverlapping(page.as_ptr(), data.cast::<ScatterEntry>().add(entry), page.len());
                                 dispatch.record(&list);
+                                #[cfg(feature = "diagnostics")]
+                                dispatch.counted(scatter.grouping);
                                 entry += page.len();
                             });
                             debug_assert_eq!(entry, end);
@@ -14908,6 +14914,8 @@ impl Host {
                             let constants = [base + dispatched, base + count];
                             list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                             list.Dispatch(chunk, 1, 1);
+                            #[cfg(all(feature = "diagnostics", feature = "compiler-trials", not(feature = "continuation")))]
+                            crate::trial_counts::HEAP_CONTROL.add(1);
                             dispatched += chunk;
                         }
                         entry = end;

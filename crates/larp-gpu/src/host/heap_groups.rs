@@ -175,6 +175,8 @@ pub(super) fn build<T, E>(
             tracing::info!(?mode, "heap scatter group trial ready");
             return Ok((shader, mode));
         }
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::HEAP_DECLINED.add(1);
         tracing::warn!("heap scatter group trial unavailable, using original shader");
     }
     make(HEAP_SCATTER_HLSL, Mode::Original.root_words()).map(|shader| (shader, Mode::Original))
@@ -188,6 +190,35 @@ pub(super) struct Dispatch {
 }
 
 impl Dispatch {
+    // Recording counters never imply GPU completion. The reference
+    // schedule launches one group per entry, so compute the difference
+    // on the page itself, before independently sampled totals can skew.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn counted(&self, mode: Mode) {
+        use crate::trial_counts as c;
+        let (entries, groups, path) = self.observation(mode);
+        c::HEAP_PAGES.add(1);
+        c::HEAP_GROUPS.add(groups);
+        c::HEAP_SAVED.add(entries - groups);
+        if let Some(slot) = path {
+            slot.add(1);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn observation(&self, mode: Mode) -> (u64, u64, Option<&'static crate::trial_counts::Counter>) {
+        use crate::trial_counts as c;
+        let n = self.constants[1] & 65535;
+        let code = self.constants[1] >> 16;
+        let path = match mode {
+            Mode::Split if code > 0 && code < n => Some(&c::HEAP_SPLIT),
+            Mode::Bands if code == MIXED => Some(&c::HEAP_BANDS),
+            Mode::Mixed | Mode::Bucket | Mode::Fill if code == MIXED => Some(&c::HEAP_INDEXED),
+            _ => None,
+        };
+        (u64::from(n), u64::from(self.groups), path)
+    }
+
     /// # Safety
     /// The matching pipeline, root signature and three buffer views are
     /// bound. The page has been uploaded at this dispatch's table offset.
@@ -589,6 +620,35 @@ mod tests {
         for mode in [Mode::Fill, Mode::Bands] {
             let made = build(mode, |_, words| Ok::<_, ()>(words));
             assert_eq!(made, Ok((mode.root_words(), mode)));
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn counters_distinguish_tables_packed_constants_and_one_width() {
+        use crate::trial_counts as c;
+        for (mode, slot) in [
+            (Mode::Bucket, &c::HEAP_INDEXED), (Mode::Fill, &c::HEAP_INDEXED),
+            (Mode::Split, &c::HEAP_SPLIT), (Mode::Bands, &c::HEAP_BANDS),
+        ] {
+            let mut entries: Vec<_> = (0..128).map(|i| entry(i, if i % 2 == 0 { 4096 } else { 3 })).collect();
+            let mut n = 0;
+            pages(&mut entries, 97, mode, |job, _| {
+                let (count, groups, recorded) = job.observation(mode);
+                assert_eq!((count, groups), (128, 68));
+                assert!(std::ptr::eq(recorded.unwrap(), slot));
+                n += 1;
+            });
+            // A uniform split with seven entries in the first run shares
+            // bits with the mixed sentinel but has no table lookup.
+            let mut tiny: Vec<_> = (0..7).map(|i| entry(i, 3)).collect();
+            pages(&mut tiny, 1, mode, |job, _| {
+                let (count, groups, recorded) = job.observation(mode);
+                assert_eq!((count, groups), (7, 1));
+                assert!(recorded.is_none());
+                n += 1;
+            });
+            assert_eq!(n, 2);
         }
     }
 

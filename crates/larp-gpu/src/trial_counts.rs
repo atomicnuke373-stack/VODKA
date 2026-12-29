@@ -70,6 +70,13 @@ counters! {
     RT_GUIDE_READ, RT_GUIDE_WRITE, RT_GUIDE_MISS, RT_GUIDE_UNUSED,
     RT_GUIDE_EXTRA, RT_GUIDE_REFUSED,
     RT_POOL_READY, RT_POOL_SHORT, RT_POOL_BYPASS, RT_POOL_READY_BYTES,
+    HEAP_CONTROL, HEAP_DECLINED, HEAP_PAGES, HEAP_GROUPS, HEAP_SAVED,
+    HEAP_INDEXED, HEAP_SPLIT, HEAP_BANDS,
+    SNAP_LOCAL, SNAP_SPILL, SNAP_CHECK, SNAP_MISMATCH,
+    RETURN_BORROW, RETURN_REBUILD, RETURN_VIEW, RETURN_JOIN, RETURN_SPILL,
+    RETURN_CHECK, RETURN_MISMATCH,
+    SCAN_SMALL, SCAN_PARTS, SCAN_OWNERS, SCAN_WAITS, SCAN_CHECK, SCAN_MISMATCH,
+    MERGE_LAZY, MERGE_ALLOC, MERGE_ACCEPT, MERGE_DECLINE, MERGE_STREAM_BYTES, MERGE_CHECK,
 }
 
 #[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
@@ -121,7 +128,7 @@ pub(crate) fn split(parts: u32, grouped: bool) {
 }
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v3 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v4 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -167,7 +174,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v3 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v4 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -182,7 +189,7 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v3 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v4 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
     }
@@ -236,7 +243,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 86);
+        assert_eq!(names.len(), 117);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }

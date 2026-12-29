@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -312,16 +312,122 @@ test("v3 notices planning and refusal before the first completed command", () =>
     assert.deepEqual(partial.observed, []);
 });
 
+function transfer(n, values = {}, phase = "play") {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v4 phase=" + phase + " sample=" + n + " ";
+    return prefix + transferNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\n";
+}
+
+const invalidCounts = ["SNAP_MISMATCH", "RETURN_MISMATCH", "SCAN_MISMATCH"];
+
+test("v4 separates recorded work from original pages and checks", () => {
+    const heap = "LARP_HEAP_SCATTER_GROUP";
+    const first = { HEAP_CONTROL: 8, SNAP_CHECK: 1, RETURN_CHECK: 2, SCAN_OWNERS: 17, MERGE_CHECK: 3 };
+    const base = read(transfer(1, first), 1);
+    assert.equal(base.format, "vodka-trials-v4");
+    assert.equal(base.scored, false);
+    assert.equal(base.hardwareVerified, false);
+    assert.deepEqual(base.cumulative.work, []);
+    assert.deepEqual(base.cumulative.fallback, []);
+    assert.deepEqual(base.cumulative.observed, [heap, "LARP_SNAPSHOT_RANGES",
+        "LARP_SNAPSHOT_RETURN", "LARP_SNAPSHOT_SCAN", "LARP_SNAPSHOT_MERGE"]);
+    const counts = {
+        ...first, HEAP_PAGES: 2, HEAP_GROUPS: 86, HEAP_SAVED: 42, HEAP_INDEXED: 1, HEAP_SPLIT: 1,
+        SNAP_LOCAL: 8, RETURN_JOIN: 4, RETURN_VIEW: 1, SCAN_PARTS: 13, SCAN_WAITS: 1,
+        MERGE_LAZY: 5, MERGE_ALLOC: 3, MERGE_ACCEPT: 2, MERGE_STREAM_BYTES: 1122,
+        MERGE_DECLINE: 3, RETURN_REBUILD: 1,
+    };
+    const report = read(transfer(1, first) + transfer(2, counts), 23).afterFirstSample;
+    assert.deepEqual(report.work, base.cumulative.observed);
+    assert.deepEqual(report.fallback, ["LARP_SNAPSHOT_RETURN", "LARP_SNAPSHOT_MERGE"]);
+    assert.deepEqual(report.observed, []);
+    assert.deepEqual(report.transfers, {
+        groupsRecorded: "86", groupsAvoided: "42", indexedPages: "1", splitPages: "1", bandPages: "0",
+        protectedWaits: "1", deferredPageRequests: "5", temporaryPageBytes: "196608",
+        budgetRefusals: "3", streamedBytes: "1122",
+    });
+    assert.deepEqual(report.recording, read(memory(1)).cumulative.recording);
+    assert.equal(Object.hasOwn(read(memory(1)).cumulative, "transfers"), false);
+});
+
+test("v4 never credits a refusal or an overlap wait as a faster path", () => {
+    const cases = [
+        ["HEAP_DECLINED", "LARP_HEAP_SCATTER_GROUP"],
+        ["RETURN_REBUILD", "LARP_SNAPSHOT_RETURN"],
+        ["MERGE_DECLINE", "LARP_SNAPSHOT_MERGE"],
+    ];
+    for (const [counter, key] of cases) {
+        const totals = read(transfer(1, { [counter]: 3 })).cumulative;
+        assert.deepEqual(totals.fallback, [key]);
+        assert.deepEqual(totals.work, []);
+        assert.deepEqual(totals.observed, []);
+        assert.equal(totals.unseen.includes(key), false);
+    }
+    for (const key of ["SCAN_WAITS", "SCAN_OWNERS", "SCAN_CHECK"]) {
+        const totals = read(transfer(1, { [key]: 1 })).cumulative;
+        assert.deepEqual(totals.observed, ["LARP_SNAPSHOT_SCAN"]);
+        assert.deepEqual(totals.work, []);
+    }
+    // The request and allocation can straddle the sample. Report each
+    // directly, without inventing a negative saved-byte total.
+    const result = read(transfer(1, { MERGE_LAZY: 1 }) +
+        transfer(2, { MERGE_LAZY: 1, MERGE_ALLOC: 1 })).afterFirstSample;
+    assert.equal(result.transfers.deferredPageRequests, "0");
+    assert.equal(result.transfers.temporaryPageBytes, "65536");
+});
+
+test("any snapshot mismatch invalidates the entire input even after its last sample", () => {
+    for (const counter of invalidCounts) {
+        assert.throws(() => read(transfer(1, { [counter]: 1 })), TrialError);
+        assert.throws(() => read(transfer(1) + transfer(2, { [counter]: 1 })), TrialError);
+    }
+    for (const message of [
+        "missing snapshot comparison result", "CPU snapshot gap mismatch", "snapshot return group mismatch", "snapshot return span mismatch",
+        "snapshot comparison order mismatch", "snapshot merge budget mismatch", "snapshot merge prefix mismatch",
+        "snapshot merge output mismatch", "snapshot merge store mismatch",
+    ]) {
+        for (const first of [sample, next, memory, transfer]) {
+            const error = "ERROR comparison: " + message + " private placeholder\r\n";
+            assert.throws(() => read(first(1) + error, 1), x => x instanceof TrialError &&
+                x.message === "Snapshot comparison failed.");
+            assert.throws(() => read(error + first(1)), TrialError);
+        }
+    }
+});
+
+test("v4 validates every unsigned total and preserves older formats separately", () => {
+    for (const legacy of [sample, next, memory]) {
+        assert.throws(() => read(legacy(1) + transfer(2)), TrialError);
+        assert.throws(() => read(transfer(1) + legacy(2)), TrialError);
+    }
+    const max = (1n << 64n) - 1n;
+    const fields = Object.fromEntries(transferNames.map(name => [name, invalidCounts.includes(name) ? 0 : max]));
+    const all = read(transfer(1, fields)).cumulative;
+    assert.equal(all.transfers.temporaryPageBytes, String(max * 65536n));
+    assert.equal(all.transfers.streamedBytes, String(max));
+    assert.equal(all.transfers.groupsAvoided, String(max));
+    assert.equal(all.work.length, 20);
+    assert.deepEqual(all.unseen, []);
+    const log = transfer(1);
+    for (const name of transferNames) {
+        const field = " " + name + "=0";
+        assert.throws(() => read(log.replace(field, "")), TrialError);
+        assert.throws(() => read(log.replace(field, field + field)), TrialError);
+        assert.throws(() => read(transfer(1, { [name]: max + 1n })), TrialError);
+        assert.throws(() => read(transfer(1, { [name]: 1 }) + transfer(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual(keys.sort(), [...recordingNames].sort());
-    assert.ok(src.includes('"VODKA trials v3 phase={phase} sample={sample}"'));
+    assert.deepEqual(keys.sort(), [...transferNames].sort());
+    assert.ok(src.includes('"VODKA trials v4 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v3 phase=play sample=1 ";
-    const log = prefix + keys.map((k, i) => k + "=" + i).join(" ") + "\n";
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v4 phase=play sample=1 ";
+    const value = (key, i) => invalidCounts.includes(key) ? 0 : i;
+    const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
-    for (const [i, name] of keys.entries()) assert.equal(report[name], String(i));
+    for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));
 });

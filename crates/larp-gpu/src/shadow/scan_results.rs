@@ -51,6 +51,10 @@ struct Batch {
 
 fn expand(out: &mut Vec<(usize, usize)>, part: ScanPart, mut bits: u32) {
     let (_, _, start, from, to, _, _) = part;
+    #[cfg(feature = "diagnostics")]
+    if bits == MISSING {
+        crate::trial_counts::SCAN_MISMATCH.add(1);
+    }
     assert_ne!(bits, MISSING, "missing snapshot comparison result");
     if bits == 0 {
         return;
@@ -90,7 +94,10 @@ pub(super) fn ordered<const CHECK: bool>(
 ) -> Vec<Vec<(usize, usize)>> {
     if !CHECK && groups.len() < 2 {
         let mut out = vec![Vec::new(); count];
-        for part in groups.pop().unwrap_or_default() {
+        let parts = groups.pop().unwrap_or_default();
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::SCAN_SMALL.add(parts.len() as u64);
+        for part in parts {
             visit_differences(part, |_, at, n| out[part.5].push((at, n)));
         }
         return out;
@@ -137,11 +144,17 @@ pub(super) fn ordered<const CHECK: bool>(
     if let Some(reference) = reference {
         let found = std::mem::take(&mut *reference.lock().unwrap_or_else(|e| e.into_inner()));
         let reference = found_in_order(found, count);
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::SCAN_CHECK.add(1);
         if candidate != reference {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::SCAN_MISMATCH.add(1);
             tracing::error!("snapshot comparison order mismatch");
         }
         return reference;
     }
+    #[cfg(feature = "diagnostics")]
+    crate::trial_counts::SCAN_PARTS.add(total as u64);
     candidate
 }
 
