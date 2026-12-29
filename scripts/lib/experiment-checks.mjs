@@ -732,6 +732,17 @@ const peerReads = [
     ]),
 ];
 
+// The packaged replacement test belongs to release verification. The
+// source invariants and trial serializer checks need no staged package.
+function cacheCompatibility() {
+    const expected = ["disk_formats", "translation_inputs", "pipeline_keys", "trial_root_inputs", "replacement_inputs"];
+    return {
+        title: "Shader cache source compatibility", tool: "cargo", kind: "rust", expected, marker: "",
+        args: ["test", ...cargo, "-p", "larp-gpu", "--test", "v072_cache_compat", ...features("continuation"),
+            "--", "--exact", "--format", "pretty", "--test-threads=1", ...expected],
+    };
+}
+
 const layoutControl = names("pipeline::host::tests", [
     "root_key_distinguishes_table_descriptor_counts",
     "serialize_mesh_and_shared_sys_srv_root_signature",
@@ -751,7 +762,7 @@ const layoutTrial = [
     ]),
 ];
 const layoutWarp = "pipeline::host::root_lookup::tests::warp_interleaves_exact_and_conflicting_publications_before_creation";
-const layoutMarker = "WARP root layouts verified five publications and five warm hits";
+const layoutMarker = "WARP root layouts verified five publications, five warm hits, five stock matches and 1024 key checks";
 
 const textureInfoControl = names("texheap::tests", [
     "every_field_of_a_description_is_in_its_key",
@@ -1486,6 +1497,7 @@ export function plan() {
         suite("Compaction control", gpu, "continuation", compactControl),
         suite("Compaction lookup", gpu, "compiler-trials", compactTrial),
         suite("Compaction diagnostics", gpu, "compiler-trials,diagnostics", compactTrial),
+        cacheCompatibility(),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

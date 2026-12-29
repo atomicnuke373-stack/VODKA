@@ -48,6 +48,7 @@ The first command only prints the plan and works on other platforms. The second 
 | Placed buffer search | Five continuation controls and eleven tests in each trial build |
 | Shared decompression | Eleven tests in each of the ordinary, continuation and diagnostic builds |
 | Root signature lookup | Two continuation controls, eleven tests and a WARP check in each trial build |
+| Shader cache inputs | Five source checks in the compatibility integration test |
 | Texture metadata | One continuation key check, eight tests and a WARP check in each trial build |
 | Texture budget queries | Five tests and a WARP check in each trial build |
 | Compaction ranks | Thirteen controls and twenty tests in each trial build |
@@ -62,7 +63,7 @@ The first command only prints the plan and works on other platforms. The second 
 | WARP | Twenty-four separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot, repair replay, build target and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1776 Rust test executions including repeated controls, 114 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1781 Rust test executions including repeated controls, 114 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -381,3 +382,9 @@ Compare `complete-control` and `complete-combined` before trying `complete-combi
 In v22, `compactLookup.indexed` counts bucket lookups, including misses. `repeated` counts answers reused for consecutive equal heap IDs. `linear` includes short snapshots and the unchanged control. `checked` counts accelerated answers compared with the original. The reader rejects any nonzero `mismatch`.
 
 Compare `probes` with `original` for the number of heap IDs visited in the search and the equivalent ordered scan. Neither counts construction, hashing, checks of the previous ID, or diagnostic verification. Totals can straddle a sample. The counts cannot predict time saved or bytes freed. Require a pressured scene with indexed or repeated lookups between samples before drawing conclusions. Keep compaction mode, pressure inputs and texture quality fixed.
+
+### Guarding shader cache inputs
+
+The compatibility test checks source identity in addition to the exact unit test selections. The v0.7.2 root and pipeline pins still apply. Only the exact two-line, compiler-only local binding immediately before the existing root call is excluded from the release source comparison. A missing, duplicated or moved binding fails that check. A separate test compares the trial mappings, serialized descriptor, error path and bytes consumed by the device with the ordinary implementation. The WARP check compares 1024 keys across four modes and requires five lookups through the original function to find the same stored objects.
+
+The separate staged-package test still needs the built replacements and release DXC. A passing source check cannot establish driver acceptance, package identity, preparation time or warm restart behavior.

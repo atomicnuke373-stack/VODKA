@@ -2,7 +2,11 @@
 //! The shared cache owns all resident keys and COM references. A second
 //! read can observe another worker's completed entry after serialization.
 
-use super::{RootKey, RootParamKey, StaticSamplerKey};
+use super::{CachedRoot, ROOT_CACHE, RootKey, RootParamKey, StaticSamplerKey, tracing};
+use std::sync::Arc;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D::ID3DBlob;
+use windows::Win32::Graphics::Direct3D12::*;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -215,14 +219,177 @@ impl Watch<'_> {
     }
 }
 
+// Keep the release key construction and serializer in host.rs untouched.
+// The compatibility test compares both mappings and the complete description,
+// error paths and bytes consumed by CreateRootSignature before accepting a trial.
+fn root_key(
+    device: usize,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    scratch: Option<Scratch>,
+) -> RootKey {
+    let params = params
+        .iter()
+        .map(|p| {
+            // SAFETY: union arm matches `p.ParameterType`; single-range tables
+            // point to live `D3D12_DESCRIPTOR_RANGE1` owned by our caller.
+            unsafe {
+                match p.ParameterType {
+                    D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                        let c = p.Anonymous.Constants;
+                        RootParamKey::Constants {
+                            reg: c.ShaderRegister,
+                            space: c.RegisterSpace,
+                            count: c.Num32BitValues,
+                            vis: p.ShaderVisibility.0,
+                        }
+                    }
+                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                        let t = p.Anonymous.DescriptorTable;
+                        let r = *t.pDescriptorRanges;
+                        RootParamKey::Table1 {
+                            range_type: r.RangeType.0,
+                            reg: r.BaseShaderRegister,
+                            space: r.RegisterSpace,
+                            count: r.NumDescriptors,
+                            flags: r.Flags.0,
+                            vis: p.ShaderVisibility.0,
+                        }
+                    }
+                    kind => {
+                        let d = p.Anonymous.Descriptor;
+                        RootParamKey::Descriptor {
+                            kind: kind.0,
+                            reg: d.ShaderRegister,
+                            space: d.RegisterSpace,
+                            flags: d.Flags.0,
+                            vis: p.ShaderVisibility.0,
+                        }
+                    }
+                }
+            }
+        });
+    let samplers = samplers
+        .iter()
+        .map(|s| StaticSamplerKey {
+            filter: s.Filter.0,
+            address: [s.AddressU.0, s.AddressV.0, s.AddressW.0],
+            mip_lod_bias: s.MipLODBias.to_bits(),
+            max_anisotropy: s.MaxAnisotropy,
+            comparison: s.ComparisonFunc.0,
+            border: s.BorderColor.0,
+            min_lod: s.MinLOD.to_bits(),
+            max_lod: s.MaxLOD.to_bits(),
+            reg: s.ShaderRegister,
+            space: s.RegisterSpace,
+            vis: s.ShaderVisibility.0,
+        });
+    if let Some(scratch) = scratch {
+        return scratch.build(device, flags.0, params, samplers);
+    }
+    RootKey { device, flags: flags.0, params: params.collect(), samplers: samplers.collect() }
+}
+
+pub(super) fn signature(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    let mode = mode();
+    if mode == Mode::Off && !cfg!(feature = "diagnostics") {
+        return super::root_signature(device, params, samplers, flags);
+    }
+    root_signature_for(
+        device, params, samplers, flags,
+        mode,
+        #[cfg(test)]
+        |_| {},
+    )
+}
+
+fn root_signature_for(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    flags: D3D12_ROOT_SIGNATURE_FLAGS,
+    mode: Mode,
+    #[cfg(test)]
+    stage: impl Fn(Step),
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    let key = root_key(
+        device.as_raw() as usize, params, samplers, flags,
+        mode.take(),
+    );
+    #[cfg(feature = "diagnostics")]
+    crate::trial_counts::LAYOUT_BUFFERS.add(u64::from(!params.is_empty()) + u64::from(!samplers.is_empty()));
+    let copy = |cached: &CachedRoot| (cached.0.clone(), cached.1.clone());
+    let shared = ROOT_CACHE.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(pair) = shared.as_ref().and_then(|map| map.get(&key)).map(copy) {
+        drop(shared);
+        mode.hit(key);
+        return Ok(pair);
+    }
+    let publication = mode.watch(&STAMPS, &key);
+    drop(shared);
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: samplers.len() as u32,
+                pStaticSamplers: samplers.as_ptr(),
+                Flags: flags,
+            },
+        },
+    };
+    // SAFETY: the description points at live arrays; the blob is read in
+    // full before it is released.
+    let (root, bytes) = unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        let mut error: Option<ID3DBlob> = None;
+        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+            if let Some(error) = error {
+                let text = std::slice::from_raw_parts(
+                    error.GetBufferPointer().cast::<u8>(),
+                    error.GetBufferSize(),
+                );
+                tracing::warn!("host root signature: not serialized: {}", String::from_utf8_lossy(text));
+            }
+            return Err(e);
+        }
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        // A matching worker may have published while we serialized.
+        // A failed serialization or missing blob must still fail.
+        #[cfg(test)]
+        stage(Step::Serialized);
+        if let Some(pair) = publication.late(&ROOT_CACHE, &key, copy) {
+            mode.hit(key);
+            return Ok(pair);
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::LAYOUT_CREATE.add(1);
+        #[cfg(test)]
+        stage(Step::Create);
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        (device.CreateRootSignature(0, bytes)?, Arc::<[u8]>::from(bytes))
+    };
+    let key = mode.resident(key);
+    let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    let entry = cache.get_or_insert_with(HashMap::new).entry(key).or_insert_with(|| CachedRoot(root, bytes));
+    publication.published();
+    Ok((entry.0.clone(), entry.1.clone()))
+}
+
 #[cfg(test)]
 pub(super) enum Step { Serialized, Create }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::{root_key, root_signature_for};
-    use windows::Win32::Graphics::Direct3D12::*;
 
     fn constants(width: u32) -> D3D12_ROOT_PARAMETER1 {
         D3D12_ROOT_PARAMETER1 {
@@ -422,12 +589,58 @@ mod tests {
     #[test]
     #[ignore = "requires the Windows software adapter"]
     fn warp_interleaves_exact_and_conflicting_publications_before_creation() {
-        use std::sync::Arc;
         use std::cell::RefCell;
 
         clear();
         let device = crate::device_test::warp().expect("WARP device required");
         let flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+        // Key-only checks, no driver call for these fabricated descriptions.
+        // Compare every parameter arm and non-empty sampler vectors against
+        // the unmodified release function on an actual device identity.
+        for n in 0..256u32 {
+            let range = D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1 + n,
+                BaseShaderRegister: n % 23,
+                RegisterSpace: n % 5,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+                OffsetInDescriptorsFromTableStart: 0,
+            };
+            let table = D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1, pDescriptorRanges: &range,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let descriptor = D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: n % 11, RegisterSpace: n % 3,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+            };
+            let params = [table, descriptor, constants(n % 23 + 1)];
+            let s = D3D12_STATIC_SAMPLER_DESC {
+                MipLODBias: f32::from_bits(n << 24), MinLOD: -(n as f32), MaxLOD: n as f32,
+                ShaderRegister: n % 7, RegisterSpace: n % 3, MaxAnisotropy: n % 16 + 1,
+                ..Default::default()
+            };
+            let samplers = [s, D3D12_STATIC_SAMPLER_DESC { ShaderRegister: n + 10, ..s }];
+            let selected_flags = if n & 1 == 0 { flags } else { D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT };
+            let expected = super::super::root_key(&device, &params, &samplers, selected_flags);
+            for mode in [Mode::Off, Mode::Scratch, Mode::Probe, Mode::Combined] {
+                let actual = root_key(device.as_raw() as usize, &params, &samplers, selected_flags, mode.take());
+                assert!(expected == actual);
+                mode.hit(actual);
+            }
+        }
+        clear();
         // Run the second request synchronously at the exact point a
         // concurrent publisher could have completed. It exercises both
         // serializer calls and avoids races in the expected call counts.
@@ -459,8 +672,14 @@ mod tests {
                 panic!("a warm layout reached serialization");
             }).unwrap();
             assert!(again.0 == first.0 && Arc::ptr_eq(&again.1, &first.1));
+            let stock = super::super::root_signature(&device, &[constants(outer)], &[], flags).unwrap();
+            assert!(stock.0 == first.0 && Arc::ptr_eq(&stock.1, &first.1));
+            let inputs = [constants(outer)];
+            let expected = super::super::root_key(&device, &inputs, &[], flags);
+            let observed = root_key(device.as_raw() as usize, &inputs, &[], flags, mode.take());
+            assert!(expected == observed);
         }
         clear();
-        eprintln!("WARP root layouts verified five publications and five warm hits");
+        eprintln!("WARP root layouts verified five publications, five warm hits, five stock matches and 1024 key checks");
     }
 }

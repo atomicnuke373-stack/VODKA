@@ -154,6 +154,52 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
         .trim_end_matches('\r')
 }
 
+/// Only the compiler trial binds another implementation at the call site.
+/// Require its exact gate and target immediately before the original call.
+/// No other declaration, statement or argument is excluded from the pin.
+fn release_build(section: &str) -> String {
+    const HOOK: &str = concat!(
+        "        #[cfg(all(feature = \"compiler-trials\", not(feature = \"continuation\")))]\n",
+        "        let root_signature = root_lookup::signature;\n",
+    );
+    const CALL: &str = "        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {";
+    let source = section.replace("\r\n", "\n");
+    assert_eq!(source.matches(HOOK).count(), 1);
+    let (before, after) = source.split_once(HOOK).unwrap();
+    assert!(after.starts_with(CALL));
+    format!("{before}{after}")
+}
+
+#[test]
+fn trial_root_inputs() {
+    let trial = include_str!("../src/pipeline/host/root_lookup.rs").replace("\r\n", "\n");
+    let host = HOST.replace("\r\n", "\n");
+    let ordinary = section(&host, "fn root_key(", "/// The size of a root signature");
+    let accelerated = section(&trial, "fn root_key(", "pub(super) fn signature(");
+    // The allocation strategy differs after mapping. Keep all inputs and
+    // field encodings, including static sampler float bits, identical.
+    for start in ["let params = params", "let samplers = samplers"] {
+        assert_eq!(
+            section(ordinary, start, "\n        })"),
+            section(accelerated, start, "\n        })"),
+            "root mapping changed at {start}",
+        );
+    }
+    let normal = section(&host, "fn root_signature(", "\n#[cfg(test)]");
+    let checked = section(&trial, "fn root_signature_for(", "\n#[cfg(test)]\npub(super) enum Step");
+    for (start, end) in [
+        ("let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {", "let blob = blob.ok_or_else(windows::core::Error::empty)?;"),
+        ("let bytes =\n", "\n    };"),
+        ("let mut cache = ROOT_CACHE.write()", "\n    let entry = "),
+    ] {
+        assert_eq!(section(normal, start, end), section(checked, start, end), "root construction changed at {start}");
+    }
+    for body in [checked, normal] {
+        assert_eq!(body.matches("device.CreateRootSignature(0, bytes)?").count(), 1);
+        assert!(body.contains("entry(key).or_insert_with(|| CachedRoot(root, bytes))"));
+    }
+}
+
 #[test]
 fn pipeline_keys() {
     // 16x anisotropic filtering (`LARP_ANISO_16`, on by default) moved three of
@@ -198,7 +244,7 @@ fn pipeline_keys() {
         [
             section(HOST, "const RECTANGLES:", "pub(crate) struct Stage"),
             section(HOST, "pub(crate) fn table_srv_range_flags(", "\n}"),
-            section(HOST, "fn build(", "let make = |desc:"),
+            &release_build(section(HOST, "fn build(", "let make = |desc:")),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
         "37ea12c865c11c3535d3e68d55b3ded42f715a1019eb735f65eace25d4f304be",
