@@ -5508,6 +5508,35 @@ private:
 #endif // _D3D12MA_MEMORY_BLOCK
 
 #ifndef _D3D12MA_NORMAL_BLOCK
+#ifdef LARP_TEXTURE_INFO_TRIALS
+// VODKA trial. One exact failed-size bit per 64 KiB step, owned by
+// the block itself under its vector's write lock. Never a heap address.
+struct LarpTextureMisses
+{
+    UINT64 bits = 0;
+
+    static UINT64 Key(UINT64 size, UINT64 alignment, ALLOCATION_FLAGS flags,
+        bool fixedSize, UINT64 minAlignment, UINT32 algorithm) noexcept
+    {
+        constexpr UINT64 unit = 65536;
+        if (!fixedSize || algorithm != 0 || minAlignment > unit || alignment != unit ||
+            size == 0 || size > 64 * unit || size % unit != 0) return 0;
+        const UINT32 best = ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+        if (UINT32(flags) != best && UINT32(flags) != (best | UINT32(ALLOCATION_FLAG_NEVER_ALLOCATE)))
+            return 0;
+        return UINT64{1} << (size / unit - 1);
+    }
+
+    // A change invalidates every fragmentation result, including after
+    // an ineligible allocation. Only total free bytes can preclude a
+    // larger size without a search. Avoid a shift by the word width.
+    void Reset(UINT64 bytes) noexcept
+    {
+        const UINT64 units = bytes / 65536;
+        bits = units >= 64 ? 0 : UINT64_MAX << units;
+    }
+};
+#endif
 /*
 Represents a single block of device memory (heap) with all the data about its
 regions (aka suballocations, Allocation), assigned and free.
@@ -5517,6 +5546,9 @@ class NormalBlock : public MemoryBlock
 {
 public:
     BlockMetadata* m_pMetadata;
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    LarpTextureMisses m_LarpMisses;
+#endif
 
     NormalBlock(
         AllocatorPimpl* allocator,
@@ -6193,7 +6225,9 @@ struct PoolListItemTraits
 struct LarpBudgetReads
 {
     bool totals = false, pages = false, track = false;
-    enum Field : UINT32 { TotalFast, TotalFull, TotalDue, PageFast, PageFull, PageDue, Count };
+    bool masks = false, capacity = false, audit = false;
+    enum Field : UINT32 { TotalFast, TotalFull, TotalDue, PageFast, PageFull, PageDue,
+        MaskRequests, MaskVisits, MaskSkip, MaskAudit, MaskMismatch, Count };
     std::atomic<UINT64> counts[Count];
 
     LarpBudgetReads() noexcept
@@ -6204,6 +6238,15 @@ struct LarpBudgetReads
     void Note(Field field) noexcept
     {
         if (track) counts[field].fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void Search(size_t visits, size_t predicted, bool mismatch) noexcept
+    {
+        if (!track) return;
+        Note(MaskRequests);
+        if (visits) counts[MaskVisits].fetch_add(visits, std::memory_order_relaxed);
+        if (predicted) counts[audit ? MaskAudit : MaskSkip].fetch_add(predicted, std::memory_order_relaxed);
+        if (mismatch) Note(MaskMismatch);
     }
 
     static bool Unused(bool fixedSize, ALLOCATION_FLAGS flags) noexcept
@@ -8793,6 +8836,11 @@ void BlockVector::Free(Allocation* hAllocation)
         NormalBlock* pBlock = hAllocation->m_Placed.block;
 
         pBlock->m_pMetadata->Free(hAllocation->GetAllocHandle());
+#ifdef LARP_TEXTURE_INFO_TRIALS
+        if (m_hAllocator->m_LarpReads.masks)
+            pBlock->m_LarpMisses.Reset(m_hAllocator->m_LarpReads.capacity ?
+                pBlock->m_pMetadata->GetSumFreeSize() : UINT64_MAX);
+#endif
         D3D12MA_HEAVY_ASSERT(pBlock->Validate());
 
         const size_t blockCount = m_Blocks.size();
@@ -9020,11 +9068,26 @@ HRESULT BlockVector::AllocatePage(
 
     // 1. Search existing allocations
     {
+#ifdef LARP_TEXTURE_INFO_TRIALS
+        auto& mode = m_hAllocator->m_LarpReads;
+        const UINT64 bit = mode.masks && m_Pool && !allocDesc.pPrivateData ?
+            LarpTextureMisses::Key(size, alignment, allocDesc.Flags, m_ExplicitBlockSize,
+                m_MinAllocationAlignment, m_Algorithm) : 0;
+        size_t predicted = 0;
+#endif
         // Forward order in m_Blocks - prefer blocks with smallest amount of free space.
         for (size_t blockIndex = 0; blockIndex < m_Blocks.size(); ++blockIndex)
         {
             NormalBlock* const pCurrBlock = m_Blocks[blockIndex];
             D3D12MA_ASSERT(pCurrBlock);
+#ifdef LARP_TEXTURE_INFO_TRIALS
+            const bool known = bit && (pCurrBlock->m_LarpMisses.bits & bit);
+            if (known)
+            {
+                ++predicted;
+                if (!mode.audit) continue;
+            }
+#endif
             HRESULT hr = AllocateFromBlock(
                 pCurrBlock,
                 size,
@@ -9035,9 +9098,21 @@ HRESULT BlockVector::AllocatePage(
                 pAllocation);
             if (SUCCEEDED(hr))
             {
+#ifdef LARP_TEXTURE_INFO_TRIALS
+                // Audit always takes the original result, even on disagreement.
+                if (bit) mode.Search(blockIndex + 1, predicted, known);
+#endif
                 return hr;
             }
+#ifdef LARP_TEXTURE_INFO_TRIALS
+            // AllocateFromBlock only returns E_OUTOFMEMORY here when
+            // CreateAllocationRequest found no range. Growth happens below.
+            if (bit && hr == E_OUTOFMEMORY) pCurrBlock->m_LarpMisses.bits |= bit;
+#endif
         }
+#ifdef LARP_TEXTURE_INFO_TRIALS
+        if (bit) mode.Search(m_Blocks.size(), predicted, false);
+#endif
     }
 
     // 2. Try to create new block.
@@ -9158,6 +9233,11 @@ HRESULT BlockVector::CommitAllocationRequest(
 
     *pAllocation = m_hAllocator->GetAllocationObjectAllocator().Allocate(m_hAllocator, size, alignment);
     pBlock->m_pMetadata->Alloc(allocRequest, size, *pAllocation);
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    if (m_hAllocator->m_LarpReads.masks)
+        pBlock->m_LarpMisses.Reset(m_hAllocator->m_LarpReads.capacity ?
+            pBlock->m_pMetadata->GetSumFreeSize() : UINT64_MAX);
+#endif
 
     (*pAllocation)->InitPlaced(allocRequest.allocHandle, pBlock);
     (*pAllocation)->SetPrivateData(pPrivateData);
@@ -10585,13 +10665,16 @@ void Allocator::GetBudget(Budget* pLocalBudget, Budget* pNonLocalBudget)
 }
 
 #ifdef LARP_TEXTURE_INFO_TRIALS
-void Allocator::LarpConfigureReads(bool totals, bool pages, bool track)
+void Allocator::LarpConfigureReads(bool totals, bool pages, bool track, bool masks, bool capacity, bool audit)
 {
     D3D12MA_DEBUG_GLOBAL_MUTEX_LOCK
     auto& mode = m_Pimpl->m_LarpReads;
     mode.totals = totals;
     mode.pages = pages;
     mode.track = track;
+    mode.masks = masks;
+    mode.capacity = masks && capacity;
+    mode.audit = masks && audit;
 }
 
 void Allocator::LarpLocalTotals(Statistics& stats)
@@ -10608,7 +10691,7 @@ void Allocator::LarpLocalTotals(Statistics& stats)
 UINT32 Allocator::LarpReadCounts(UINT64* out, UINT32 length) const
 {
     const auto& mode = m_Pimpl->m_LarpReads;
-    if (!mode.track || !out || length != LarpBudgetReads::Count) return 0;
+    if (!mode.track || !out || (length != LarpBudgetReads::MaskRequests && length != LarpBudgetReads::Count)) return 0;
     for (UINT32 i = 0; i < length; ++i)
         out[i] = mode.counts[i].load(std::memory_order_relaxed);
     return length;
@@ -10682,6 +10765,56 @@ static bool LarpCheckReads(UINT32 which)
         data.RemoveBlock(local, 4ULL << 20);
         return mode.TryLocal(data, live) && live.BlockBytes == 0 && live.AllocationBytes == 0 &&
                !mode.SkipPage(data, true, ALLOCATION_FLAG_NONE);
+    }
+    if (which == 5)
+    {
+        const auto best = ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+        const ALLOCATION_FLAGS retry = best | ALLOCATION_FLAG_NEVER_ALLOCATE;
+        constexpr UINT64 unit = 65536;
+        for (UINT64 i = 1; i <= 64; ++i)
+        {
+            const UINT64 bit = UINT64{1} << (i - 1);
+            if (LarpTextureMisses::Key(i * unit, unit, best, true, 1, 0) != bit ||
+                LarpTextureMisses::Key(i * unit, unit, retry, true, unit, 0) != bit) return false;
+        }
+        return !LarpTextureMisses::Key(0, unit, best, true, 1, 0) &&
+            !LarpTextureMisses::Key(65 * unit, unit, best, true, 1, 0) &&
+            !LarpTextureMisses::Key(unit + 1, unit, best, true, 1, 0) &&
+            !LarpTextureMisses::Key(unit, 4096, best, true, 1, 0) &&
+            !LarpTextureMisses::Key(unit, unit, ALLOCATION_FLAG_NONE, true, 1, 0) &&
+            !LarpTextureMisses::Key(unit, unit, best, false, 1, 0) &&
+            !LarpTextureMisses::Key(unit, unit, best, true, 2 * unit, 0) &&
+            !LarpTextureMisses::Key(unit, unit, best, true, 1, POOL_FLAG_ALGORITHM_LINEAR);
+    }
+    if (which == 6)
+    {
+        LarpTextureMisses missed;
+        if (missed.bits) return false;
+        for (UINT64 units = 0; units <= 65; ++units)
+        {
+            missed.bits = UINT64_MAX;
+            missed.Reset(units * 65536 + 65535);
+            for (UINT64 i = 1; i <= 64; ++i)
+                if (bool(missed.bits & (UINT64{1} << (i - 1))) != (i > units)) return false;
+        }
+        missed.Reset(0);
+        if (missed.bits != UINT64_MAX) return false;
+        missed.Reset(UINT64_MAX);
+        return !missed.bits;
+    }
+    if (which == 7)
+    {
+        mode.track = false;
+        mode.Search(12, 6, false);
+        mode.track = true;
+        mode.Search(9, 7, false);
+        mode.audit = true;
+        mode.Search(5, 2, true);
+        return mode.counts[LarpBudgetReads::MaskRequests].load() == 2 &&
+            mode.counts[LarpBudgetReads::MaskVisits].load() == 14 &&
+            mode.counts[LarpBudgetReads::MaskSkip].load() == 7 &&
+            mode.counts[LarpBudgetReads::MaskAudit].load() == 2 &&
+            mode.counts[LarpBudgetReads::MaskMismatch].load() == 1;
     }
     if (which == 4)
     {

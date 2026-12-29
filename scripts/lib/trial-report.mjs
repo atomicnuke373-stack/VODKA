@@ -271,6 +271,12 @@ const bindingGroups = loanGroups.map(def => def[0] !== "LARP_PSO_HOLD_REUSE" ? d
 ]);
 export const bindingNames = Object.freeze([...loanNames,
     "PH_DUAL", "PH_FRESH", "PH_UPGRADE", "PH_ROOT", "PH_DIRECT", "PH_MISMATCH"]);
+const maskGroups = bindingGroups.map(def => def[0] !== "LARP_TEXTURE_BUDGET_READS" ? def : [
+    def[0], [...def[1], "TM_SKIP"], def[2],
+    [...(def[3] ?? []), "TM_REQUESTS", "TM_VISITS", "TM_AUDIT", "TM_MISMATCH"],
+]);
+export const maskNames = Object.freeze([...bindingNames,
+    "TM_REQUESTS", "TM_VISITS", "TM_SKIP", "TM_AUDIT", "TM_MISMATCH"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -318,6 +324,7 @@ const versions = new Map([
     schema(27, recoveryNames, recoveryGroups),
     schema(28, loanNames, loanGroups),
     schema(29, bindingNames, bindingGroups),
+    schema(30, maskNames, maskGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -680,6 +687,12 @@ function describe(values, { revision, fields, definitions }) {
             roots: counts.PH_ROOT, direct: counts.PH_DIRECT, mismatch: counts.PH_MISMATCH,
         };
     }
+    if (revision >= 30) {
+        report.textureSearch = {
+            requests: counts.TM_REQUESTS, visits: counts.TM_VISITS, skipped: counts.TM_SKIP,
+            audited: counts.TM_AUDIT, mismatch: counts.TM_MISMATCH,
+        };
+    }
     return report;
 }
 
@@ -780,6 +793,9 @@ export function reader() {
         }
         if (valid.has("ZLIB_FAILED") && current.ZLIB_FAILED !== 0n) {
             fail("Late peer destination write failed.");
+        }
+        if (valid.has("TM_MISMATCH") && current.TM_MISMATCH !== 0n) {
+            fail("Texture search comparison failed.");
         }
         if (valid.has("PH_MISMATCH") && current.PH_MISMATCH !== 0n) {
             fail("Pipeline ownership comparison failed.");

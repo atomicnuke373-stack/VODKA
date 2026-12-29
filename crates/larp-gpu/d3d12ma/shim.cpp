@@ -115,11 +115,22 @@ static const size_t INFO_KEPT = 16384;
 
 #ifdef LARP_TEXTURE_INFO_TRIALS
 #include "texture_info.h"
+#include <memory>
 #include <chrono>
 #include <thread>
 static constexpr UINT32 LARP_BUDGET_TOTALS = 32;
 static constexpr UINT32 LARP_BUDGET_PAGES = 64;
 static constexpr UINT32 LARP_BUDGET_TRACK = 128;
+static constexpr UINT32 LARP_MASK = 256;
+static constexpr UINT32 LARP_MASK_CAPACITY = 512;
+static constexpr UINT32 LARP_MASK_AUDIT = 1024;
+
+static void configure_reads(D3D12MA::Allocator* allocator, UINT32 flags) {
+    allocator->LarpConfigureReads((flags & LARP_BUDGET_TOTALS) != 0,
+        (flags & LARP_BUDGET_PAGES) != 0, (flags & LARP_BUDGET_TRACK) != 0,
+        (flags & LARP_MASK) != 0, (flags & LARP_MASK_CAPACITY) != 0,
+        (flags & LARP_MASK_AUDIT) != 0);
+}
 #endif
 
 struct Heaps {
@@ -293,11 +304,8 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
 #ifdef LARP_TEXTURE_INFO_TRIALS
     if (SUCCEEDED(hr)) {
-        const bool totals = (flags & LARP_BUDGET_TOTALS) != 0;
-        const bool pages = (flags & LARP_BUDGET_PAGES) != 0;
-        const bool track = (flags & LARP_BUDGET_TRACK) != 0;
-        made->localTotals = totals || track;
-        made->allocator->LarpConfigureReads(totals, pages, track);
+        made->localTotals = (flags & (LARP_BUDGET_TOTALS | LARP_BUDGET_TRACK)) != 0;
+        configure_reads(made->allocator, flags);
     }
 #endif
     for (int i = 0; SUCCEEDED(hr) && i < 5; ++i) {
@@ -860,6 +868,63 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
 #ifdef LARP_TEXTURE_INFO_TRIALS
 extern "C" UINT32 larp_texture_budget_counts(Heaps* heaps, UINT64* out, UINT32 length) noexcept {
     return heaps ? heaps->allocator->LarpReadCounts(out, length) : 0;
+}
+
+// Exercise the same fixed-size texture pool with one preallocated heap
+// and no GPU commands. A miss may not hide a later coalesced range.
+extern "C" UINT32 larp_texture_mask_replay(ID3D12Device* device, IDXGIAdapter* adapter,
+        UINT32 flags, UINT64* out, UINT32 length) noexcept {
+    if (!device || !adapter || !out || length != 11) return 0;
+    try {
+        struct Release {
+            void operator()(D3D12MA::Allocator* p) const { p->Release(); }
+            void operator()(D3D12MA::Pool* p) const { p->Release(); }
+            void operator()(D3D12MA::Allocation* p) const { p->Release(); }
+        };
+        D3D12MA::ALLOCATOR_DESC setup = {};
+        setup.pDevice = device;
+        setup.pAdapter = adapter;
+        D3D12MA::Allocator* created = nullptr;
+        if (FAILED(D3D12MA::CreateAllocator(&setup, &created)) || !created) return 0;
+        std::unique_ptr<D3D12MA::Allocator, Release> owner(created);
+        configure_reads(created, flags | LARP_BUDGET_TRACK);
+        D3D12MA::POOL_DESC desc = {};
+        desc.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
+        desc.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        desc.HeapFlags = holds(false) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+        constexpr UINT64 mb = 1ULL << 20;
+        desc.BlockSize = 8 * mb;
+        desc.MinBlockCount = desc.MaxBlockCount = 1;
+        D3D12MA::Pool* pool = nullptr;
+        if (FAILED(created->CreatePool(&desc, &pool)) || !pool) return 0;
+        std::unique_ptr<D3D12MA::Pool, Release> live(pool);
+        std::unique_ptr<D3D12MA::Allocation, Release> held[9];
+        auto take = [&](unsigned slot, UINT64 bytes, bool fits) {
+            D3D12MA::ALLOCATION_DESC request = {};
+            request.CustomPool = pool;
+            request.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
+                            D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+            D3D12_RESOURCE_ALLOCATION_INFO info = {};
+            info.SizeInBytes = bytes;
+            info.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            D3D12MA::Allocation* next = nullptr;
+            const HRESULT hr = created->AllocateMemory(&request, &info, &next);
+            held[slot].reset(next);
+            if (!fits) return hr == E_OUTOFMEMORY && !next;
+            return hr == S_OK && next && next->GetHeap() && next->GetSize() == bytes;
+        };
+        for (unsigned i = 0; i < 8; ++i)
+            if (!take(i, mb, true) || held[i]->GetOffset() != i * mb) return 0;
+        if (!take(8, mb, false) || !take(8, mb, false)) return 0;
+        for (unsigned i = 0; i < 8; i += 2) held[i].reset();
+        if (!take(8, 2 * mb, false) || !take(8, 2 * mb, false)) return 0;
+        held[1].reset();
+        if (!take(8, 2 * mb, true) || held[8]->GetOffset() > mb ||
+            held[8]->GetHeap() != held[3]->GetHeap()) return 0;
+        return created->LarpReadCounts(out, length);
+    } catch (...) {
+        return 0;
+    }
 }
 
 // The isolated WARP fixture never submits work. Finish releasing all

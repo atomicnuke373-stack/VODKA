@@ -43,7 +43,7 @@ const settings = new Map([
     ["LARP_INFLATE_PEERS", ["recover", "ready", "fresh", "standard"]],
     ["LARP_ROOT_LOOKUP", ["combined", "scratch", "probe"]],
     ["LARP_TEXTURE_INFO_REUSE", ["combined", "local", "rolling"]],
-    ["LARP_TEXTURE_BUDGET_READS", ["combined", "totals", "pages"]],
+    ["LARP_TEXTURE_BUDGET_READS", ["masked", "combined", "exact", "audit", "totals", "pages"]],
     ["LARP_COMPACT_LOOKUP", ["combined", "buckets", "recent"]],
     ["LARP_MIP_FOOTPRINTS", ["combined", "exact", "layers"]],
     ["LARP_MIP_RECORDS", ["combined", "compact", "reuse", "scan", "bands"]],
@@ -220,6 +220,9 @@ function observations(plan, report) {
     result.compactLookupWork = {
         indexed: active("CR_INDEXED"), repeated: active("CR_REPEATED"), checked: active("CR_CHECKED"),
     };
+    result.textureSearchWork = {
+        requested: active("TM_REQUESTS"), skipped: active("TM_SKIP"), audited: active("TM_AUDIT"),
+    };
     result.budgetReadWork = {
         totals: active("TB_TOTAL_FAST"), totalsDue: active("TB_TOTAL_DUE"),
         pages: active("TB_PAGE_FAST"), pagesDue: active("TB_PAGE_DUE"),
@@ -267,8 +270,8 @@ function observations(plan, report) {
 
 export function trialCoverage(name, report) {
     const plan = trialPlan(name);
-    if (report?.format !== "vodka-trials-v29" || report.phase !== "play") {
-        throw new PlanError("Use a v29 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    if (report?.format !== "vodka-trials-v30" || report.phase !== "play") {
+        throw new PlanError("Use a v30 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
     }
     // Accept only a report from the strict parser. Never score these runs
     // or infer that a requested setting was applied by a launcher.

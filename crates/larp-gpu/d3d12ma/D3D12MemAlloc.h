@@ -1495,7 +1495,7 @@ public:
 
 #ifdef LARP_TEXTURE_INFO_TRIALS
     // VODKA independent texture trials. Configure before publishing the allocator.
-    void LarpConfigureReads(bool totals, bool pages, bool track);
+    void LarpConfigureReads(bool totals, bool pages, bool track, bool masks, bool capacity, bool audit);
     void LarpLocalTotals(Statistics& stats);
     UINT32 LarpReadCounts(UINT64* out, UINT32 length) const;
 #endif

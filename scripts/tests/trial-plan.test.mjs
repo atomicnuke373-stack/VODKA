@@ -2,13 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
-import { bindingNames, reader } from "../lib/trial-report.mjs";
+import { maskNames, reader } from "../lib/trial-report.mjs";
 
 function report(...samples) {
     const r = reader();
     samples.forEach((values, i) => {
-        const fields = bindingNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
-        r.feed("INFO larp_gpu::trial_counts: VODKA trials v29 phase=play sample=" + (i + 1) + " " + fields + "\n");
+        const fields = maskNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v30 phase=play sample=" + (i + 1) + " " + fields + "\n");
     });
     return r.finish();
 }
@@ -49,7 +49,7 @@ test("scatter has a matched parent and cannot appear in the ordinary copy group"
         assert.equal(arm.timing.set.LARP_INFLATE_PEERS, complete ? (name === "complete-combined" ? "recover" : "standard") : undefined);
         assert.equal(arm.timing.set.LARP_ROOT_LOOKUP, name === "complete-combined" ? "combined" : undefined);
         assert.equal(arm.timing.set.LARP_TEXTURE_INFO_REUSE, name === "complete-combined" ? "combined" : undefined);
-        assert.equal(arm.timing.set.LARP_TEXTURE_BUDGET_READS, name === "complete-combined" ? "combined" : undefined);
+        assert.equal(arm.timing.set.LARP_TEXTURE_BUDGET_READS, name === "complete-combined" ? "masked" : undefined);
         assert.equal(arm.timing.set.LARP_COMPACT_LOOKUP, name === "complete-combined" ? "combined" : undefined);
         assert.equal(arm.timing.set.LARP_MIP_FOOTPRINTS, name === "complete-combined" ? "combined" : undefined);
         assert.equal(arm.timing.set.LARP_MIP_RECORDS, name === "complete-combined" ? "combined" : undefined);
@@ -88,7 +88,7 @@ test("one-factor changes preserve every other setting including parent features"
             }
         }
     }
-    assert.equal(tried, 662);
+    assert.equal(tried, 665);
 });
 
 test("the plan matches the documented initial settings and alternatives", () => {
@@ -230,7 +230,7 @@ test("complete comparisons preserve cache identity and separate work from reques
 
 test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
     const r = report({});
-    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v28" }]) {
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v29" }]) {
         assert.throws(() => trialCoverage("control", value), PlanError);
     }
     delete r.cumulative.counts.TRI_TILES;
@@ -342,8 +342,8 @@ test("texture metadata work depends on local hits or replacements", () => {
 test("budget coverage keeps full and pending reads out of shortcut counts", () => {
     const key = "LARP_TEXTURE_BUDGET_READS";
     const arm = trialPlan("complete-combined");
-    assert.equal(arm.timing.set[key], "combined");
-    assert.deepEqual(arm.choices[key], ["omit", "totals", "pages"]);
+    assert.equal(arm.timing.set[key], "masked");
+    assert.deepEqual(arm.choices[key], ["omit", "combined", "exact", "audit", "totals", "pages"]);
     assert.equal(trialPlan("complete-control").diagnostics.set[key], undefined);
     assert.ok(trialPlan("direct-scatter-combined").timing.unset.includes(key));
     const first = { TB_TOTAL_FULL: 9, TB_PAGE_FULL: 12 };
@@ -527,4 +527,24 @@ test("the fused comparison keeps the two-set control and identifies actual paire
     assert.ok(x.afterFirstSample.familyWork.includes(key));
     const d = trialCoverage("complete-combined", report({ PH_ROOT: 1, PH_DIRECT: 1 })).cumulative;
     assert.equal(d.pipelineRecordWork.paired, false);
+});
+
+test("heap search coverage distinguishes checked misses from work avoided", () => {
+    const key = "LARP_TEXTURE_BUDGET_READS";
+    const checked = "complete-combined/" + key + "/audit";
+    for (const mode of ["combined", "exact", "audit"]) {
+        const arm = trialPlan("complete-combined/" + key + "/" + mode);
+        assert.equal(arm.timing.set[key], mode);
+        assert.equal(arm.matched, "complete-combined");
+    }
+    const a = trialCoverage(checked, report({ TM_REQUESTS: 4, TM_VISITS: 9, TM_AUDIT: 5 }));
+    assert.deepEqual(a.cumulative.textureSearchWork, { requested: true, skipped: false, audited: true });
+    assert.equal(a.scored, false);
+    const first = { TM_REQUESTS: 3, TM_VISITS: 7, TM_SKIP: 4 };
+    const b = trialCoverage("complete-combined", report(first, {
+        ...first, TM_REQUESTS: 8, TM_VISITS: 16, TM_SKIP: 6,
+    }));
+    assert.deepEqual(b.afterFirstSample.textureSearchWork, { requested: true, skipped: true, audited: false });
+    assert.ok(b.afterFirstSample.familyWork.includes(key));
+    assert.throws(() => trialPlan("complete-combined/" + key + "/masked"), PlanError);
 });

@@ -369,6 +369,8 @@ const nodeSuites = [
         "v28 rejects failed writes and refuses mixed or damaged samples",
         "v29 distinguishes two bits first seen together from a direct hold or upgrade",
         "v29 rejects failed writes and refuses mixed or damaged samples",
+        "v30 separates proposed heap misses from actual search skips",
+        "v30 rejects failed comparisons and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -393,6 +395,7 @@ const nodeSuites = [
         "the recovery arm preserves a ready comparison and requires a successful destination",
         "the worker comparison preserves local reuse and distinguishes transfers from checks",
         "the fused comparison keeps the two-set control and identifies actual paired work",
+        "heap search coverage distinguishes checked misses from work avoided",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -834,6 +837,14 @@ const budgetReadTrial = names("texheap::budget_reads::tests", [
         "local_totals_follow_live_block_and_allocation_counts_only",
         "ordinary_reads_and_untracked_pages_leave_counters_alone",
 ]);
+const maskTrial = names("texheap::budget_reads::tests", [
+        "masked_search_requires_the_existing_native_guards",
+        "exact_misses_exclude_other_alignments_strategies_and_size_classes",
+        "every_change_forgets_fragmentation_and_bounds_a_full_word",
+        "mask_audits_and_actual_skips_are_distinct",
+]);
+const maskWarp = "texheap::budget_reads::tests::warp_reopens_a_fragmented_heap_after_a_cached_miss";
+const maskMarker = "WARP verified fragmented texture heap reuse in four search modes";
 const budgetReadWarp = "texheap::budget_reads::tests::warp_checks_each_placement_and_release_against_full_budget_counts";
 const budgetReadMarker = "WARP texture budget verified 384 placements and 384 returns across four modes";
 
@@ -1703,6 +1714,10 @@ export function plan() {
             "only_independent_unmodified_explicit_traces_have_a_clock",
             "native_ticks_are_nondecreasing_and_stamps_are_inactive_without_a_start",
         ])),
+        suite("Texture search", gpu, "compiler-trials", maskTrial),
+        suite("Texture search diagnostics", gpu, "compiler-trials,diagnostics", maskTrial),
+        suite("Texture search WARP", gpu, "compiler-trials", [maskWarp], maskMarker),
+        suite("Texture search WARP diagnostics", gpu, "compiler-trials,diagnostics", [maskWarp], maskMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

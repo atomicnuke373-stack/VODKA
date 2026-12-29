@@ -1012,6 +1012,24 @@ Select `LARP_TEXTURE_BUDGET_READS=totals`, `pages` or `combined`. Use a native W
 
 The WARP check runs four modes in separate test allocators. After each placement and release it compares the two consumed counts with a full budget query. Run the separate hardware checks with memory pressure and with ample space. Review [the counters](check-experiments.md#reading-the-texture-budget-checks) and long frames around stream bursts, together with texture quality, peak card memory and allocation failures. A reduced count of full queries does not establish that a frame finished sooner.
 
+### Skipping impossible texture placements
+
+The independent compiler trial extends the bundled AMD D3D12 Memory Allocator. The work stays under the block vector's existing write lock. The ordinary build keeps its original search. No new library or runtime is required.
+
+| `LARP_TEXTURE_BUDGET_READS` | Work performed in addition to `combined` |
+| --- | --- |
+| `audit` | Predict a miss, run the original search and keep its result. Reject the diagnostic if any predicted miss succeeds. |
+| `exact` | Remember each exact size that failed in a given unchanged block. |
+| `masked` | Also mark sizes above the block's current free byte total as impossible. |
+
+Use the normal hardware ray tracing, no-mod and independent-run guards above. Run `audit` with diagnostics first. The comparison needs both fragmentation and a return to a previously tried heap. If no predictions were checked, the test is inconclusive. Compare `combined`, `exact` and `masked` with equal work after this check. Leave the mode unset in the original control.
+
+Each block owns one 64-bit value. A bit can cover only a single multiple of 64 KiB up to and including 4 MiB with 64 KiB alignment. Only the fixed-size custom TLSF pool's minimum-memory strategy qualifies. The no-growth bit can differ because growth happens after the scan. Every block allocation or return clears remembered fragmentation, including changes from other request types. The optional capacity check sets only bits above the current total free bytes. The code never infers that a larger request must fail merely because a smaller search failed. Reordering moves the block and its record together. New blocks start clear.
+
+The WARP fixture fills a fixed 8 MiB heap, repeats the full-heap miss and returns every other MiB. Two attempts for 2 MiB must still fail. It frees the intervening MiB and requires the same heap to accept a 2 MiB allocation. It checks all four modes and distinguishes actual skips from shadow lookups. It does not submit a frame.
+
+Check CPU allocation time, heap growth, committed allocations, evictions, card usage and the 1% lows on both vendors, including an 8 GB card. Retain the same texture choices, workload, ray tracing and shadow settings. Reject any prediction error, visual difference, extra growth or worse frame tails. A lower search count alone cannot establish an FPS gain or reduced VRAM use. Shader translation, pipeline identity and persistent caches are unchanged.
+
 ## Looking up sparse heap ranks
 
 When texture compaction runs, the handle scan normally checks each texture against the ordered list of sparse heaps. `LARP_COMPACT_LOOKUP=buckets` builds a fixed table before acquiring the lock. Every collision is resolved by comparing the complete heap ID in original rank order. Duplicate IDs keep their earliest rank and corresponding revision. The table borrows the snapshot for that scan only. It has no GPU allocations or references to resources. Lists outside the range of 8 to 64 entries keep the linear search.
