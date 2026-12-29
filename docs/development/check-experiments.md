@@ -17,7 +17,7 @@ The first command only prints the plan and works on other platforms. The second 
 
 | Stage | Required result |
 | --- | --- |
-| Diagnostic tools | 15 pipeline tests, 7 PresentMon tests, 31 counter reader tests and 5 verification tests |
+| Diagnostic tools | 15 pipeline tests, 7 PresentMon tests, 35 counter reader tests and 5 verification tests |
 | Default | 47 GPU library tests and 41 streaming tests |
 | Continuation | 60 GPU library tests and 41 streaming tests |
 | Combined development build | 94 GPU library tests |
@@ -53,7 +53,7 @@ The first command only prints the plan and works on other platforms. The second 
 | WARP | Twenty-two separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot, build target and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1363 Rust test executions including repeated controls, 58 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1363 Rust test executions including repeated controls, 62 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -61,7 +61,7 @@ The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-contr
 
 Use a separate, unscored `compiler-trials,diagnostics` build with the same switches as the trial and `LARP_LOG_TRIAL_COUNTS=1`. Keep this variable unset for performance runs. These counters are absent from a build without diagnostics. The release policy cannot enable them. They run only in the CLI process, without any background service.
 
-Look for `VODKA trials v7` in the private log. A successful device preparation checkpoint and each periodic gameplay report emit cumulative, process-wide integer totals. Start a fresh process for each arm and keep each process log separate. Compare the latest totals in a log, never the sum of its lines. Each field is read independently. A worker can straddle two adjacent samples. A truncated log, missing sample or unfinished preparation needs another run. A zero means no observation by that checkpoint. It cannot prove a missing feature or a failure.
+Look for `VODKA trials v8` in the private log. A successful device preparation checkpoint and each periodic gameplay report emit cumulative, process-wide integer totals. Start a fresh process for each arm and keep each process log separate. Compare the latest totals in a log, never the sum of its lines. Each field is read independently. A worker can straddle two adjacent samples. A truncated log, missing sample or unfinished preparation needs another run. A zero means no observation by that checkpoint. It cannot prove a missing feature or a failure.
 
 | Path | What the counts mean |
 | --- | --- |
@@ -89,13 +89,22 @@ With one completed plain-text diagnostic log containing the standard INFO target
 node scripts/trial-report.mjs trial.log
 ```
 
-The reader checks all 199 unsigned counters in every v7 record, beginning with sample one. It handles separate v6, v5, v4, v3 and v2 logs with 169, 145, 117, 86 and 67 counters. It also accepts a separate log from the v1 writer with 44 counters, validating and excluding its optional clamp and split summaries. Versions cannot be mixed. Earlier releases of the reader rejected those summaries as unexpected records. It rejects decreases, dropped-event notices, missing sequence numbers, mixed phases and unterminated lines. It can only cover the last complete sample in the file. Confirm normal exit separately. Use a single UTF-8 log up to 512 MiB, with lines no longer than 1,048,576 characters. Keep the original log private.
+The reader checks all 220 unsigned counters in every v8 record, beginning with sample one. It handles separate v7, v6, v5, v4, v3 and v2 logs with 199, 169, 145, 117, 86 and 67 counters. It also accepts a separate log from the v1 writer with 44 counters, validating and excluding its optional clamp and split summaries. Versions cannot be mixed. Earlier releases of the reader rejected those summaries as unexpected records. It rejects decreases, dropped-event notices, missing sequence numbers, mixed phases and unterminated lines. It can only cover the last complete sample in the file. Confirm normal exit separately. Use a single UTF-8 log up to 512 MiB, with lines no longer than 1,048,576 characters. Keep the original log private.
 
 - `cumulative` shows the most recent totals. `afterFirstSample` subtracts the first checkpoint to help separate initial setup from later work. It is null for a single sample.
-- `work` lists paths with observed activity. `fallback` lists paths with fallback observations, including modes that also did some work. In v2 through v7, `observed` lists paths with only checks or preparation counts and no recorded use or fallback. `unseen` lists switches with none of those observations. When a switch is unseen, check the requested value, feature set, adapter support and the workload.
+- `work` lists paths with observed activity. `fallback` lists paths with fallback observations, including modes that also did some work. In v2 through v8, `observed` lists paths with only checks or preparation counts and no recorded use or fallback. `unseen` lists switches with none of those observations. When a switch is unseen, check the requested value, feature set, adapter support and the workload.
 - Counts and indirect upload bytes are decimal strings to preserve 64-bit integers. The report contains no source log lines, paths, shader names or device identifiers. Check only for evidence that an arm ran. Do not deduce which modes were selected from the counters.
 
 Use these observations to choose focused follow-ups. Counts alone cannot establish saved time, peak memory, driver completion or output quality. The logging key already belongs to the runtime-only prefix. It changes no shader or cache format.
+
+### Inspect ray-tracing build work
+
+Version 8 adds `buildOrder` under each summary. The numbers describe CPU decisions made while preparing or recording commands. They do not count completed GPU builds. Check the three sections separately before attributing work to a combined setting.
+
+- `waits` counts individual decisions in multi-build calls. `inline` and `runs` identify the two policies. `barriers` counts requested waits and `treeRows` counts decisions ending with at least one range set in a tree, including partially ordered batches.
+- `targets.deferred` counts accepted rows that reached the final wait using the borrowed list. `skipped` counts whole lists whose selection was never needed. `selected` totals distinct resources visited in the resulting selections, up to 33 per list. `overflow` counts lists that reached 33 before appending scratch, staging and inputs. A later overflow may also cause a global barrier.
+- `ranges` counts queries after initial scratch ownership checks, even if placement or recording fails later. `ordered`, `repeated`, `forward` and `backward` count successor shortcuts. `searched` counts a full lookup in an unordered list, including the first query. `afterMisses` and `short` count ordinary lookups after giving up on hints for the call or below the eight-row minimum.
+- Each `checked` field counts comparisons using the original result. No active shortcut is credited for those comparisons. Any recorded mismatch or matching warning invalidates the whole diagnostic. See [build waits](frame-experiments.md#ray-tracing-build-waits) for the comparison arms.
 
 ### Separate recorded work from trial checks
 
@@ -112,7 +121,7 @@ These counts do not measure GPU completion, memory bandwidth, latency or FPS. Ke
 
 ### Confirm paired copies and queue submissions
 
-The v6 and v7 `submissions` section reports two separate kinds of work. A count records what the CPU did. It cannot prove the GPU finished the work or saved time.
+The v6 through v8 `submissions` section reports two separate kinds of work. A count records what the CPU did. It cannot prove the GPU finished the work or saved time.
 
 - Under `triangles`, `pairs` and `shared` count position dispatches recorded with that program and the pairing flag set. `refused` is a requested program that fell back during setup. `generic` means a trial shader handled an ineligible mesh on its ordinary branch. `original` is the ordinary control. `inputs` covers all submitted triangle records, including original and fallback paths. `packedPairs` and `groupsAvoided` use each encoded command, accounting for bias, singleton triangles and the group limit. Check inputs separately from packed pairs. These counters cannot reveal vertex reuse, cache hits or bytes transferred.
 - Under `boundaries`, `visited` and `rejected` describe the search. `skipped` counts only bypassed rejections within the first four positions that the control would inspect. `restricted` counts a search stopped at that limit with unused attempts and further boundaries because of tracked restrictions. `shortTail` records an insufficient suffix. `veto` counts readback vetoes of the new searches. `checked` records comparisons that retained the control, and `report` records the existing report mode. The control and report arms can still do CPU work.
@@ -122,7 +131,7 @@ Reject any comparison failure, ordering violation, dependency warning or unmatch
 
 ### Confirm the paths each command uses
 
-The v5 through v7 `routes` section includes counts for the following experiments. Each is active only with its own prerequisites. Reads of separate fields can straddle a checkpoint.
+The v5 through v8 `routes` section includes counts for the following experiments. Each is active only with its own prerequisites. Reads of separate fields can straddle a checkpoint.
 
 | Path | Interpretation |
 | --- | --- |
@@ -163,7 +172,7 @@ Check new full chunks separately from reused full chunks. When new allocations f
 
 ### Interpret split calls
 
-The [split command experiment](frame-experiments.md#group-split-dispatches) writes one route and size per issued batch. A prepared record that fails to bind contributes no issued work. In v2 through v7 the `split` section counts explicit `ExecuteIndirect` and root writes. It excludes the writer, signature setup, words per write, state changes and work inside the driver.
+The [split command experiment](frame-experiments.md#group-split-dispatches) writes one route and size per issued batch. A prepared record that fails to bind contributes no issued work. In v2 through v8 the `split` section counts explicit `ExecuteIndirect` and root writes. It excludes the writer, signature setup, words per write, state changes and work inside the driver.
 
 | Active parts | Ordinary calls | Grouped calls | Late fallback calls |
 | --- | --- | --- | --- |

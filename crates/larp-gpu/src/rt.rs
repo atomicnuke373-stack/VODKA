@@ -7575,6 +7575,8 @@ fn record_jobs(
     if let Some(p) = &post {
         p.finish(&l.list, slots, |r| l.keep(r));
     }
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    build_resources.report();
     recording.attach(l);
     give_sizes(l, post.as_ref(), &jobs, &descs);
     drop(jobs);

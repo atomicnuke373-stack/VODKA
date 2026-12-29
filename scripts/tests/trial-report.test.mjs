@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -746,16 +746,109 @@ test("v7 validates all counters and never merges older records", () => {
     }
 });
 
+function build(n, values = {}, phase = "play") {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v8 phase=" + phase + " sample=" + n + " ";
+    return prefix + buildNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+const badBuilds = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
+const rejectedBuilds = [...rejectedDetails, ...badBuilds];
+
+test("v8 keeps check decisions and original searches out of build shortcuts", () => {
+    const key = "LARP_RT_BUILD_ORDER";
+    const check = { ORDER_CHECK: 400, TARGET_CHECK: 8, SPAN_CHECK: 255 };
+    const report = read(build(1, check), 1).cumulative;
+    assert.deepEqual(report.work, []);
+    assert.deepEqual(report.observed, [key]);
+    assert.deepEqual(report.fallback, []);
+    assert.equal(report.buildOrder.waits.checked, "400");
+    assert.equal(report.buildOrder.targets.checked, "8");
+    assert.equal(report.buildOrder.ranges.checked, "255");
+    for (const field of ["SPAN_SEARCH", "SPAN_STOP", "SPAN_SMALL"]) {
+        const fallback = read(build(1, { [field]: 1 })).cumulative;
+        assert.deepEqual(fallback.fallback, [key]);
+        assert.deepEqual(fallback.work, []);
+    }
+    for (const field of ["ORDER_INLINE", "ORDER_RUNS", "TARGET_DEFERRED", "SPAN_ORDERED", "SPAN_SAME", "SPAN_NEXT", "SPAN_BACK"]) {
+        const active = read(build(1, { [field]: 1 })).cumulative;
+        assert.deepEqual(active.work, [key]);
+        assert.deepEqual(active.observed, []);
+        assert.deepEqual(active.fallback, []);
+    }
+    assert.equal(read(detail(1)).cumulative.buildOrder, undefined);
+});
+
+test("v8 keeps live build routes unique and subtracts the first diagnostic snapshot", () => {
+    const start = { ORDER_RUNS: 15, SPAN_SAME: 3, TARGET_DEFERRED: 10, PACK_BLOCKS: 2 };
+    const end = {
+        ORDER_RUNS: 42, SPAN_SAME: 9, TARGET_DEFERRED: 75, PACK_BLOCKS: 4,
+        ORDER_TREES: 11, ORDER_BARRIERS: 8, TARGET_SKIPPED: 9, TARGET_SELECTED: 40,
+        TARGET_OVERFLOW: 1, SPAN_ORDERED: 27, SPAN_NEXT: 12, SPAN_BACK: 17,
+        SPAN_SEARCH: 3, SPAN_STOP: 2, SPAN_SMALL: 4,
+    };
+    const result = read(build(1, start) + build(2, end), 37);
+    assert.equal(result.format, "vodka-trials-v8");
+    assert.equal(result.scored, false);
+    assert.equal(result.hardwareVerified, false);
+    const delta = result.afterFirstSample;
+    assert.deepEqual(delta.work, ["LARP_RT_PACKED_READS", "LARP_RT_BUILD_ORDER"]);
+    assert.deepEqual(delta.fallback, ["LARP_RT_BUILD_ORDER"]);
+    assert.equal(delta.details.packed.blocks, "2");
+    assert.deepEqual(delta.buildOrder.waits, {
+        inline: "0", runs: "27", barriers: "8", treeRows: "11", checked: "0", mismatch: "0",
+    });
+    assert.deepEqual(delta.buildOrder.targets, {
+        deferred: "65", skipped: "9", selected: "40", overflow: "1", checked: "0", mismatch: "0",
+    });
+    assert.deepEqual(delta.buildOrder.ranges, {
+        ordered: "27", repeated: "6", forward: "12", backward: "17", searched: "3",
+        afterMisses: "2", short: "4", checked: "0", mismatch: "0",
+    });
+});
+
+test("v8 rejects all build disagreements even without a warning or before a later sample", () => {
+    for (const field of rejectedBuilds) {
+        assert.throws(() => read(build(1, { [field]: 1 })), TrialError);
+        assert.throws(() => read(build(1) + build(2, { [field]: 1 })), TrialError);
+    }
+    for (const warning of [
+        "DXR build order mismatch, using the original waits",
+        "DXR destination order mismatch, using the original resources",
+        "DXR scratch range mismatch, using the original span",
+    ]) {
+        for (const log of [warning + "\n" + build(1), build(1) + warning + "\r\n" + build(2), build(1) + warning + "\n"]) {
+            assert.throws(() => read(log, 7), TrialError);
+        }
+    }
+});
+
+test("v8 requires all build fields with integer totals and a single schema", () => {
+    const log = build(1);
+    assert.equal(buildNames.length, 220);
+    assert.equal(new Set(buildNames).size, 220);
+    assert.throws(() => read(detail(1) + build(2)), TrialError);
+    assert.throws(() => read(log + detail(2)), TrialError);
+    assert.deepEqual(read(log).cumulative.work, []);
+    for (const name of buildNames) {
+        const token = " " + name + "=0";
+        for (const bad of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(log.replace(token, bad)), TrialError);
+        }
+        assert.throws(() => read(build(1, { [name]: 1n << 64n })), TrialError);
+        assert.throws(() => read(build(1, { [name]: 1 }) + build(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...detailNames].sort());
-    assert.ok(src.includes('"VODKA trials v7 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...buildNames].sort());
+    assert.ok(src.includes('"VODKA trials v8 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v7 phase=play sample=1 ";
-    const value = (key, i) => rejectedDetails.includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v8 phase=play sample=1 ";
+    const value = (key, i) => rejectedBuilds.includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));

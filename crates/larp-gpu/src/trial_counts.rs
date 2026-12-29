@@ -98,6 +98,12 @@ counters! {
     BLOB_BYPASS, BLOB_REUSED_BYTES, BLOB_FRESH, BLOB_BUSY,
     RECORD_MOVED, RECORD_RETRY, RECORD_STARTED, RECORD_INIT_BYTES,
     RECORD_WARM_BYTES, RECORD_MOVED_BYTES,
+    ORDER_INLINE, ORDER_RUNS, ORDER_BARRIERS, ORDER_TREES, ORDER_CHECK,
+    ORDER_MISMATCH,
+    TARGET_DEFERRED, TARGET_SKIPPED, TARGET_SELECTED, TARGET_OVERFLOW, TARGET_CHECK,
+    TARGET_MISMATCH,
+    SPAN_ORDERED, SPAN_SAME, SPAN_NEXT, SPAN_BACK, SPAN_SEARCH,
+    SPAN_STOP, SPAN_SMALL, SPAN_CHECK, SPAN_MISMATCH,
 }
 
 #[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
@@ -149,7 +155,7 @@ pub(crate) fn split(parts: u32, grouped: bool) {
 }
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v7 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v8 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -195,7 +201,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v7 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v8 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -210,7 +216,7 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v7 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v8 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
     }
@@ -264,7 +270,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 199);
+        assert_eq!(names.len(), 220);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }

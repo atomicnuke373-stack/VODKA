@@ -180,10 +180,21 @@ impl Order {
         };
         let proposal = window.push(self.reference.max_concurrent_builds, *mode != Mode::Inline, build);
         if *mode != Mode::Check {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::trial_counts as c;
+                if *mode == Mode::Inline { c::ORDER_INLINE.add(1) } else { c::ORDER_RUNS.add(1) }
+                c::ORDER_BARRIERS.add(u64::from(proposal));
+                c::ORDER_TREES.add(u64::from(!window.results.late.is_empty() || !window.scratch.late.is_empty()));
+            }
             return proposal;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::ORDER_CHECK.add(1);
         let original = self.reference.push(top, dest, result_size, scratch, scratch_size);
         if original != proposal {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::ORDER_MISMATCH.add(1);
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| tracing::warn!("DXR build order mismatch, using the original waits"));
         }

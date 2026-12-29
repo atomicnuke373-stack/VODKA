@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 const MISSES: u8 = 8;
+const MIN_ROWS: usize = 8;
 
 #[derive(Clone, Copy)]
 struct Previous {
@@ -21,6 +22,8 @@ pub(in crate::rt) struct Ranges<'a> {
     previous: Option<Previous>,
     remaining: u8,
     check: bool,
+    #[cfg(feature = "diagnostics")]
+    live: bool,
 }
 
 impl<'a> Ranges<'a> {
@@ -29,13 +32,15 @@ impl<'a> Ranges<'a> {
     }
 
     fn with_mode(source: &'a [u64], mode: Option<Mode>) -> Self {
-        let trial = source.len() >= 8 && matches!(mode, Some(Mode::Scratch | Mode::Combined | Mode::Check));
+        let trial = source.len() >= MIN_ROWS && matches!(mode, Some(Mode::Scratch | Mode::Combined | Mode::Check));
         Self {
             source,
             sorted: ordered_scratch_addresses(source),
             previous: None,
             remaining: if trial { MISSES } else { 0 },
             check: mode == Some(Mode::Check),
+            #[cfg(feature = "diagnostics")]
+            live: matches!(mode, Some(Mode::Scratch | Mode::Combined)),
         }
     }
 
@@ -54,11 +59,15 @@ impl<'a> Ranges<'a> {
             let direction = start.cmp(&old.start);
             if direction == Ordering::Equal {
                 self.remaining = MISSES;
+                #[cfg(feature = "diagnostics")]
+                if self.live { crate::trial_counts::SPAN_SAME.add(1); }
                 return old.after;
             }
             if matches!(&self.sorted, Cow::Owned(_)) {
                 if direction == Ordering::Greater && self.sorted.get(old.after) == Some(&start) {
                     self.remaining = MISSES;
+                    #[cfg(feature = "diagnostics")]
+                    if self.live { crate::trial_counts::SPAN_NEXT.add(1); }
                     return self.successor(old.after, start);
                 }
                 // The last row below old.after contains old.start. If
@@ -66,6 +75,8 @@ impl<'a> Ranges<'a> {
                 // is known even if start occurs multiple times.
                 if direction == Ordering::Less && old.after >= 2 && self.sorted[old.after - 2] == start {
                     self.remaining = MISSES;
+                    #[cfg(feature = "diagnostics")]
+                    if self.live { crate::trial_counts::SPAN_BACK.add(1); }
                     return old.after - 1;
                 }
                 self.remaining -= 1;
@@ -73,14 +84,26 @@ impl<'a> Ranges<'a> {
         }
         if matches!(&self.sorted, Cow::Borrowed(_)) {
             // Only the original, already sorted slice has matching indices.
+            #[cfg(feature = "diagnostics")]
+            if self.live { crate::trial_counts::SPAN_ORDERED.add(1); }
             return self.successor(index, start);
         }
+        #[cfg(feature = "diagnostics")]
+        if self.live { crate::trial_counts::SPAN_SEARCH.add(1); }
         self.sorted.partition_point(|&at| at <= start)
     }
 
     pub(in crate::rt) fn range(&mut self, index: usize, left: u64) -> u64 {
         let start = self.source[index];
         if self.remaining == 0 {
+            #[cfg(feature = "diagnostics")]
+            if self.live {
+                if self.source.len() < MIN_ROWS {
+                    crate::trial_counts::SPAN_SMALL.add(1);
+                } else {
+                    crate::trial_counts::SPAN_STOP.add(1);
+                }
+            }
             return scratch_range(&self.sorted, start, left);
         }
         let after = self.locate(index, start);
@@ -89,8 +112,12 @@ impl<'a> Ranges<'a> {
         if !self.check {
             return proposed;
         }
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::SPAN_CHECK.add(1);
         let original = scratch_range(&self.sorted, start, left);
         if proposed != original || self.sorted.partition_point(|&at| at <= start) != after {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::SPAN_MISMATCH.add(1);
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| tracing::warn!("DXR scratch range mismatch, using the original span"));
         }

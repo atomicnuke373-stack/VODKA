@@ -60,7 +60,13 @@ impl Targets {
         let borrow = self.borrow();
         let check = self.mode == Some(Mode::Check);
         let view = View { writes, borrow, held: self.held, selected: OnceCell::new() };
+        #[cfg(feature = "diagnostics")]
+        if check {
+            crate::trial_counts::TARGET_CHECK.add(1);
+        }
         if check && !matches_original(view.selection(), view.held.iter().map(|r| r.as_raw() as usize)) {
+            #[cfg(feature = "diagnostics")]
+            crate::trial_counts::TARGET_MISMATCH.add(1);
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| tracing::warn!("DXR destination order mismatch, using the original resources"));
         }
@@ -78,6 +84,22 @@ pub(in crate::rt) struct View<'a> {
 impl View<'_> {
     fn selection(&self) -> &Selection {
         self.selected.get_or_init(|| select(self.writes.iter().map(|(_, g)| g.resource.as_raw() as usize)))
+    }
+
+    // Read the cell after the final wait. Observing it must not create
+    // a selection on a global-only path.
+    #[cfg(feature = "diagnostics")]
+    pub(in crate::rt) fn report(&self) {
+        use crate::trial_counts as c;
+        if self.borrow {
+            c::TARGET_DEFERRED.add(self.writes.len() as u64);
+            if let Some(rows) = self.selected.get() {
+                c::TARGET_SELECTED.add(rows.len() as u64);
+                c::TARGET_OVERFLOW.add(u64::from(rows.len() > SCOPED_UAV_LIMIT));
+            } else {
+                c::TARGET_SKIPPED.add(1);
+            }
+        }
     }
 
     // A global barrier does not poll its iterator. The first scoped wait
@@ -130,6 +152,8 @@ mod tests {
             let view = Targets { mode, held: Vec::new() }.finish(&[]);
             let targets = view.iter();
             assert_eq!(rt_barriers(false, targets.clone()).len(), 1);
+            #[cfg(feature = "diagnostics")]
+            view.report();
             assert_eq!(view.borrow, matches!(mode, Some(Mode::Borrow | Mode::Combined)));
             assert_eq!(view.selected.get().is_some(), mode == Some(Mode::Check));
             assert_eq!(rt_barriers(true, targets).len(), 1);

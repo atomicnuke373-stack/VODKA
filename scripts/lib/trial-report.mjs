@@ -149,6 +149,19 @@ for (const item of detailGroups) {
 export const detailNames = Object.freeze([...submissionNames,
     ...detailGroups.flatMap(([, work, fallback, observed]) => [...work, ...fallback, ...observed]),
 ]);
+// Only CPU work used by the recording belongs in work. Checked routes
+// retain the reference and cannot establish activation of any shortcut.
+const buildGroup = [
+    "LARP_RT_BUILD_ORDER",
+    ["ORDER_INLINE", "ORDER_RUNS", "TARGET_DEFERRED", "SPAN_ORDERED", "SPAN_SAME", "SPAN_NEXT", "SPAN_BACK"],
+    ["SPAN_SEARCH", "SPAN_STOP", "SPAN_SMALL"],
+    ["ORDER_BARRIERS", "ORDER_TREES", "ORDER_CHECK", "ORDER_MISMATCH", "TARGET_SKIPPED",
+        "TARGET_SELECTED", "TARGET_OVERFLOW", "TARGET_CHECK", "TARGET_MISMATCH", "SPAN_CHECK", "SPAN_MISMATCH"],
+];
+const buildGroups = [...completeGroups, buildGroup];
+export const buildNames = Object.freeze([...detailNames, ...buildGroup.slice(1).flat()]);
+const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
+
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
 const mismatches = ["SNAP_MISMATCH", "RETURN_MISMATCH", "SCAN_MISMATCH"];
 // An error can arrive after the last complete sample. Fail closed on
@@ -164,6 +177,7 @@ const versions = new Map([
     ["v3", new Set(recordingNames)], ["v4", new Set(transferNames)],
     ["v5", new Set(routeNames)], ["v6", new Set(submissionNames)],
     ["v7", new Set(detailNames)],
+    ["v8", new Set(buildNames)],
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -240,7 +254,7 @@ function describe(values, fields, extended) {
     const fallback = [];
     const unseen = [];
     const observed = [];
-    const definitions = fields === detailNames ? completeGroups :
+    const definitions = fields === buildNames ? buildGroups : fields === detailNames ? completeGroups :
         fields === submissionNames ? submissionGroups : fields === routeNames ? routedGroups :
         fields === transferNames ? transferGroups :
         fields === recordingNames ? currentGroups : extended ? expanded : groups;
@@ -259,7 +273,8 @@ function describe(values, fields, extended) {
     const totals = { work, fallback, unseen, indirectUploadBytes: (rows * 48n).toString(), counts };
     if (!extended) return totals;
     const report = { ...totals, observed, split: splitCalls(values) };
-    const hasSubmissions = fields === submissionNames || fields === detailNames;
+    const hasDetails = fields === detailNames || fields === buildNames;
+    const hasSubmissions = fields === submissionNames || hasDetails;
     const hasRoutes = fields === routeNames || hasSubmissions;
     const hasTransfers = fields === transferNames || hasRoutes;
     if (fields === recordingNames || hasTransfers) report.recording = recording(values);
@@ -321,7 +336,7 @@ function describe(values, fields, extended) {
             },
         };
     }
-    if (fields === detailNames) {
+    if (hasDetails) {
         report.details = {
             packed: {
                 blocks: counts.PACK_BLOCKS, words: counts.PACK_WORDS, refused: counts.PACK_REFUSED,
@@ -344,6 +359,37 @@ function describe(values, fields, extended) {
                 moved: counts.RECORD_MOVED, retry: counts.RECORD_RETRY, started: counts.RECORD_STARTED,
                 initializedBytes: counts.RECORD_INIT_BYTES, warmBytes: counts.RECORD_WARM_BYTES,
                 movedBytes: counts.RECORD_MOVED_BYTES,
+            },
+        };
+    }
+    if (fields === buildNames) {
+        report.buildOrder = {
+            waits: {
+                inline: counts.ORDER_INLINE,
+                runs: counts.ORDER_RUNS,
+                barriers: counts.ORDER_BARRIERS,
+                treeRows: counts.ORDER_TREES,
+                checked: counts.ORDER_CHECK,
+                mismatch: counts.ORDER_MISMATCH,
+            },
+            targets: {
+                deferred: counts.TARGET_DEFERRED,
+                skipped: counts.TARGET_SKIPPED,
+                selected: counts.TARGET_SELECTED,
+                overflow: counts.TARGET_OVERFLOW,
+                checked: counts.TARGET_CHECK,
+                mismatch: counts.TARGET_MISMATCH,
+            },
+            ranges: {
+                ordered: counts.SPAN_ORDERED,
+                repeated: counts.SPAN_SAME,
+                forward: counts.SPAN_NEXT,
+                backward: counts.SPAN_BACK,
+                searched: counts.SPAN_SEARCH,
+                afterMisses: counts.SPAN_STOP,
+                short: counts.SPAN_SMALL,
+                checked: counts.SPAN_CHECK,
+                mismatch: counts.SPAN_MISMATCH,
             },
         };
     }
@@ -445,6 +491,9 @@ export function reader() {
             }
             current[item[1]] = value;
         }
+        if (buildFailures.some(key => valid.has(key) && current[key] !== 0n)) {
+            fail("Ray-tracing build comparison failed.");
+        }
         if (mismatches.some(key => valid.has(key) && current[key] !== 0n)) {
             fail("Snapshot comparison failed.");
         }
@@ -475,7 +524,7 @@ export function reader() {
             if (pending) fail("Wait for the whole log to be written.");
             if (!samples) fail("No complete trial samples. Use the separate diagnostics build.");
             const extended = version !== "v1";
-            const fields = version === "v7" ? detailNames :
+            const fields = version === "v8" ? buildNames : version === "v7" ? detailNames :
                 version === "v6" ? submissionNames : version === "v5" ? routeNames :
                 version === "v4" ? transferNames :
                 version === "v3" ? recordingNames : extended ? allNames : names;

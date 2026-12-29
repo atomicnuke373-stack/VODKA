@@ -300,6 +300,10 @@ const nodeSuites = [
         "v7 keeps proposed refresh windows out of live work",
         "v7 keeps existing file groups unique across retries and allocation reuse",
         "v7 validates all counters and never merges older records",
+        "v8 keeps check decisions and original searches out of build shortcuts",
+        "v8 keeps live build routes unique and subtracts the first diagnostic snapshot",
+        "v8 rejects all build disagreements even without a warning or before a later sample",
+        "v8 requires all build fields with integer totals and a single schema",
         "published Rust field names and the reader agree",
     ]],
     ["experiment-checks", [
