@@ -222,7 +222,7 @@ test("reject every interrupted or failed process", () => {
 
 test("Node suites must exercise all tests", () => {
     const steps = plan().filter(s => s.kind === "node");
-    assert.deepEqual(steps.map(s => s.expected.length), [15, 7, 38, 5]);
+    assert.deepEqual(steps.map(s => s.expected.length), [15, 7, 38, 6, 5]);
     function report(names) {
         const results = names.map((name, i) => "ok " + (i + 1) + " - " + name);
         return [...results, "# tests " + names.length, "# pass " + names.length,

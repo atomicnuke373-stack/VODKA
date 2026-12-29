@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { readFileSync } from "node:fs";
+import { comparisons, trialPlan, trialCoverage, PlanError } from "../lib/trial-plan.mjs";
+import { blockNames, reader } from "../lib/trial-report.mjs";
+
+function report(...samples) {
+    const r = reader();
+    samples.forEach((values, i) => {
+        const fields = blockNames.map(k => k + "=" + (values[k] ?? 0)).join(" ");
+        r.feed("INFO larp_gpu::trial_counts: VODKA trials v9 phase=play sample=" + (i + 1) + " " + fields + "\n");
+    });
+    return r.finish();
+}
+
+test("scatter has a matched parent and cannot appear in the ordinary copy group", () => {
+    const all = comparisons();
+    assert.deepEqual(all.map(p => p.factors), [0, 27, 0, 28]);
+    for (const { name, matched } of all) {
+        const arm = trialPlan(name);
+        const baseline = trialPlan(matched);
+        const scatter = name.startsWith("scatter-");
+        assert.equal(arm.scored, false);
+        assert.equal(arm.hardwareVerified, false);
+        for (const data of [arm.timing, arm.diagnostics, baseline.timing, baseline.diagnostics]) {
+            assert.equal(data.set.LARP_RT, "hardware");
+            assert.equal(data.set.LARP_NO_MODS, "1");
+            assert.equal(data.set.LARP_HEAP_SCATTER, scatter ? "1" : undefined);
+            assert.equal(data.unset.includes("LARP_HEAP_SCATTER"), !scatter);
+            for (const flag of ["LARP_COPY_SLAB_BINS", "VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS"]) {
+                assert.ok(data.unset.includes(flag));
+            }
+            assert.ok(data.unset.every(k => !Object.hasOwn(data.set, k)));
+            assert.equal(data.features.includes("continuation"), false);
+        }
+        assert.equal(arm.timing.set.LARP_HEAP_SCATTER_GROUP, name === "scatter-combined" ? "mixed" : undefined);
+        assert.ok(arm.timing.unset.includes("LARP_LOG_TRIAL_COUNTS"));
+        assert.equal(arm.timing.features.includes("diagnostics"), false);
+        assert.deepEqual(arm.diagnostics.set, { ...arm.timing.set, LARP_LOG_TRIAL_COUNTS: "1" });
+        assert.ok(arm.diagnostics.features.includes("diagnostics"));
+    }
+});
+
+test("one-factor changes preserve every other setting including parent features", () => {
+    let tried = 0;
+    for (const { name, choices } of comparisons()) {
+        const base = trialPlan(name).timing.set;
+        for (const [key, list] of Object.entries(choices)) {
+            for (const value of list) {
+                const alt = trialPlan(name + "/" + key + "/" + value);
+                const expected = { ...base };
+                if (value === "omit") delete expected[key];
+                else expected[key] = value;
+                assert.equal(alt.matched, name);
+                assert.deepEqual(alt.timing.set, expected);
+                assert.equal(alt.timing.unset.includes(key), value === "omit");
+                assert.equal(alt.timing.set.LARP_HEAP_SCATTER, base.LARP_HEAP_SCATTER);
+                if (alt.timing.set.LARP_SNAPSHOT_MERGE) {
+                    assert.ok(["slots", "fenced"].includes(alt.timing.set.LARP_SNAPSHOT_SCAN));
+                }
+                assert.deepEqual(alt.choices, {});
+                tried++;
+            }
+        }
+    }
+    assert.equal(tried, 209);
+});
+
+test("the plan matches the documented initial settings and alternatives", () => {
+    const file = readFileSync(new URL("../../docs/development/check-experiments.md", import.meta.url), "utf8");
+    const rows = file.split("\n").filter(line => line.startsWith("| `LARP_"));
+    const plan = trialPlan("scatter-combined");
+    const excluded = ["observe", "check", "regions_check", "records", "records_large", "combined_records"];
+    const names = [];
+    for (const row of rows) {
+        const [key, first, ...rest] = row.split("`").filter((_, i) => i % 2);
+        names.push(key);
+        assert.equal(plan.timing.set[key], first);
+        const changed = rest.filter(v => !excluded.includes(v));
+        assert.deepEqual(plan.choices[key], key === "LARP_SNAPSHOT_SCAN" ? ["fenced"] : ["omit", ...changed]);
+    }
+    assert.deepEqual(names, plan.factors);
+});
+
+test("invalid comparisons cannot set quality, unsupported, inactive or diagnostic options", () => {
+    for (const name of [
+        "combined/LARP_SNAPSHOT_SCAN/omit", "scatter-combined/LARP_SNAPSHOT_SCAN/omit",
+        "", null, "Combined", "control/LARP_RT_BUILD_ORDER/omit", "combined/",
+        "combined/LARP_HEAP_SCATTER_GROUP/vector", "combined/LARP_RT_BUILD_ORDER/check",
+        "combined/LARP_SEND_AS_PREPARED_SEARCH/regions_check", "combined/LARP_INFLATE_REUSE/records",
+        "combined/LARP_RT_TRIANGLE_COPIES/tiles/omit", "combined/LARP_RT/off", "combined/LARP_NO_MODS/0",
+        "scatter-combined/LARP_HEAP_SCATTER/omit", "combined/__proto__/omit", "combined/LARP_CLAMP_SINGLE/all",
+    ]) assert.throws(() => trialPlan(name), PlanError);
+});
+
+test("coverage separates requested shader variants, shared paths, checks and unrelated work", () => {
+    const arm = "combined/LARP_RT_TRIANGLE_COPIES/tiles";
+    const first = { TRI_LINEAR: 3, ORDER_CHECK: 7, PACK_WORDS: 1, HEAP_GROUPS: 7, RT_LOOKUP_THREE: 4 };
+    const input = report(first, {
+        ...first, TRI_TILES: 15, TRI_GENERIC: 1, TRI_LINEAR: 5, ORDER_RUNS: 5, TARGET_DEFERRED: 1, SPAN_BACK: 6,
+    });
+    const one = trialCoverage(arm, report(first));
+    assert.equal(one.afterFirstSample, null);
+    assert.equal(one.cumulative.sharedLinear, true);
+    assert.equal(one.cumulative.programs[0].seen, false);
+    assert.deepEqual(one.cumulative.programs[1].other, ["words"]);
+    assert.equal(one.cumulative.programs[2].seen, true);
+    assert.deepEqual(one.cumulative.otherWork, ["LARP_HEAP_SCATTER_GROUP"]);
+    assert.ok(one.cumulative.observed.includes("LARP_RT_BUILD_ORDER"));
+    assert.deepEqual(one.cumulative.unavailableInDiagnostics, ["LARP_RT_INSTANCE_TABLE arrays"]);
+    const result = trialCoverage(arm, input);
+    assert.equal(result.scored, false);
+    assert.equal(result.configurationVerified, false);
+    assert.equal(result.hardwareVerified, false);
+    const after = result.afterFirstSample;
+    assert.deepEqual(after.programs[0].recorded, ["tiles"]);
+    assert.equal(after.programs[0].seen, true);
+    assert.equal(after.programs[2].seen, false);
+    assert.deepEqual(after.familyWork, ["LARP_RT_TRIANGLE_COPIES", "LARP_RT_BUILD_ORDER"]);
+    assert.deepEqual(after.fallback, ["LARP_RT_TRIANGLE_COPIES"]);
+    assert.deepEqual(after.buildWork, { inline: false, runs: true, borrowed: true, scratch: true });
+    assert.deepEqual(after.otherWork, []);
+    assert.deepEqual(trialCoverage("control", input).cumulative.unavailableInDiagnostics, []);
+});
+
+test("coverage requires current gameplay records and cannot treat a missing count as active", () => {
+    const r = report({});
+    for (const value of [null, { ...r, phase: "prepare" }, { ...r, format: "vodka-trials-v8" }]) {
+        assert.throws(() => trialCoverage("control", value), PlanError);
+    }
+    delete r.cumulative.counts.TRI_TILES;
+    assert.throws(() => trialCoverage("control", r), PlanError);
+});

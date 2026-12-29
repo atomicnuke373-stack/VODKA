@@ -1,6 +1,7 @@
 // Read one completed local log. No writes, uploads or process launches.
 import { open } from "node:fs/promises";
 import { reader, TrialError } from "./lib/trial-report.mjs";
+import { comparisons, trialPlan, trialCoverage, PlanError } from "./lib/trial-plan.mjs";
 
 async function read(args) {
     if (args.length !== 1 || !args[0] || args[0].startsWith("--")) {
@@ -33,9 +34,24 @@ async function read(args) {
     }
 }
 
+async function main(args) {
+    if (args[0] === "--plan") {
+        if (args.length === 1) return comparisons();
+        if (args.length === 2) return trialPlan(args[1]);
+        throw new PlanError("Use --plan with at most one comparison name.");
+    }
+    if (args[0] === "--coverage") {
+        if (args.length !== 3) throw new PlanError("Use --coverage NAME LOG.");
+        const plan = trialPlan(args[1]);
+        return trialCoverage(plan.name, await read([args[2]]));
+    }
+    return read(args);
+}
+
 try {
-    console.log(JSON.stringify(await read(process.argv.slice(2)), null, 2));
+    console.log(JSON.stringify(await main(process.argv.slice(2)), null, 2));
 } catch (error) {
-    console.error(error instanceof TrialError ? error.message : "Unable to read this UTF-8 log.");
+    const expected = error instanceof TrialError || error instanceof PlanError;
+    console.error(expected ? error.message : "Unable to read this UTF-8 log.");
     process.exitCode = 1;
 }

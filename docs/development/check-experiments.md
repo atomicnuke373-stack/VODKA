@@ -17,7 +17,7 @@ The first command only prints the plan and works on other platforms. The second 
 
 | Stage | Required result |
 | --- | --- |
-| Diagnostic tools | 15 pipeline tests, 7 PresentMon tests, 38 counter reader tests and 5 verification tests |
+| Diagnostic tools | 15 pipeline tests, 7 PresentMon tests, 38 counter reader tests, 6 comparison plan tests and 5 verification tests |
 | Default | 47 GPU library tests and 41 streaming tests |
 | Continuation | 60 GPU library tests and 41 streaming tests |
 | Combined development build | 94 GPU library tests |
@@ -53,7 +53,7 @@ The first command only prints the plan and works on other platforms. The second 
 | WARP | Twenty-two separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot, build target and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1373 Rust test executions including repeated controls, 65 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1373 Rust test executions including repeated controls, 71 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -184,6 +184,25 @@ The [split command experiment](frame-experiments.md#group-split-dispatches) writ
 
 A negative `callsAvoided` means extra recorded calls. Check six-part late fallbacks before investigating the shader. A positive result still needs matched timing and visual checks. For the [single-record clamp](frame-experiments.md#single-record-indirect-arguments) inspect both scalar counts. For [RT prebuild](frame-experiments.md#defer-ray-tracing-descriptor-copies) use the additional debug totals to distinguish sites, misses, validation and device refusals.
 
+## Plan and check a combined comparison
+
+From a clean environment on an isolated test machine, print the comparisons below. The commands only describe settings or read an existing private diagnostic. They do not apply settings, run the game or publish a result.
+
+```powershell
+node scripts/trial-report.mjs --plan
+node scripts/trial-report.mjs --plan combined
+node scripts/trial-report.mjs --plan scatter-combined
+node scripts/trial-report.mjs --plan scatter-combined/LARP_HEAP_SCATTER_GROUP/omit
+node scripts/trial-report.mjs --plan combined/LARP_RT_TRIANGLE_COPIES/tiles
+node scripts/trial-report.mjs --coverage combined/LARP_RT_TRIANGLE_COPIES/tiles play.log
+```
+
+Each plan gives a matched reference and separate `timing` and `diagnostics` fields. Use the indicated features, set only the listed trial values and remove the listed overrides. Preserve the same native render path and visual settings in both runs. Use the comparison protocol below for every run. The plan does not inspect other environment variables or the launcher.
+
+To isolate heap grouping, compare `scatter-combined` against `scatter-combined/LARP_HEAP_SCATTER_GROUP/omit`. Both use heap scatter. This holds the other 27 choices fixed. For a one-factor repair, append the exact switch and one listed choice to the original combined name. To test the scan, use `LARP_SNAPSHOT_SCAN/fenced`. Omitting the scan would disable merging too, so the reader rejects that comparison. The first command lists the choices. Observation, check and disk-store modes need their own comparisons. Keep optional size bins, worker scheduling, promoted constants and first-use handoff separate.
+
+`--coverage` expects the requested comparison name and a v9 gameplay log. It shows cumulative activity by family and activity since the first sample when available. A family can include multiple code paths. In `programs`, check the specific triangle copy, packed read and instance search programs, especially `other` and `seen`. Linear copies are shared by two shaders and cannot identify which program handled indexed data. Review `buildWork` for the individual CPU shortcuts. The array reuse portion of the instance-table experiment is inactive in diagnostics. Investigate work outside the plan, fallback, unused modes and missing coverage before timing. These observations do not establish the environment, correct rendering, GPU completion or FPS.
+
 ## Combined hardware comparison
 
 Compare [returning a reusable buffer](buffer-experiments.md#returning-a-reusable-buffer) with the same slab placement and size policies throughout. Check the separate interval report and measure release and sweep costs together.
@@ -218,7 +237,7 @@ Repeat the same group with the [promoted constant experiment](frame-experiments.
 
 Build one private `compiler-trials` binary without `continuation` and record its digest. Use exactly this binary for both arms with isolated saves and settings. Start each arm in a fresh process on the same adapter. For both arms use hardware RT, all original shadows and graphics, native 3440 × 1440, no mods, no upscaling and no frame generation. Verify the internal render resolution and output mode. Use `LARP_RT=hardware` and `LARP_NO_MODS=1` in both arms. Leave joint, packing, tracing, counter collection and observation switches unset.
 
-For the control, leave every switch below unset. For the first combined comparison use every combined value in the table. These values define an unscored starting configuration. For a second comparison keep the full group fixed and vary the existing [first-use handoff](frame-experiments.md#first-use-of-unrelated-pipelines) between `1`, `wide` and `spread`. Retain the winning combination only after the complete comparison with its matched control. Never disable the first-use lock.
+The table defines two starting comparisons. For `control` and `combined`, leave heap scatter off and its grouping switch unset. For `scatter-control` and `scatter-combined`, set `LARP_HEAP_SCATTER=1` in both arms. Only the latter combined run requests all 28 choices. The first combined run requests the other 27. Start each control with the table switches unset. Neither comparison is a release preset. For a second comparison keep the full group fixed and vary the existing [first-use handoff](frame-experiments.md#first-use-of-unrelated-pipelines) between `1`, `wide` and `spread`. Retain the winning combination only after the complete comparison with its matched control. Never disable the first-use lock.
 
 | Switch | Combined value | Compare if this factor regresses |
 | --- | --- | --- |

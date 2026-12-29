@@ -1,0 +1,164 @@
+// A description of manual comparisons. Never launch, time, set or persist anything.
+// The first value is the initial comparison. Only the remaining literal
+// values may be used as one-factor replacements in this group.
+const settings = new Map([
+    ["LARP_COPY_SLAB_RETURN", ["tracked", "hint", "cached"]],
+    ["LARP_COPY_SLAB_SEARCH", ["bound", "rank", "rescue", "join"]],
+    ["LARP_COPY_SLAB_BATCH", ["native"]],
+    ["LARP_TIGHT_HASH_BUFFERS", ["1"]],
+    ["LARP_PIPELINE_BLOB_READ", ["borrow", "reuse", "striped", "combined"]],
+    ["LARP_SPLIT_COMMANDS", ["combined", "short", "prefix"]],
+    ["LARP_CLAMP_SINGLE", ["all", "split", "guarded"]],
+    ["LARP_RT_DECODE_REUSE", ["compact", "indexed", "guided", "pooled", "spill", "adaptive", "direct"]],
+    ["LARP_RT_DECODE_DISPATCH", ["both", "indices", "positions", "dense", "tail", "slack", "reuse", "guarded", "grow"]],
+    ["LARP_RT_PREBUILD_MEMO", ["combined", "defer", "pooled", "1"]],
+    ["LARP_HEAP_SCATTER_GROUP", ["mixed", "vector", "uniform", "bucket", "split", "fill", "bands"]],
+    ["LARP_SNAPSHOT_MERGE", ["combined", "lazy", "bounded", "stream"]],
+    ["LARP_SNAPSHOT_SCAN", ["slots", "fenced"]],
+    ["LARP_SEND_AS_PREPARED_SEARCH", ["skip", "linear", "regions", "guarded", "regions_guarded"]],
+    ["LARP_SNAPSHOT_RETURN", ["combined", "borrow", "join", "stream"]],
+    ["LARP_SNAPSHOT_RANGES", ["bounds", "inline"]],
+    ["LARP_RT_INSTANCE_TABLE", ["guarded", "adaptive", "combined", "recent", "arrays"]],
+    ["LARP_RT_INSTANCE_SEARCH", ["three", "two", "wide", "pivot", "pivot_pair"]],
+    ["LARP_RT_INPUT_WRITES", ["span", "changed", "word"]],
+    ["LARP_RT_TRIANGLE_COPIES", ["pairs", "shared", "quads", "tiles"]],
+    ["LARP_RT_PACKED_READS", ["blocks", "words"]],
+    ["LARP_RT_BUILD_ORDER", ["combined", "inline", "runs", "borrow", "scratch"]],
+    ["LARP_CARD_REFRESH_SEARCH", ["owner", "resume"]],
+    ["LARP_ROOT_CONSTANT_SCAN", ["both", "index", "groups"]],
+    ["LARP_PSO_HOLD_REUSE", ["combined", "paired", "roots", "repeat", "eager"]],
+    ["LARP_INFLATE_REUSE", ["both", "entries", "spares", "scratch", "combined"]],
+    ["LARP_RESIDENCY_TRACKING", ["combined", "drain", "split", "timeline", "probe"]],
+    ["LARP_DETILE_GROUP", ["format", "tile"]],
+]);
+
+export class PlanError extends Error {}
+
+const scatter = "LARP_HEAP_SCATTER_GROUP";
+const bins = "LARP_COPY_SLAB_BINS";
+const control = "LARP_HEAP_SCATTER";
+const logs = "LARP_LOG_TRIAL_COUNTS";
+const legacy = ["VODKA_TEST_JOINT", "VODKA_TEST_RT_DECODE_PACK", "VODKA_TEST_RT_DECODE_COUNTS"];
+
+// A protected scan is required by merge_ranges::mode. Compare slots
+// against fenced so both process the same merged results.
+function alternatives(key) {
+    const values = settings.get(key).slice(1);
+    return key === "LARP_SNAPSHOT_SCAN" ? values : ["omit", ...values];
+}
+const sets = ["control", "combined", "scatter-control", "scatter-combined"];
+
+// Values come only from the table. No user-supplied environment string,
+// shell command, installation, local path or ambient override is copied.
+export function trialPlan(name) {
+    if (typeof name !== "string") throw new PlanError("Provide one comparison name.");
+    const [base, key, value, ...rest] = name.split("/");
+    if (!sets.includes(base) || rest.length) throw new PlanError("Unknown comparison.");
+    const grouped = base.endsWith("combined");
+    const useScatter = base.startsWith("scatter-");
+    const flags = new Map();
+    if (grouped) {
+        for (const [flag, values] of settings) {
+            if (flag !== scatter || useScatter) flags.set(flag, values[0]);
+        }
+    }
+    if (key !== undefined) {
+        if (!flags.has(key)) throw new PlanError("The factor is outside this comparison.");
+        if (!alternatives(key).includes(value)) throw new PlanError("Choose a listed alternative. Keep scans protected for merging.");
+        if (value === "omit") flags.delete(key);
+        else flags.set(key, value);
+    }
+    const timing = { LARP_NO_MODS: "1", LARP_RT: "hardware" };
+    if (useScatter) timing[control] = "1";
+    Object.assign(timing, Object.fromEntries(flags));
+    const absent = [...settings.keys(), control, bins, ...legacy].filter(k => !(k in timing));
+    // Leave the existing worker, cache and codec settings identical.
+    const matched = key !== undefined ? base :
+        grouped ? (useScatter ? "scatter-control" : "control") : base;
+    const choices = grouped && key === undefined ? Object.fromEntries(
+        [...flags.keys()].map(k => [k, alternatives(k)])
+    ) : {};
+    return {
+        name, matched, scored: false, hardwareVerified: false,
+        timing: { features: ["compiler-trials"], set: timing, unset: [...absent, logs] },
+        diagnostics: {
+            features: ["compiler-trials", "diagnostics"],
+            set: { ...timing, [logs]: "1" }, unset: absent,
+        },
+        factors: [...flags.keys()], choices,
+    };
+}
+
+export function comparisons() {
+    return sets.map(name => {
+        const { matched, factors, choices } = trialPlan(name);
+        return { name, matched, factors: factors.length, choices };
+    });
+}
+
+// Distinguish an experiment family from the specific program that ran.
+// A tight linear copy is shared between quads and tiles. It cannot prove
+// an indexed dispatch used either path.
+const programs = new Map([
+    ["LARP_RT_TRIANGLE_COPIES", { pairs: "TRI_PAIR", shared: "TRI_SHARED", quads: "TRI_QUADS", tiles: "TRI_TILES" }],
+    ["LARP_RT_PACKED_READS", { blocks: "PACK_BLOCKS", words: "PACK_WORDS" }],
+    ["LARP_RT_INSTANCE_SEARCH", {
+        two: "RT_LOOKUP_TWO", three: "RT_LOOKUP_THREE", wide: "RT_LOOKUP_WIDE",
+        pivot: "RT_LOOKUP_PIVOT", pivot_pair: "RT_LOOKUP_PIVOT_PAIR",
+    }],
+]);
+
+function observations(plan, report) {
+    const enabled = new Set(plan.factors);
+    const activity = new Set(report.work);
+    const result = {
+        familyWork: plan.factors.filter(k => activity.has(k)),
+        fallback: plan.factors.filter(k => report.fallback.includes(k)),
+        observed: plan.factors.filter(k => report.observed.includes(k)),
+        unseen: plan.factors.filter(k => report.unseen.includes(k)),
+        otherWork: [...settings.keys(), bins].filter(k => !enabled.has(k) && activity.has(k)),
+    };
+    const active = key => {
+        const value = report.counts[key];
+        if (typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value)) {
+            throw new PlanError("Missing or invalid program count.");
+        }
+        return value !== "0";
+    };
+    const selected = plan.diagnostics.set;
+    result.programs = [];
+    for (const [key, variants] of programs) {
+        const expected = selected[key] ?? null;
+        const recorded = Object.keys(variants).filter(k => active(variants[k]));
+        result.programs.push({
+            key, expected, recorded,
+            other: recorded.filter(k => k !== expected),
+            seen: expected !== null && recorded.includes(expected),
+        });
+    }
+    result.sharedLinear = active("TRI_LINEAR");
+    result.buildWork = {
+        inline: active("ORDER_INLINE"), runs: active("ORDER_RUNS"), borrowed: active("TARGET_DEFERRED"),
+        scratch: ["SPAN_ORDERED", "SPAN_SAME", "SPAN_NEXT", "SPAN_BACK"].some(active),
+    };
+    // Diagnostics retains a CPU copy. Only a timing build can use the
+    // array storage reuse requested by these three instance-table modes.
+    result.unavailableInDiagnostics = ["guarded", "combined", "arrays"].includes(selected.LARP_RT_INSTANCE_TABLE)
+        ? ["LARP_RT_INSTANCE_TABLE arrays"] : [];
+    return result;
+}
+
+export function trialCoverage(name, report) {
+    const plan = trialPlan(name);
+    if (report?.format !== "vodka-trials-v9" || report.phase !== "play") {
+        throw new PlanError("Use a v9 gameplay diagnostic. Preparation and older logs cannot establish this comparison.");
+    }
+    // Accept only a report from the strict parser. Never score these runs
+    // or infer that a requested setting was applied by a launcher.
+    return {
+        name, matched: plan.matched, samples: report.samples,
+        scored: false, hardwareVerified: false, configurationVerified: false,
+        cumulative: observations(plan, report.cumulative),
+        afterFirstSample: report.afterFirstSample && observations(plan, report.afterFirstSample),
+    };
+}

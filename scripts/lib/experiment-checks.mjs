@@ -309,6 +309,14 @@ const nodeSuites = [
         "v9 rejects missing triangle counters, invalid values, mixed versions and previous failures",
         "published Rust field names and the reader agree",
     ]],
+    ["trial-plan", [
+        "scatter has a matched parent and cannot appear in the ordinary copy group",
+        "one-factor changes preserve every other setting including parent features",
+        "the plan matches the documented initial settings and alternatives",
+        "invalid comparisons cannot set quality, unsupported, inactive or diagnostic options",
+        "coverage separates requested shader variants, shared paths, checks and unrelated work",
+        "coverage requires current gameplay records and cannot treat a missing count as active",
+    ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
         "Rust exit zero alone cannot pass",
