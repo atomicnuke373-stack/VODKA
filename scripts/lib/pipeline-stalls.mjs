@@ -1,0 +1,95 @@
+// Parse the textual SetPipelineState records emitted by State::bind.
+// The output controls a startup experiment. Never infer GPU time or FPS.
+export const MAX_KEYS = 512;
+export const MIN_US = 500;
+const maxRuns = 16;
+const maxKeysPerRun = 131072;
+const marker = /(?:^|\s)PSO bind: SetPipelineState(?:\s|$)/;
+const color = /\x1b\[[0-9;]*m/g;
+const field = /(?:^|\s)(elapsed_us|api_us|bind|kind|prewarmed|blob)=("[^"\r\n]*"|[^\s"]+)(?=\s|$)/g;
+const blob = /^[0-9a-f]{32}$/;
+
+function duration(value) {
+    if (!/^(0|[1-9]\d*)$/.test(value)) throw new Error("Invalid bind duration.");
+    const n = Number(value);
+    if (!Number.isSafeInteger(n)) throw new Error("Bind duration is too large.");
+    return n;
+}
+
+export function parseBind(line) {
+    if (line.includes("[logging: dropped ") || line.includes("PSO prebind:")) {
+        throw new Error("Use an unprimed control log without dropped events.");
+    }
+    if (!line.includes("SetPipelineState")) return null;
+    line = line.replace(color, "");
+    if (!marker.test(line)) return null;
+    // Do not silently ignore a malformed API field and rank its outer timer.
+    const row = Object.create(null);
+    for (const [, key, raw] of line.matchAll(field)) {
+        if (key in row) throw new Error("Duplicate bind field.");
+        row[key] = raw[0] === '"' ? raw.slice(1, -1) : raw;
+    }
+    if ((line.match(/(?:^|\s)api_us=/g)?.length ?? 0) !== Number("api_us" in row)) {
+        throw new Error("Malformed API time.");
+    }
+    if (!blob.test(row.blob) || !["graphics", "compute"].includes(row.kind)
+        || !["first", "concurrent_first", "repeat"].includes(row.bind)
+        || !["true", "false"].includes(row.prewarmed)) {
+        throw new Error("Incomplete or invalid bind record.");
+    }
+    const elapsed = duration(row.elapsed_us);
+    const us = row.api_us === undefined ? elapsed : duration(row.api_us);
+    if (us > elapsed) throw new Error("API time exceeds elapsed time.");
+    if (row.prewarmed === "true") throw new Error("Training needs unprimed control logs.");
+    if (row.kind !== "graphics" || row.bind === "concurrent_first" || us < MIN_US) return null;
+    return { key: row.blob, us };
+}
+
+export function addBind(totals, line) {
+    const sample = parseBind(line);
+    if (!sample) return false;
+    const total = (totals.get(sample.key) ?? 0) + sample.us;
+    if (!Number.isSafeInteger(total)) throw new Error("Per-run duration is too large.");
+    totals.set(sample.key, total);
+    if (totals.size > maxKeysPerRun) throw new Error("Too many pipeline names in one log.");
+    return true;
+}
+
+export function selectKeys(runs, limit = 128) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_KEYS) {
+        throw new Error("Expected a limit from 1 through 512.");
+    }
+    if (runs.length < 2 || runs.length > maxRuns || new Set(runs.map(r => r.id)).size !== runs.length) {
+        throw new Error("Use two to sixteen different control logs.");
+    }
+    const seen = new Map();
+    for (const { id, totals } of runs) {
+        if (typeof id !== "string" || !id || !(totals instanceof Map) || !totals.size) {
+            throw new Error("A control log contains no eligible stalls.");
+        }
+        for (const [key, value] of totals) {
+            if (typeof key !== "string" || !blob.test(key) || !Number.isSafeInteger(value) || value < MIN_US) {
+                throw new Error("Invalid per-run total.");
+            }
+            if (!seen.has(key)) seen.set(key, []);
+            seen.get(key).push(value);
+        }
+    }
+    // At least two sessions and at least half the runs. Break ties with
+    // the lower median of the observed per-run totals, then stable key order.
+    const need = Math.max(2, Math.ceil(runs.length / 2));
+    const ranks = [];
+    for (const [key, times] of seen) {
+        if (times.length < need) continue;
+        times.sort((a, b) => a - b);
+        ranks.push({ key, runs: times.length, lowerMedianUs: times[(times.length - 1) >> 1] });
+    }
+    ranks.sort((a, b) => b.runs - a.runs || b.lowerMedianUs - a.lowerMedianUs
+        || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    if (!ranks.length) throw new Error("No repeated graphics stalls met the selection rule.");
+    const selected = ranks.slice(0, limit);
+    return {
+        sessions: runs.length, observed: seen.size, recurring: ranks.length, selected,
+        value: "keys:" + selected.map(r => r.key).join(","),
+    };
+}

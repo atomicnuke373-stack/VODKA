@@ -1,10 +1,14 @@
-# VODKA 0.9.3 · Windows public preview
+# VODKA 0.9.4 · Public source preview
 
-This independent Windows continuation builds on skuza’s VODKA 0.9.2. The original developers deserve credit for the emulator and its underlying renderer. This repository maintains its own builds and update channel.
+This branch contains source code for a developer experiment. **There is no 0.9.4 Windows installer or launcher update on this branch.** A GitHub source archive cannot update an installation. Players can still use the [0.9.3 Windows download](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.3).
 
-This preview is for testing. Gameplay, visual parity and warm restarts have yet to be verified on this exact build.
+## What changed
 
-## Update an existing installation
+A new option lets developers warm only graphics pipelines that stalled in several independent runs. It reuses VODKA's private startup command lists. It leaves the normal launch and graphics settings alone. The [experiment guide](docs/development/continuation-map.md) covers the log tool, the control run and the checks for a fair comparison.
+
+This is an independent continuation of skuza's VODKA 0.9.2. The experiment has no verified FPS gain or gameplay results on this revision. It does not include a Microsoft shader database.
+
+## Updating an existing 0.9.2 installation to 0.9.3
 
 The original 0.9.2 launcher checks the previous update service. Run the VODKA update wizard once to switch to this GitHub channel.
 
@@ -14,7 +18,7 @@ You only need the EXE for this update. See [compatibility and rollback](docs/upd
 
 ## Performance and compatibility
 
-This version reuses previously checked work in command recording and data reads. Rendering choices also depend on the selected adapter, driver, active settings and the shader code available at run time. A failed compatibility check keeps the regular path. The update does not turn down graphics settings or install mods. Performance varies by machine and scene.
+The 0.9.3 release reuses previously checked work in command recording and data reads. Rendering choices also depend on the selected adapter, driver, active settings and the shader code available at run time. A failed compatibility check keeps the regular path. The update does not turn down graphics settings or install mods. Performance varies by machine and scene.
 
 The original hardware requirements still apply. AMD support remains experimental. Performance on 8 GB cards has not been verified. A lower resolution may help on smaller cards. No specific frame rate is guaranteed.
 

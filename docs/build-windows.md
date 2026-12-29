@@ -22,7 +22,11 @@ cargo test --locked -p larp-hle --features continuation
 
 The normal Windows release build uses the `continuation` feature. The developer options for measuring alternative renderers are separate and should stay off for a release. Both executables carry the same commit prefix and UTC build stamp. Keep the corresponding replacement shaders and runtime files together. Run the full release gate and independent visual and motion comparisons before promoting a preview to stable.
 
-## Build the incremental updater
+## Test the 0.9.4 source preview
+
+See the [pipeline comparison](development/continuation-map.md) for the controlled experiment and [portable build guide](development/local-preview.md) for an isolated package. A local package is unsuitable for the stable update channel. Retain the verified update checks and version policy for any future stable build.
+
+## Reproduce the 0.9.2 to 0.9.3 migration wizard
 
 Start with the supported, unchanged Windows 0.9.2 package and a verified 0.9.3 release. Use a separate output directory. Keep the original and target files available throughout. Supply the full matching build stamp and both SHA-256 values from the reviewed release inventory.
 

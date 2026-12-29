@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.4 - Public source preview
+
+- Added optional startup warm-up for a bounded set of graphics pipelines selected from local control logs. Repeated descriptions share one attempt. The ordinary launch remains unchanged.
+- Restored first-use protection when the scratch command list fails after a pipeline bind.
+- Added an offline [stall analysis tool](scripts/pipeline-stalls.mjs), tests and [comparison instructions](docs/development/continuation-map.md). The tool never uploads logs.
+- Restored the portable preview guides needed by the existing packaging checks. No new game runtime or graphics setting is required.
+
+This is a source preview. Windows build, visual checks and performance verification remain outstanding.
+
 ## 0.9.3 - Independent Windows public preview
 
 Built on the original VODKA 0.9.2 by skuza and contributors. The VODKA wizard updates the Windows launcher and engine with rollback support. Future stable releases use the original **Update & Restart** flow from this GitHub repository. Reuses verified command and data reads and checks the selected renderer before enabling specialized paths. Player settings and saves stay in place.

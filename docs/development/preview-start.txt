@@ -1,0 +1,8 @@
+VODKA 0.9.4-local.1
+Independent Windows developer preview
+
+Keep this portable test folder separate from an installed copy. The test launcher has no automatic update channel. Close any existing session before launching a test copy. Keep your own backups and use separate saves.
+
+This archive should contain a matched launcher and engine. If an executable or a required runtime is missing, stop and check the build instructions. Do not replace files in a working installation.
+
+The selective startup experiment is optional and disabled on ordinary launches. This build carries no game content or private driver cache. No specific frame rate or 8 GB compatibility is guaranteed.

@@ -26,7 +26,7 @@ def fixture():
         **SIDE,
         "vodka.exe": ID,
         "vodka-launcher.exe": ID + b" local.1 Local preview builds have no update channel",
-        "CHANGELOG.md": b"# Changelog\n\n## 0.9.3 - Local performance preview\n",
+        "CHANGELOG.md": b"# Changelog\n\n## 0.9.4 - Local performance preview\n",
     }
 
 
@@ -60,7 +60,7 @@ class PreviewTests(unittest.TestCase):
             self.assertEqual(z.read("vodka-portable.txt"), p.MARKER)
             self.assertFalse(any(n.startswith("profiles/") for n in z.namelist()))
             self.assertEqual(len(z.namelist()), 208)
-            self.assertIn(b"0.9.3-local.1", z.read("Start here.txt"))
+            self.assertIn(b"0.9.4-local.1", z.read("Start here.txt"))
 
     def test_launcher_and_core_version_alignment(self):
         def read(key):
@@ -70,16 +70,16 @@ class PreviewTests(unittest.TestCase):
             ("larp", "apps/larp/Cargo.toml", "Cargo.lock"),
             ("larp-launcher", "launcher/src-tauri/Cargo.toml", "launcher/src-tauri/Cargo.lock"),
         ):
-            self.assertEqual(tomllib.loads(read(manifest))["package"]["version"], "0.9.3")
+            self.assertEqual(tomllib.loads(read(manifest))["package"]["version"], "0.9.4")
             packages = tomllib.loads(read(lock))["package"]
-            self.assertEqual([item["version"] for item in packages if item["name"] == name], ["0.9.3"])
+            self.assertEqual([item["version"] for item in packages if item["name"] == name], ["0.9.4"])
         for path in ("launcher/package.json", "launcher/src-tauri/tauri.conf.json"):
-            self.assertEqual(json.loads(read(path))["version"], "0.9.3")
-        self.assertEqual(p.NAME, "VODKA-0.9.3-local.1-win64.zip")
-        self.assertTrue(read("CHANGELOG.md").split("## ", 1)[1].startswith("0.9.3 "))
+            self.assertEqual(json.loads(read(path))["version"], "0.9.4")
+        self.assertEqual(p.NAME, "VODKA-0.9.4-local.1-win64.zip")
+        self.assertTrue(read("CHANGELOG.md").split("## ", 1)[1].startswith("0.9.4 "))
 
     def test_previous_release_cannot_be_relabeled(self):
-        files = {**fixture(), "CHANGELOG.md": b"# Changelog\n\n## 0.9.2 - Previous build\n"}
+        files = {**fixture(), "CHANGELOG.md": b"# Changelog\n\n## 0.9.3 - Previous build\n"}
         with self.assertRaisesRegex(ValueError, "version"):
             p.verify_input(*source(files), REV)
 

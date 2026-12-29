@@ -15,9 +15,100 @@ use super::{HostPipeline, Pending, startup_active};
 
 const SLOW: Duration = Duration::from_millis(1);
 
+// Optional graphics warm-up. Only a caller-supplied list of existing disk
+// names can select work. Never turn a malformed list into a full warm-up.
+const MAX_TARGETS: usize = 512;
+
+enum Selection {
+    Off,
+    All,
+    Graphics(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Target {
+    All,
+    Key(usize),
+}
+
+impl Selection {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "" | "0" => return Some(Self::Off),
+            "1" => return Some(Self::All),
+            _ => {}
+        }
+        let raw = value.strip_prefix("keys:")?;
+        if raw.len() > MAX_TARGETS * 33 - 1 {
+            return None;
+        }
+        let mut keys = Vec::new();
+        for name in raw.split(',') {
+            if name.len() != 32 || !name.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+                return None;
+            }
+            keys.push(name.to_owned());
+        }
+        keys.sort_unstable();
+        if keys.windows(2).any(|w| w[0] == w[1]) {
+            return None;
+        }
+        Some(Self::Graphics(keys))
+    }
+
+    fn target(&self, name: Option<&str>) -> Option<Target> {
+        match self {
+            Self::Off => None,
+            Self::All => Some(Target::All),
+            Self::Graphics(keys) => {
+                let name = name?;
+                keys.binary_search_by(|key| key.as_str().cmp(name)).ok().map(Target::Key)
+            }
+        }
+    }
+}
+
+fn selection() -> &'static Selection {
+    static CHOICE: OnceLock<Selection> = OnceLock::new();
+    CHOICE.get_or_init(|| {
+        let Some(raw) = std::env::var_os("LARP_PSO_PREBIND") else { return Selection::Off };
+        match raw.to_str().and_then(Selection::parse) {
+            Some(mode) => {
+                if let Selection::Graphics(keys) = &mode {
+                    tracing::info!(keys = keys.len(), limit = MAX_TARGETS, "PSO prebind: selected graphics pipelines");
+                }
+                mode
+            }
+            None => {
+                tracing::warn!("PSO prebind: invalid selection, disabled");
+                Selection::Off
+            }
+        }
+    })
+}
+
 pub(super) fn enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_PSO_PREBIND").is_some_and(|v| v == "1"))
+    !matches!(selection(), Selection::Off)
+}
+
+pub(super) fn target(name: Option<&str>) -> Option<Target> {
+    selection().target(name)
+}
+
+// Two workers can make separate host objects for the same description.
+// For the opt-in list, spend at most one startup attempt per description.
+#[derive(Default)]
+struct Claims([u64; MAX_TARGETS / 64]);
+
+impl Claims {
+    fn take(&mut self, target: Target) -> bool {
+        let Target::Key(i) = target else { return true };
+        let Some(word) = self.0.get_mut(i / 64) else { return false };
+        let bit = 1_u64 << (i % 64);
+        let fresh = *word & bit == 0;
+        *word |= bit;
+        fresh
+    }
 }
 
 fn eligible(pending: &Pending) -> bool {
@@ -123,6 +214,7 @@ impl Totals {
 
 #[derive(Default)]
 struct Pool {
+    claims: Claims,
     idle: Vec<Scratch>,
     active: usize,
     ended: bool,
@@ -131,13 +223,13 @@ struct Pool {
 
 static POOL: LazyLock<Mutex<Pool>> = LazyLock::new(Mutex::default);
 
-pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
+pub(super) fn record(pending: &Pending, p: &mut HostPipeline, target: Target) {
     if !eligible(pending) {
         return;
     }
     let idle = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.ended || pool.totals.failed != 0 {
+        if pool.ended || pool.totals.failed != 0 || !pool.claims.take(target) {
             return;
         }
         pool.active += 1;
@@ -156,6 +248,11 @@ pub(super) fn record(pending: &Pending, p: &mut HostPipeline) {
         Err(error) => (None, Some(error)),
     };
     let success = error.is_none();
+    if !success {
+        // Close can fail after SetPipelineState returned. The worker still
+        // owns the unpublished PSO. Restore the first-use guard before a draw.
+        p.first_bind = Default::default();
+    }
     let summary = {
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.totals.add(elapsed, success, worker_time);
@@ -211,6 +308,57 @@ pub(super) fn finish() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_warmup_and_disabled_modes_keep_their_meaning() {
+        for value in ["", "0"] {
+            assert_eq!(Selection::parse(value).unwrap().target(None), None);
+        }
+        let all = Selection::parse("1").unwrap();
+        let mut claims = Claims::default();
+        for name in [None, Some("anything"), None] {
+            let target = all.target(name).unwrap();
+            assert_eq!(target, Target::All);
+            assert!(claims.take(target));
+        }
+    }
+
+    #[test]
+    fn selected_prebind_uses_exact_blob_names_and_rejects_bad_lists() {
+        let a = "0000000000000000000000000000000a";
+        let b = "0000000000000000000000000000000b";
+        let c = "0000000000000000000000000000000c";
+        let selected = Selection::parse(&format!("keys:{b},{a}")).unwrap();
+        assert_eq!(selected.target(Some(a)), Some(Target::Key(0)));
+        assert_eq!(selected.target(Some(b)), Some(Target::Key(1)));
+        for name in [None, Some(""), Some(c), Some(&a[..31])] {
+            assert_eq!(selected.target(name), None);
+        }
+        for bad in ["keys:", "keys:0", "1 ", "on", "keys:1,", "keys: bad", "all"] {
+            assert!(Selection::parse(bad).is_none());
+        }
+        for bad in [format!("keys:{a},{a}"), format!("keys:{a},"), format!("keys:{a}0"),
+                    format!("keys:{}", a.to_uppercase()), format!("keys:{a},{}z", &b[..31])] {
+            assert!(Selection::parse(&bad).is_none());
+        }
+    }
+
+    #[test]
+    fn selected_prebind_is_bounded_even_with_duplicate_host_objects() {
+        let names = (0..=MAX_TARGETS).map(|i| format!("{i:032x}")).collect::<Vec<_>>();
+        let at_limit = format!("keys:{}", names[..MAX_TARGETS].join(","));
+        let filter = Selection::parse(&at_limit).unwrap();
+        assert!(Selection::parse(&format!("{at_limit},{}", names[MAX_TARGETS])).is_none());
+        let mut claims = Claims::default();
+        for (i, name) in names.iter().take(MAX_TARGETS).enumerate().rev() {
+            let key = filter.target(Some(name.as_str())).unwrap();
+            assert_eq!(key, Target::Key(i));
+            assert!(claims.take(key));
+            assert!(!claims.take(key));
+        }
+        assert!(!claims.take(Target::Key(MAX_TARGETS)));
+        assert!(!claims.take(Target::Key(usize::MAX)));
+    }
 
     #[test]
     fn setup_failure_cancelled_bind_and_failed_close_have_distinct_counts() {

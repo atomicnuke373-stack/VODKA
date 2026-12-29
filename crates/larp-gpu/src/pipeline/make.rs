@@ -625,12 +625,24 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
+        // The host blob name includes root, code and graphics state. Pending::key
+        // identifies a different object. Inspect the final name before moving
+        // it into the manifest, including the remake after a racing request.
+        let prebind_target = std::cell::Cell::new(None);
+        let take_name = || {
+            let name = super::blobs::take_last_name();
+            if prebind_on_worker && (is_compute || keep_preload) {
+                let graphics = if is_compute { None } else { name.as_deref() };
+                prebind_target.set(prebind::target(graphics));
+            }
+            name
+        };
         let warmed = warm_or_make(
             skip,
             || {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
-                let name = super::blobs::take_last_name();
+                let name = take_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
                         super::manifest::verified(&self.key, expected, name.as_deref())
@@ -650,7 +662,7 @@ impl Pending {
                 forget_described();
                 let made = host();
                 if made.is_some() {
-                    let name = super::blobs::take_last_name();
+                    let name = take_name();
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
                 }
                 made
@@ -682,8 +694,8 @@ impl Pending {
         if keep {
             // No queue lock here. Only startup workers may exercise a retained
             // PSO while it is private, before publishing it to draw/dispatch.
-            if prebind_on_worker && (compute || keep_preload) && let Some(p) = made.as_mut() {
-                prebind::record(self, p);
+            if let (Some(target), Some(p)) = (prebind_target.get(), made.as_mut()) {
+                prebind::record(self, p, target);
             }
             let kept = if compute {
                 &KEPT_COMPUTE
