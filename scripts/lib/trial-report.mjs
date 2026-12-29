@@ -404,7 +404,8 @@ export function reader() {
                 !/\bchecked \d+, different 0\s*$/.test(raw))) {
             fail("Stored data comparison failed.");
         }
-        if (raw.includes("DXR build order mismatch") || raw.includes("DXR destination order mismatch")) {
+        if (raw.includes("DXR build order mismatch") || raw.includes("DXR destination order mismatch") ||
+            raw.includes("DXR scratch range mismatch")) {
             fail("Ray-tracing build comparison failed.");
         }
         if (raw.includes("card refresh search mismatch")) fail("Submission check failed.");

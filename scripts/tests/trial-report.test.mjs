@@ -683,6 +683,7 @@ test("v7 keeps proposed refresh windows out of live work", () => {
         assert.throws(() => read(detail(1, one) + detail(2, { ...two, [key]: 1n })), TrialError);
     }
     for (const text of ["card refresh search mismatch", "card refresh searches since startup mismatch=1",
+        "WARN DXR scratch range mismatch, using the original span",
         "WARN DXR destination order mismatch, using the original resources",
         "WARN DXR build order mismatch, using the original waits"]) {
         for (const log of [text + "\r\n" + detail(1), detail(1) + text + "\n" + detail(2), detail(1) + text + "\n"]) {

@@ -1834,7 +1834,7 @@ mod generation_tests {
             access.recheck_scratch(dest, gpu, range, 1024)?;
             Some(v.record_on(1024, true, 3))
         };
-        assert!(super::title_scratch(0, &[], 256, true).is_err());
+        assert!(super::title_scratch(0, |_| panic!("no range for null scratch"), 256, true).is_err());
         assert!(prepare(super::checked_title_scratch(0x1001, 1024, 256)).is_none());
         assert!(prepare(super::checked_title_scratch(0x1000, 512, 256)).is_none());
         assert!(!COPY_ACCESS.lock().unwrap().contains_key(&dest));
@@ -4138,6 +4138,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // the call begins.
     let scratches: smallvec::SmallVec<[u64; 16]> =
         (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mut ranges = build_order::scratch::Ranges::new(&scratches);
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
     let ordered_scratches = ordered_scratch_addresses(&scratches);
     let mut jobs = Vec::new();
     for i in 0..count {
@@ -4173,8 +4176,12 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             };
             let scratch_need = job.scratch_size(standing.is_some());
             let full_tlas = job.top && ready.rt_host.full_tlas_builds;
-            let Ok(scratch) = title_scratch(scratches[i as usize], &ordered_scratches, scratch_need, full_tlas)
-            else { continue };
+            let at = scratches[i as usize];
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let range = |left| ranges.range(i as usize, left);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let range = |left| scratch_range(&ordered_scratches, at, left);
+            let Ok(scratch) = title_scratch(at, range, scratch_need, full_tlas) else { continue };
             let Some(placement) = placed(dest, need, job.top, what) else { continue };
             job.placement = placement;
             job.scratch = scratch;
@@ -4209,15 +4216,17 @@ fn checked_title_scratch(gpu: u64, range: u64, need: u64) -> Option<(u64, u64)> 
 /// The scratch the title gave the build: its address `at` in the
 /// title's scratch buffer (`rt_BuildBvhBatch_dup` hands each build of a batch the next range
 /// of it, on 256 bytes, of the size its prebuild returned, the host's), as the host address
-/// of the buffer's copy, and the bytes to the next build's range in the same call (`all`, the
-/// sorted scratch addresses) or to the buffer's end. The title's buffer is memory the card
+/// of the buffer's copy, and the bytes to the next build's range in the same call (`available` clips
+/// the range using the sorted snapshot) or to the buffer's end. The title's buffer is memory the card
 /// owns (`gbuf_new_rw_transient`: the alias pool or the write-combined heap), whose copy is a
 /// buffer in the card's memory with unordered access that nothing copies in or out
 /// (`crate::shadow`, `owned_copy`), kept by the list it is used on; between batches that
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted, when missing, unowned or misaligned. A short range is refused
 /// except for full TLAS builds, which can use private scratch (Ok(None)).
-fn title_scratch(at: u64, all: &[u64], need: u64, full_tlas: bool) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
+fn title_scratch(
+    at: u64, available: impl FnOnce(u64) -> u64, need: u64, full_tlas: bool,
+) -> Result<Option<(u64, u64, ID3D12Resource)>, ()> {
     if at == 0 {
         C[C_SCRATCH_NONE].fetch_add(1, Ordering::Relaxed);
         return Err(());
@@ -4234,7 +4243,7 @@ fn title_scratch(at: u64, all: &[u64], need: u64, full_tlas: bool) -> Result<Opt
         return Err(());
     };
     let left = copy.left(at);
-    let range = scratch_range(all, at, left);
+    let range = available(left);
     let gpu = copy.gpu(at);
     if private_tlas_scratch(full_tlas, gpu, range, need) {
         return Ok(None);

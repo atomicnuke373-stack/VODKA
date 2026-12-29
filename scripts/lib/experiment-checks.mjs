@@ -832,6 +832,18 @@ const buildOrder = [
     ]),
 ];
 
+const scratchBase = ["rt::build_batch_tests::scratch_ranges_follow_address_order_and_ignore_duplicate_starts"];
+const scratchTests = [
+    ...scratchBase,
+    ...names("rt::build_order::scratch::tests", [
+        "short_calls_and_unrelated_modes_keep_the_reference",
+        "repeated_addresses_never_reuse_the_allocation_bound",
+        "both_neighbors_and_skipped_rows_preserve_strict_successors",
+        "repeated_misses_disable_only_the_current_call",
+        "shuffled_and_sparse_calls_match_an_independent_minimum_scan",
+    ]),
+];
+
 const targetTests = names("rt::build_order::targets::tests", [
     "destination_indices_keep_first_seen_rows_and_all_pointer_bits",
     "overflow_stops_after_the_first_resource_that_requires_a_global_wait",
@@ -1118,6 +1130,9 @@ export function plan() {
         suite("Build target diagnostics", gpu, "compiler-trials,diagnostics", targetTests),
         suite("Build target WARP", gpu, "compiler-trials", [targetTest], targetMarker),
         suite("Build target WARP diagnostics", gpu, "compiler-trials,diagnostics", [targetTest], targetMarker),
+        suite("Scratch spans continuation", gpu, "continuation", scratchBase),
+        suite("Scratch spans", gpu, "compiler-trials", scratchTests),
+        suite("Scratch span diagnostics", gpu, "compiler-trials,diagnostics", scratchTests),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

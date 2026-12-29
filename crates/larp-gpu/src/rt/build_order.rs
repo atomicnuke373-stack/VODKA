@@ -1,6 +1,7 @@
 //! CPU bookkeeping for DXR build waits. Track results and scratch
 //! independently. Leave the GPU barriers, input order and host cap alone.
 
+pub(super) mod scratch;
 pub(super) mod targets;
 
 use super::BuildBatch;
@@ -13,6 +14,7 @@ enum Mode {
     Inline,
     Runs,
     Borrow,
+    Scratch,
     Combined,
     Check,
 }
@@ -22,6 +24,7 @@ fn choose(value: Option<&str>, diagnostics: bool) -> Option<Mode> {
         "inline" => Some(Mode::Inline),
         "runs" => Some(Mode::Runs),
         "borrow" => Some(Mode::Borrow),
+        "scratch" => Some(Mode::Scratch),
         "combined" => Some(Mode::Combined),
         "check" if diagnostics => Some(Mode::Check),
         _ => None,
@@ -162,7 +165,7 @@ impl Order {
     }
 
     fn with_mode(reference: BuildBatch, mode: Option<Mode>) -> Self {
-        let mode = mode.filter(|m| *m != Mode::Borrow);
+        let mode = mode.filter(|m| !matches!(*m, Mode::Borrow | Mode::Scratch));
         Self { reference, trial: mode.map(|mode| (mode, Window::default())) }
     }
 
@@ -223,6 +226,8 @@ mod tests {
         assert_eq!(choose(Some("inline"), false), Some(Mode::Inline));
         assert_eq!(choose(Some("runs"), false), Some(Mode::Runs));
         assert_eq!(choose(Some("borrow"), false), Some(Mode::Borrow));
+        assert_eq!(choose(Some("scratch"), false), Some(Mode::Scratch));
+        assert!(Order::with_mode(BuildBatch::default(), Some(Mode::Scratch)).trial.is_none());
         assert_eq!(choose(Some("combined"), false), Some(Mode::Combined));
         assert!(Order::with_mode(BuildBatch::default(), Some(Mode::Borrow)).trial.is_none());
     }
