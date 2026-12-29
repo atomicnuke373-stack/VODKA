@@ -832,6 +832,14 @@ const buildOrder = [
     ]),
 ];
 
+const targetTests = names("rt::build_order::targets::tests", [
+    "destination_indices_keep_first_seen_rows_and_all_pointer_bits",
+    "overflow_stops_after_the_first_resource_that_requires_a_global_wait",
+    "global_paths_never_poll_the_deferred_list_and_check_keeps_the_original",
+]);
+const targetTest = "rt::build_order::targets::tests::warp_matches_destination_barriers_and_the_first_global_overflow";
+const targetMarker = "WARP build targets verified 21 resource lists across global and scoped barriers";
+
 const refreshControl = [
     "pipeline::manifest::tests::runtime_trials_preserve_the_same_warm_entries",
     ...names("host::lazy_touch_and_submit_tests", [
@@ -1106,6 +1114,10 @@ export function plan() {
         suite("Build ordering continuation", gpu, "continuation", buildControl),
         suite("Build ordering", gpu, "compiler-trials", buildOrder),
         suite("Build ordering diagnostics", gpu, "compiler-trials,diagnostics", buildOrder),
+        suite("Build targets", gpu, "compiler-trials", targetTests),
+        suite("Build target diagnostics", gpu, "compiler-trials,diagnostics", targetTests),
+        suite("Build target WARP", gpu, "compiler-trials", [targetTest], targetMarker),
+        suite("Build target WARP diagnostics", gpu, "compiler-trials,diagnostics", [targetTest], targetMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

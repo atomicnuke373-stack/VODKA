@@ -45,14 +45,14 @@ The first command only prints the plan and works on other platforms. The second 
 | Triangle copies | Ten tests in each trial build |
 | Packed index reads | Seven tests in each trial build |
 | Card refresh searches | Eight continuation controls and 15 tests in each trial build |
-| Ray-tracing build order | Four continuation controls and 11 tests in each trial build |
+| Ray-tracing build order | Four continuation controls and 11 tests in each trial build, plus three resource selection checks in each trial build |
 | Submission boundaries | 12 continuation controls, 28 trial tests and 29 in diagnostics |
 | Pipeline file reads and queue | 14 continuation controls and 28 tests in each trial build |
 | Disk to RAM storage | The 13 checks included in each streaming suite also run with diagnostics |
-| WARP | Twenty separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot and scan fence tests |
+| WARP | Twenty-two separate runs with their exact completion messages, including both builds of the clamp, split, geometry, instance, resource ownership, heap upload, fed snapshot, build target and scan fence tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 1342 Rust test executions including repeated controls, 58 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 1350 Rust test executions including repeated controls, 58 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -233,7 +233,7 @@ For the control, leave every switch below unset. For the first combined comparis
 | `LARP_RT_INPUT_WRITES` | `span` | `changed`, `word` |
 | `LARP_RT_TRIANGLE_COPIES` | `pairs` | `shared` |
 | `LARP_RT_PACKED_READS` | `blocks` | `words` |
-| `LARP_RT_BUILD_ORDER` | `runs` | `inline` and diagnostics-only `check` |
+| `LARP_RT_BUILD_ORDER` | `combined` | `inline`, `runs`, `borrow` and diagnostics-only `check` |
 | `LARP_CARD_REFRESH_SEARCH` | `owner` | `resume` and diagnostics-only `check` |
 | `LARP_ROOT_CONSTANT_SCAN` | `both` | `index`, `groups` |
 | `LARP_PSO_HOLD_REUSE` | `combined` | `paired`, `roots`, `repeat`, `eager` |

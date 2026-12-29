@@ -1,6 +1,8 @@
 //! CPU bookkeeping for DXR build waits. Track results and scratch
 //! independently. Leave the GPU barriers, input order and host cap alone.
 
+pub(super) mod targets;
+
 use super::BuildBatch;
 use smallvec::SmallVec;
 use std::collections::BTreeMap;
@@ -10,6 +12,8 @@ use std::sync::OnceLock;
 enum Mode {
     Inline,
     Runs,
+    Borrow,
+    Combined,
     Check,
 }
 
@@ -17,6 +21,8 @@ fn choose(value: Option<&str>, diagnostics: bool) -> Option<Mode> {
     match value? {
         "inline" => Some(Mode::Inline),
         "runs" => Some(Mode::Runs),
+        "borrow" => Some(Mode::Borrow),
+        "combined" => Some(Mode::Combined),
         "check" if diagnostics => Some(Mode::Check),
         _ => None,
     }
@@ -156,6 +162,7 @@ impl Order {
     }
 
     fn with_mode(reference: BuildBatch, mode: Option<Mode>) -> Self {
+        let mode = mode.filter(|m| *m != Mode::Borrow);
         Self { reference, trial: mode.map(|mode| (mode, Window::default())) }
     }
 
@@ -189,7 +196,7 @@ mod tests {
 
     fn compare(limit: u32, serial: bool, rows: &[Row]) -> Vec<bool> {
         let mut reference = BuildBatch::configured(limit, serial);
-        let mut arms = [None, Some(Mode::Inline), Some(Mode::Runs), Some(Mode::Check)]
+        let mut arms = [None, Some(Mode::Inline), Some(Mode::Runs), Some(Mode::Borrow), Some(Mode::Combined), Some(Mode::Check)]
             .map(|mode| Order::with_mode(BuildBatch::configured(limit, serial), mode));
         let mut waits = Vec::new();
         for (i, &(t, at, size, s, need)) in rows.iter().enumerate() {
@@ -215,6 +222,9 @@ mod tests {
         assert_eq!(choose(Some("check"), true), Some(Mode::Check));
         assert_eq!(choose(Some("inline"), false), Some(Mode::Inline));
         assert_eq!(choose(Some("runs"), false), Some(Mode::Runs));
+        assert_eq!(choose(Some("borrow"), false), Some(Mode::Borrow));
+        assert_eq!(choose(Some("combined"), false), Some(Mode::Combined));
+        assert!(Order::with_mode(BuildBatch::default(), Some(Mode::Borrow)).trial.is_none());
     }
 
     #[test]

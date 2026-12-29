@@ -6714,13 +6714,18 @@ struct AcceptedBuild<'p> {
     structure: Structure,
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+use build_order::targets::Targets as BuildResources;
+#[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+type BuildResources = Vec<ID3D12Resource>;
+
 /// Where [`publish_builds`] puts what [`record_jobs`] goes on with.
 struct PublishedInto<'a> {
     list: u64,
     writes: &'a mut Vec<(usize, Arc<Range>)>,
     scratch_len: &'a mut u64,
     build_memory: &'a mut Vec<(Result<u64, u64>, u64, u64)>,
-    build_resources: &'a mut Vec<ID3D12Resource>,
+    build_resources: &'a mut BuildResources,
     slots: &'a mut u32,
     recording: &'a mut Recordings,
     descs: &'a mut Vec<(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<SizeSlot>)>,
@@ -6780,6 +6785,9 @@ fn publish_builds(accepted: &mut Vec<AcceptedBuild<'_>>, into: &mut PublishedInt
                 }
             };
             into.build_memory.push((scratch, b.need, b.structure.size));
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            into.build_resources.record(&b.structure.resource);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
             collect_build_resource(into.build_resources, &b.structure.resource);
             // Its compacted size's qword.
             let slot = b.post.map(|p| {
@@ -7090,7 +7098,7 @@ fn record_jobs(
     let mut descs = Vec::new();
     // The distinct destination resources of `descs`, for scoped UAV barriers
     // around the builds (several builds may share one block resource).
-    let mut build_resources: Vec<ID3D12Resource> = Vec::new();
+    let mut build_resources = BuildResources::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
     // offset in it, for a rehydrate or a short full-TLAS range).
     let mut build_memory = Vec::new();
@@ -7465,6 +7473,8 @@ fn record_jobs(
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
     // A scoped preparation wait covered the inputs, but not prior
     // traversals of the destinations. Always order those before overwriting.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let build_resources = build_resources.finish(&recording.writes);
     let destinations = build_resources.iter().chain(scratch.as_ref());
     let mut before = if !passes {
         rt_barriers(scoped, destinations.clone().chain(inputs.clone()).chain((!writes.is_empty()).then_some(pool)))
@@ -8762,6 +8772,8 @@ impl UavResources {
     }
 }
 
+const SCOPED_UAV_LIMIT: usize = 32;
+
 /// One scoped UAV barrier per distinct resource, in first-seen order.
 /// Large rehydrates use one global barrier once more than 32 are needed.
 fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
@@ -8769,7 +8781,7 @@ fn scoped_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resourc
     let mut barriers = Vec::new();
     for resource in resources {
         if seen.insert(resource) {
-            if barriers.len() == 32 {
+            if barriers.len() == SCOPED_UAV_LIMIT {
                 return vec![uav_barrier()];
             }
             barriers.push(resource_uav_barrier(resource));
@@ -12046,7 +12058,8 @@ mod cpu_overhaul_tests {
             accepted(2, twice, Some(replaced[1]), &resource),
             accepted(3, fresh, None, &resource),
         ];
-        let (mut writes, mut scratch_len, mut build_memory, mut build_resources) = (Vec::new(), 0u64, Vec::new(), Vec::new());
+        let (mut writes, mut scratch_len, mut build_memory) = (Vec::new(), 0u64, Vec::new());
+        let mut build_resources = super::BuildResources::new();
         let (mut slots, mut recording, mut descs) = (0u32, Recordings::default(), Vec::new());
         #[cfg(feature = "diagnostics")]
         let mut published = Vec::new();

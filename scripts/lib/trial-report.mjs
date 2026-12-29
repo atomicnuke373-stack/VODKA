@@ -404,7 +404,9 @@ export function reader() {
                 !/\bchecked \d+, different 0\s*$/.test(raw))) {
             fail("Stored data comparison failed.");
         }
-        if (raw.includes("DXR build order mismatch")) fail("Ray-tracing build comparison failed.");
+        if (raw.includes("DXR build order mismatch") || raw.includes("DXR destination order mismatch")) {
+            fail("Ray-tracing build comparison failed.");
+        }
         if (raw.includes("card refresh search mismatch")) fail("Submission check failed.");
         if (raw.includes("refresh summaries since startup") || raw.includes("card refresh searches since startup")) {
             const counts = raw.split(/\s+/).filter(s => s.startsWith("mismatch="));
