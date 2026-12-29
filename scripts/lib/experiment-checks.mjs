@@ -349,6 +349,8 @@ const nodeSuites = [
         "v21 refuses incomplete, inconsistent or mixed counter records",
         "v22 distinguishes compaction lookup routes from reference comparisons",
         "v22 rejects any rank mismatch and refuses mixed or damaged samples",
+        "v23 separates mip query misses, checks and both reuse paths",
+        "v23 rejects any mip footprint mismatch and refuses mixed or damaged samples",
         "published Rust field names and the reader agree",
     ]],
     ["trial-plan", [
@@ -366,6 +368,7 @@ const nodeSuites = [
         "texture metadata work depends on local hits or replacements",
         "budget coverage keeps full and pending reads out of shortcut counts",
         "compaction coverage requires an indexed or repeated lookup",
+        "mip coverage distinguishes layer reuse from exact worker hits",
     ]],
     ["experiment-checks", [
         "all selectors are literal, bounded, isolated and checked",
@@ -823,6 +826,45 @@ const compactTrial = [
         "a_bad_index_or_hint_is_counted_and_never_drives_diagnostic_placement",
     ]),
 ];
+
+const mipControl = [
+    ...names("mips::cpu_mip_tests", [
+        "cpu_upload_groups_keep_alignment_and_subresources_after_gpu_declines",
+        "tight_and_padded_uploads_match_array_and_relocated_block_rows",
+        "incompatible_or_incomplete_mip_zero_leaves_upload_for_fallback",
+    ]),
+    ...names("mips::read_tests", [
+        "cancelled_split_read_closes_only_after_both_halves_land_in_reverse_order",
+        "dropping_a_split_read_without_landing_it_leaves_the_change_pending",
+    ]),
+    ...names("mips::volume_tests", [
+        "wrapping_mip_range_cannot_publish_a_volume",
+        "refused_first_read_does_not_publish_an_empty_volume",
+        "refused_growth_cannot_supply_a_retained_level_to_the_next_growth",
+        "whole_read_recovers_after_refused_hand_out_or_growth_in_fifo_order",
+        "queued_drop_can_be_the_last_whole_source_before_a_failed_growth",
+        "non_volume_growth_still_uses_only_the_requested_delta",
+    ]),
+];
+const mipTrial = [
+    ...mipControl,
+    ...names("mips::footprints::tests", [
+        "each_option_requires_explicit_native_trials",
+        "every_description_field_and_device_are_in_the_full_key",
+        "new_offsets_preserve_unpadded_row_size_and_never_add_it_twice",
+        "unsupported_descriptions_invalid_indices_and_offset_overflow_reach_driver",
+        "empty_and_inconsistent_results_are_never_reused",
+        "collisions_never_alias_a_level_resource_or_device",
+        "replacement_starts_empty_and_a_hit_keeps_the_hot_group",
+        "layers_stay_in_their_batch_and_exact_entries_stay_on_the_worker",
+        "nested_queries_release_the_cache_before_calling_the_driver",
+    ]),
+];
+const mipDiagnostic = [...mipTrial,
+    "mips::footprints::tests::mismatches_return_the_real_query_and_disable_the_rest_of_the_batch",
+];
+const mipWarp = "mips::footprints::tests::warp_layouts_preserve_the_driver_answer_for_padded_arrays_and_block_rows";
+const mipMarker = "WARP verified 1200 mip footprint queries including arrays and compressed rows";
 
 const bufferControl = names("heaps::tests", [
     "free_mb_sums_fragments_and_spares_before_rounding_and_skips_released_heaps",
@@ -1498,6 +1540,11 @@ export function plan() {
         suite("Compaction lookup", gpu, "compiler-trials", compactTrial),
         suite("Compaction diagnostics", gpu, "compiler-trials,diagnostics", compactTrial),
         cacheCompatibility(),
+        suite("Mip layout control", gpu, "continuation", mipControl),
+        suite("Mip layout", gpu, "compiler-trials", mipTrial),
+        suite("Mip layout diagnostics", gpu, "compiler-trials,diagnostics", mipDiagnostic),
+        suite("Mip layout WARP", gpu, "compiler-trials", [mipWarp], mipMarker),
+        suite("Mip layout WARP diagnostics", gpu, "compiler-trials,diagnostics", [mipWarp], mipMarker),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

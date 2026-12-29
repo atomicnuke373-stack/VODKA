@@ -137,6 +137,7 @@ counters! {
     TX_QUERY, TX_LOCAL, TX_SHARED, TX_DRIVER, TX_INVALID, TX_CLEAR, TX_STORE, TX_REPLACE, TX_RACE, TX_BYPASS,
     TB_TOTAL_FAST, TB_TOTAL_FULL, TB_TOTAL_DUE, TB_PAGE_FAST, TB_PAGE_FULL, TB_PAGE_DUE,
     CR_INDEXED, CR_REPEATED, CR_LINEAR, CR_CHECKED, CR_PROBES, CR_ORIGINAL, CR_MISMATCH,
+    FP_EXACT, FP_LAYER, FP_DRIVER, FP_BYPASS, FP_CHECKED, FP_UPLOAD, FP_READ, FP_MISMATCH,
 }
 
 #[cfg(any(test, all(feature = "compiler-trials", not(feature = "continuation"))))]
@@ -188,7 +189,7 @@ pub(crate) fn split(parts: u32, grouped: bool) {
 }
 
 fn line(phase: &str, sample: u64, fields: &[(&str, &Counter)]) -> String {
-    let mut text = format!("VODKA trials v22 phase={phase} sample={sample}");
+    let mut text = format!("VODKA trials v23 phase={phase} sample={sample}");
     for &(name, counter) in fields {
         let value = counter.0.load(Relaxed);
         let _ = write!(text, " {name}={value}");
@@ -246,7 +247,7 @@ mod tests {
         a.record(false, 7000);
         b.record(true, 0);
         let fields = [("A", &a), ("B", &b)];
-        assert_eq!(line("prepare", 1, &fields), "VODKA trials v22 phase=prepare sample=1 A=0 B=0");
+        assert_eq!(line("prepare", 1, &fields), "VODKA trials v23 phase=prepare sample=1 A=0 B=0");
         std::thread::scope(|scope| {
             for i in 1..=4u64 {
                 let a = &a;
@@ -261,7 +262,7 @@ mod tests {
         for sample in [2, 3] {
             assert_eq!(
                 line("play", sample, &fields),
-                format!("VODKA trials v22 phase=play sample={sample} A=10000 B=4398046511104")
+                format!("VODKA trials v23 phase=play sample={sample} A=10000 B=4398046511104")
             );
         }
     }
@@ -315,7 +316,7 @@ mod tests {
             assert!(names.insert(name));
             assert!(slots.insert(std::ptr::from_ref(counter)));
         }
-        assert_eq!(names.len(), 360);
+        assert_eq!(names.len(), 368);
         assert_eq!(line("play", 1, FIELDS).split_whitespace().count(), names.len() + 5);
     }
 }

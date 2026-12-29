@@ -233,6 +233,10 @@ const compactGroups = [...budgetReadGroups, ["LARP_COMPACT_LOOKUP", ["CR_INDEXED
     ["CR_LINEAR", "CR_CHECKED", "CR_PROBES", "CR_ORIGINAL", "CR_MISMATCH"]]];
 export const compactNames = Object.freeze([...budgetReadNames, "CR_INDEXED", "CR_REPEATED", "CR_LINEAR",
     "CR_CHECKED", "CR_PROBES", "CR_ORIGINAL", "CR_MISMATCH"]);
+const footprintGroups = [...compactGroups, ["LARP_MIP_FOOTPRINTS", ["FP_EXACT", "FP_LAYER"], [],
+    ["FP_DRIVER", "FP_BYPASS", "FP_CHECKED", "FP_UPLOAD", "FP_READ", "FP_MISMATCH"]]];
+export const footprintNames = Object.freeze([...compactNames, "FP_EXACT", "FP_LAYER", "FP_DRIVER",
+    "FP_BYPASS", "FP_CHECKED", "FP_UPLOAD", "FP_READ", "FP_MISMATCH"]);
 const buildFailures = ["ORDER_MISMATCH", "TARGET_MISMATCH", "SPAN_MISMATCH"];
 
 const invalidSubmissions = ["CUT_MISMATCH", "CUT_ORDER", "CUT_DEPENDENCY", "CUT_UNMATCHED"];
@@ -273,6 +277,7 @@ const versions = new Map([
     schema(20, textureInfoNames, textureInfoGroups),
     schema(21, budgetReadNames, budgetReadGroups),
     schema(22, compactNames, compactGroups),
+    schema(23, footprintNames, footprintGroups),
 ]);
 const limit = (1n << 64n) - 1n;
 const target = "larp_gpu::trial_counts: ";
@@ -590,6 +595,13 @@ function describe(values, { revision, fields, definitions }) {
             mismatch: counts.CR_MISMATCH,
         };
     }
+    if (revision >= 23) {
+        report.mipFootprints = {
+            exact: counts.FP_EXACT, layers: counts.FP_LAYER, misses: counts.FP_DRIVER, bypass: counts.FP_BYPASS,
+            checked: counts.FP_CHECKED, uploads: counts.FP_UPLOAD, readbacks: counts.FP_READ,
+            mismatch: counts.FP_MISMATCH,
+        };
+    }
     return report;
 }
 
@@ -690,6 +702,9 @@ export function reader() {
         }
         if (valid.has("ZLIB_FAILED") && current.ZLIB_FAILED !== 0n) {
             fail("Late peer destination write failed.");
+        }
+        if (valid.has("FP_MISMATCH") && current.FP_MISMATCH !== 0n) {
+            fail("Mip footprint comparison failed.");
         }
         if (valid.has("CR_MISMATCH") && current.CR_MISMATCH !== 0n) {
             fail("Compaction rank comparison failed.");

@@ -2588,19 +2588,33 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod footprints;
+
+type Footprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+
+#[cfg(any(not(feature = "compiler-trials"), feature = "continuation", feature = "diagnostics"))]
+fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<Footprint> {
+    device_footprint(&crate::host::host()?.device, d, sub, 0)
+}
+
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
-fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
-    let host = crate::host::host()?;
+fn device_footprint(
+    device: &ID3D12Device,
+    d: &D3D12_RESOURCE_DESC,
+    sub: u32,
+    base: u64,
+) -> Option<Footprint> {
     let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
     let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
     // SAFETY: outputs for one subresource.
     unsafe {
-        host.device.GetCopyableFootprints(
+        device.GetCopyableFootprints(
             d,
             sub,
             1,
-            0,
+            base,
             Some(&mut footprint),
             Some(&mut rows),
             Some(&mut row_bytes),
@@ -2770,12 +2784,22 @@ fn detile(
     }
     // Final offsets come from GPU preparation or group_cpu_parts.
     let mut cpu_parts = Vec::with_capacity(pieces.len());
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mut lookups = crate::host::host().map(|host| {
+        (&host.device, footprints::Batch::new(footprints::mode(), &host.device, hosted.desc(), false))
+    });
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
             d.misplaced = true;
             continue;
         };
-        let Some((f, rows, row_bytes, n)) = footprint(hosted.desc(), sub) else {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let result = lookups.as_mut().and_then(|(device, cache)| {
+            cache.get(sub, 0, || device_footprint(device, hosted.desc(), sub, 0))
+        });
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let result = footprint(hosted.desc(), sub);
+        let Some((f, rows, row_bytes, n)) = result else {
             d.misplaced = true;
             continue;
         };
@@ -4597,6 +4621,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
 /// Other CPU readers only need the existing per-kind diagnostic.
 fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
+    // Resolve the opt-in before the handles lock, including on a retry.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let layout_mode = footprints::mode();
     enum Got {
         Image(CpuImage),
         Card(Arc<Hosted>, Plan),
@@ -4619,7 +4646,11 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
         if let Some(landing) = &l.landing {
             return Ok(Got::Wait(landing.clone()));
         }
-        let Some(plan) = plan(&shape, &hosted, level) else {
+        let Some(plan) = plan(
+            &shape, &hosted, level,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            layout_mode,
+        ) else {
             return Err(unread(NOT_READ, detail, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it")));
         };
         let missing = |sub| unread(NOT_READ, detail, || {
@@ -4787,7 +4818,11 @@ impl Plan {
 }
 
 /// The [`Plan`] of title level `level` of `hosted` (of `shape`).
-fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
+fn plan(
+    shape: &Shape, hosted: &Hosted, level: u32,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    mode: footprints::Mode,
+) -> Option<Plan> {
     let host = crate::host::host()?;
     let d = hosted.desc();
     let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
@@ -4795,19 +4830,20 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     let (base, _) = shape.levels();
     let mut parts = Vec::with_capacity(slices as usize);
     let (mut total, mut rows, mut row_bytes) = (0u64, 0u32, 0u64);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mut lookups = footprints::Batch::new(mode, &host.device, d, true);
     for slice in 0..slices {
         let sub = subresource(shape, hosted, level, slice)?;
-        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut bytes = 0u64;
-        total = total.next_multiple_of(PLACEMENT);
-        // SAFETY: outputs for one subresource.
-        unsafe {
-            host.device.GetCopyableFootprints(d, sub, 1, total, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes));
-        }
-        if bytes == u64::MAX || bytes == 0 {
-            return None;
-        }
-        total += bytes;
+        total = total.checked_add(PLACEMENT - 1)? & !(PLACEMENT - 1);
+        let raw = || device_footprint(&host.device, d, sub, total);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let result = lookups.get(sub, total, raw);
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let result = raw();
+        let (f, r, size, bytes) = result?;
+        rows = r;
+        row_bytes = size;
+        total = total.checked_add(bytes)?;
         parts.push((sub, f));
     }
     let host_level = level.checked_sub(base)?;

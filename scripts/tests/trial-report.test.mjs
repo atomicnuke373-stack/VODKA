@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { readFileSync } from "node:fs";
-import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, reader, TrialError } from "../lib/trial-report.mjs";
+import { names, allNames, recordingNames, transferNames, routeNames, submissionNames, detailNames, buildNames, blockNames, positionNames, directNames, barrierNames, scatterNames, workerNames, chunkNames, transientNames, heapNames, peerNames, layoutNames, textureInfoNames, budgetReadNames, compactNames, footprintNames, reader, TrialError } from "../lib/trial-report.mjs";
 
 function sample(n, values = {}, phase = "play") {
     const title = "2026-01-01T00:00:05Z  INFO larp_gpu::trial_counts: VODKA trials v1";
@@ -1556,16 +1556,63 @@ test("v22 rejects any rank mismatch and refuses mixed or damaged samples", () =>
     }
 });
 
+function mipSample(n, values = {}) {
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v23 phase=play sample=" + n + " ";
+    return prefix + footprintNames.map(k => k + "=" + (values[k] ?? 0)).join(" ") + "\r\n";
+}
+
+test("v23 separates mip query misses, checks and both reuse paths", () => {
+    const key = "LARP_MIP_FOOTPRINTS";
+    const first = { FP_DRIVER: 9007199254740995n, FP_BYPASS: 9 };
+    const r = read(mipSample(1, first) + mipSample(2, {
+        FP_DRIVER: first.FP_DRIVER + 4n, FP_BYPASS: 11, FP_EXACT: 3, FP_LAYER: 15,
+        FP_CHECKED: 18, FP_READ: 5, FP_UPLOAD: 13, CR_INDEXED: 1,
+    }));
+    assert.equal(r.format, "vodka-trials-v23");
+    assert.equal(r.scored, false);
+    assert.equal(r.hardwareVerified, false);
+    const d = r.afterFirstSample;
+    assert.ok(d.work.includes(key));
+    assert.deepEqual(d.fallback, []);
+    assert.equal(d.compactLookup.indexed, "1");
+    assert.deepEqual(d.mipFootprints, {
+        exact: "3", layers: "15", misses: "4", bypass: "2", checked: "18",
+        uploads: "13", readbacks: "5", mismatch: "0",
+    });
+    assert.deepEqual(read(mipSample(1, first)).cumulative.observed, [key]);
+    assert.deepEqual(read(mipSample(1, { FP_CHECKED: 1 })).cumulative.work, []);
+    assert.equal(r.cumulative.mipFootprints.misses, String(first.FP_DRIVER + 4n));
+    assert.equal(read(compactLookup(1)).cumulative.mipFootprints, undefined);
+});
+
+test("v23 rejects any mip footprint mismatch and refuses mixed or damaged samples", () => {
+    for (const key of [...rejectedBuilds, "FP_MISMATCH", "CR_MISMATCH", "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "ZLIB_FAILED"]) {
+        assert.throws(() => read(mipSample(1, { [key]: 1 })), TrialError);
+        assert.throws(() => read(mipSample(1) + mipSample(2, { [key]: 1 })), TrialError);
+    }
+    for (const raw of [mipSample(1) + compactLookup(2), compactLookup(1) + mipSample(2)]) {
+        assert.throws(() => read(raw), TrialError);
+    }
+    for (const key of footprintNames.slice(compactNames.length)) {
+        const token = " " + key + "=0";
+        for (const replacement of ["", token + token, token + "2", token + "x"]) {
+            assert.throws(() => read(mipSample(1).replace(token, replacement)), TrialError);
+        }
+        assert.throws(() => read(mipSample(1, { [key]: 1n << 64n })), TrialError);
+        assert.throws(() => read(mipSample(1, { [key]: 1 }) + mipSample(2)), TrialError);
+    }
+});
+
 test("published Rust field names and the reader agree", () => {
     const src = readFileSync(new URL("../../crates/larp-gpu/src/trial_counts.rs", import.meta.url), "utf8");
     const table = /\bcounters!\s*\{([^}]+)\}/.exec(src);
     assert.ok(table);
     const keys = table[1].split(",").map(s => s.trim()).filter(Boolean);
-    assert.deepEqual([...keys].sort(), [...compactNames].sort());
-    assert.ok(src.includes('"VODKA trials v22 phase={phase} sample={sample}"'));
+    assert.deepEqual([...keys].sort(), [...footprintNames].sort());
+    assert.ok(src.includes('"VODKA trials v23 phase={phase} sample={sample}"'));
     assert.ok(src.includes('" {name}={value}"'));
-    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v22 phase=play sample=1 ";
-    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
+    const prefix = "INFO larp_gpu::trial_counts: VODKA trials v23 phase=play sample=1 ";
+    const value = (key, i) => [...rejectedBuilds, "BS_MISMATCH", "CBV_MISMATCH", "BH_MISMATCH", "CR_MISMATCH", "FP_MISMATCH", "ZLIB_FAILED"].includes(key) ? 0 : i;
     const log = prefix + keys.map((k, i) => k + "=" + value(k, i)).join(" ") + "\n";
     const report = read(log).cumulative.counts;
     for (const [i, name] of keys.entries()) assert.equal(report[name], String(value(name, i)));
