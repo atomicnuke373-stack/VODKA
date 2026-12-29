@@ -61,6 +61,27 @@ A synthetic comparison with twelve workers made 301,548 requests for temporary v
 
 Only recording and the exact runtime switch are involved. No new shader, pipeline description, cache version or binary format is introduced. Compare the same warm cache with preparation and runtime separately. See [shader cache](shader-cache.md).
 
+## Finding pending work on the CPU
+
+The thread submitting a batch can help the translators when they are all busy. It first looks for the smallest pending job. A worker may already have taken that one. Finding a second choice can then involve repeatedly scanning the same locked queue. Sorting a new batch and promoting jobs from it can also allocate temporary storage.
+
+Compare these values of `LARP_THIN_LARGEST_FIRST` in a native Windows build with `compiler-trials`, without continuation, with `LARP_NO_MODS=1` and no joint comparisons. Keep the regular list translator and smallest-job setting enabled.
+
+| Value | Behavior |
+| --- | --- |
+| Unset or `1` | Existing largest-first scheduling |
+| `lookup` | Delay building a queue index until repeated membership checks |
+| `rank` | Use local sort keys up to 64 jobs and local ranks and staging slots from 16 through 64 |
+| `combined` | Both changes |
+
+The index borrows the current queue or the sorted pending jobs. It uses the first exact pointer match even on hash collisions. A queue lookup needs 8 to 128 queued jobs and at least six pending. It waits for two full scans' worth of checks and at least four later candidates. Smaller and larger inputs use the original search. Never hold a recording lock to index the queue. Never retain an index after removing a job.
+
+Use the same keys, with the original position breaking ties. This preserves copy and compute precedence, worker admission, wake counts, submission order, the fast first claim, and the original memory and completion waits. Each lookup still samples live remaining work. Different scheduling delays can change those samples.
+
+In a synthetic series of 36,000 calls the original search made 25,159,287 pointer comparisons. Delayed lookup made 7,887,410 plus 557,284 indexed entries and 471,222 hash lookups. Counting each of those operations once left 226 calls with more work. They have different costs. This model cannot predict CPU time. In a separate 24,576-batch comparison, sorting and promotion preserved job order and worker wake counts. Test both scattered and clustered queues, many in-flight jobs, streaming pressure, little parallel work and densely repeated keys.
+
+In a separate diagnostic run check `deferred lists: bounded queue work` for nonzero sort, promotion and search counts. A zero count means that part of the trial has no evidence yet. Compare lock hold time, submission waits, thread usage, average and slow frames with tracing disabled for scoring. Check visual parity and motion with the other experiments held fixed. There is no shader or cache format change.
+
 ## Fed snapshot shader
 
 Before the first submission of a list, VODKA snapshots CPU-written parts of the fed buffer into private slots. A dispatch reads the original payload and fills any remaining requested words with zero. The original implementation uses one 64-thread group per aligned snapshot. This trial retains its run planner, sources, destination slabs, 16-byte table entries, aliasing rules, barrier scopes and lifetime. It never joins two destination slots or changes the data seen by the game.

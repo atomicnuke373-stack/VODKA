@@ -31,11 +31,12 @@ The first command only prints the plan and works on other platforms. The second 
 | Promoted constants | 14 continuation controls and 21 tests in each trial build |
 | Command-list closes | 10 continuation controls and 18 tests in each trial build |
 | Slab sizes | 11 continuation controls and 19 tests in each trial build |
+| Translator queue | 10 continuation controls and 16 tests in each trial build |
 | Fed snapshot planning | Five continuation controls and 12 tests in each trial build |
 | WARP | Eleven separate runs with their exact completion messages, including both builds of the clamp, split and fed snapshot tests |
 | Runtime | Cargo checks the CLI with compiler trials, trials plus diagnostics and continuation separately |
 
-A successful run reports 661 Rust test executions including repeated controls, 41 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
+A successful run reports 703 Rust test executions including repeated controls, 41 Node tests, three compile checks and `hardwareVerified: false`. The selector checks exact test names and totals, rejects skipped or missing tests, and stops at the first failure. Reproduce a failed stage with its listed arguments. Repair the failing path, repeat its focused tests, then repeat the complete command. Keep the outputs private.
 
 The [queue test](buffer-experiments.md#check-queue-order-on-warp) uses CPU-controlled completion on two private fences and observes progress on direct and copy queues. The [software readback tests](frame-experiments.md#software-direct-readback) check actual Direct3D compute output against synthetic references when run on Windows. They do not perform ray traversal or measure frame rate. [Physical adapter checks](buffer-experiments.md) are separate. A passing development check gives no release approval.
 
@@ -107,6 +108,8 @@ The [split command experiment](frame-experiments.md#group-split-dispatches) writ
 A negative `callsAvoided` means extra recorded calls. Check six-part late fallbacks before investigating the shader. A positive result still needs matched timing and visual checks. For the [single-record clamp](frame-experiments.md#single-record-indirect-arguments) inspect both scalar counts. For [RT prebuild](frame-experiments.md#defer-ray-tracing-descriptor-copies) use the additional debug totals to distinguish sites, misses, validation and device refusals.
 
 ## Combined hardware comparison
+
+Compare [translator queue lookup and ranking](frame-experiments.md#finding-pending-work-on-the-cpu) with the same worker limits and other trial settings. Keep list submission order and worker admission unchanged. Confirm the diagnostic counts before testing with diagnostics off.
 
 Check the [fed snapshot shader](frame-experiments.md#fed-snapshot-shader) on its ordinary path first. Keep the rest of the group fixed when adding each of the vector, pair, quad, balanced and trimmed schedules. Verify the actual dispatch and the unchanged fallback for odd byte counts.
 

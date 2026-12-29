@@ -335,6 +335,32 @@ const clampTrial = [
         "scalar_uses_the_same_shapes_and_outputs_without_group_synchronization",
     ]),
 ];
+const queueBase = [
+    ...names("list::thin::scheduler_tests", [
+        "early_priority_and_largest_first_default_on_with_opt_out",
+        "copies_and_compute_precede_graphics_without_reordering_equal_work",
+        "workers_get_first_pick_and_submit_takes_the_smallest_fifo_tie",
+        "simultaneous_worker_and_smallest_steals_have_one_owner_each",
+        "promotion_orders_only_pending_work_and_claims_each_recording_once",
+        "burst_promotion_matches_scalar_order_and_wake_count",
+        "racing_promotions_and_worker_claim_each_entry_once",
+        "promotion_caps_wake_count_to_idle_workers_and_prefers_word_volume",
+        "take_required_largest_first_picks_heaviest_and_breaks_ties_fifo",
+    ]),
+    "pipeline::manifest::tests::list_scheduling_switches_preserve_blob_and_manifest_identity",
+];
+const queueChecks = [
+    ...queueBase,
+    ...names("list::thin::local::tests", [
+        "queue_trial_is_explicit_and_excludes_joint_and_modified_runs",
+        "permutation_preserves_largest_first_class_and_duplicate_ties",
+        "all_collisions_keep_first_identity_and_missing_entries",
+        "ranked_promotion_reuses_the_locked_moves_and_wake_count",
+        "fallback_matches_a_linear_search_of_wrapped_and_changing_queues",
+        "simultaneous_worker_and_indexed_fallback_take_each_job_once",
+    ]),
+];
+
 const snapshotBase = [
     ...names("host::fedscatter::tests", [
         "only_whole_dwords_at_32_bit_offsets_go_to_the_shader",
@@ -575,6 +601,9 @@ export function plan() {
         suite("Fed snapshot diagnostics", gpu, "compiler-trials,diagnostics", snapshotChecks),
         suite("Fed snapshot readback", gpu, "compiler-trials", [snapshotReadback], snapshotMarker),
         suite("Fed snapshot diagnostic readback", gpu, "compiler-trials,diagnostics", [snapshotReadback], snapshotMarker),
+        suite("List queue controls", gpu, "continuation", queueBase),
+        suite("List queue search and ordering", gpu, "compiler-trials", queueChecks),
+        suite("List queue diagnostics", gpu, "compiler-trials,diagnostics", queueChecks),
     );
     for (const feature of ["compiler-trials", "compiler-trials,diagnostics", "continuation"]) {
         steps.push({

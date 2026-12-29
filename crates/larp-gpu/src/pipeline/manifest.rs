@@ -1535,7 +1535,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
-            "LARP_THIN_CAP_16T",
+            "LARP_THIN_CAP_16T", "LARP_THIN_LARGEST_FIRST",
             "LARP_STREAM_SCORE",
             "LARP_DSTORAGE_SHIELD",
             "LARP_STREAM_SPEED_RULE",
@@ -1547,7 +1547,7 @@ mod tests {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(!affects_blobs(OsStr::new(key)));
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
-            for value in ["0", "off", "false", "no", "1", "4", "50", "title", "soft", "force"] {
+            for value in ["0", "off", "false", "no", "1", "4", "50", "title", "soft", "force", "rank", "lookup", "combined"] {
                 let mut changed = base.clone();
                 changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity());
