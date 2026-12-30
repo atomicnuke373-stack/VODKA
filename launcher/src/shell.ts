@@ -17,6 +17,8 @@ import { resetRemap } from './pages/remap'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
+import { marketTab, selectMarketTab } from './marketplace/catalog'
+import { marketTabs } from './marketplace/model'
 import { gameFileWarning, launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
@@ -414,6 +416,7 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
 
 const primary: Tab[] = ['Settings', 'Saves', 'Mods', 'System']
 const subTabs: Partial<Record<Tab, string[]>> = {
+  Mods: Object.values(marketTabs),
   get System() {
     return state.boot?.platform.actions.includes('benchmark')
       ? ['Health', 'Runtimes', 'Benchmark', 'Logs']
@@ -436,6 +439,7 @@ function sectionTabs(): string {
 
 export function selectSub(label: string): void {
   if (primaryTab() === 'System') selectTab(label === 'Health' ? 'Setup' : label)
+  else if (primaryTab() === 'Mods') selectMarketTab(label)
   else {
     state.subTab = label
     renderPane()
@@ -637,6 +641,7 @@ function selectTab(destination: string, focus = false): void {
   const sub = destination === 'Runtimes' ? 'Runtimes' : destination === 'Setup' ? 'Health'
     : next === 'Logs' || next === 'Benchmark' ? next
     : destination === 'Benchmark' ? 'Health'
+    : next === 'Mods' ? marketTab()
     : next === state.tab ? state.subTab : subTabs[next]?.[0] ?? ''
   if (state.tab !== next || sub !== state.subTab) {
     state.subTab = sub

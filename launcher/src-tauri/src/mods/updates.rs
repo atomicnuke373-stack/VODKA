@@ -25,9 +25,9 @@ pub struct Source {
     version: String,
 }
 
-type Registry = BTreeMap<PathBuf, Source>;
+pub(super) type Registry = BTreeMap<PathBuf, Source>;
 
-fn load(base: &Path) -> Result<Registry> {
+pub(super) fn load(base: &Path) -> Result<Registry> {
     match read_optional(&base.join(REGISTRY), MAX_REGISTRY).map_err(|_| anyhow::anyhow!(STORAGE))? {
         Some(bytes) => serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!(STORAGE)),
         None => Ok(Registry::new()),
@@ -38,6 +38,29 @@ fn save(base: &Path, records: &Registry) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(records)?;
     ensure!(bytes.len() as u64 <= MAX_REGISTRY, STORAGE);
     settings::atomic_write(&base.join(REGISTRY), &bytes).map_err(|_| anyhow::anyhow!(STORAGE))
+}
+
+// Generated links use the same logical paths and registry as manual links.
+// Keep the operation lock in the caller, including when rolling back.
+pub(super) fn github(repo: &str, version: &str) -> Result<Source> {
+    ensure!(
+        !repo.contains(':') && releases::normalize_repo(repo)? == repo,
+        "Invalid GitHub mod source"
+    );
+    Ok(Source {
+        repo: repo.to_owned(),
+        version: version.to_owned(),
+    })
+}
+
+pub(super) fn replace_checked(base: &Path, before: &Registry, next: &Registry) -> Result<()> {
+    let path = base.join(REGISTRY);
+    let bytes = serde_json::to_vec_pretty(next)?;
+    ensure!(bytes.len() as u64 <= MAX_REGISTRY, STORAGE);
+    settings::persist_staged(settings::stage_write(&path, &bytes)?, &path, || {
+        ensure!(&load(base)? == before, CHANGED);
+        Ok(())
+    })
 }
 
 // Persist the logical path so .off, .disabled and VISE's parked files retain

@@ -61,7 +61,7 @@ struct Recovery {
 pub(crate) struct Summary {
     pub(super) active: String,
     saved: Vec<String>,
-    pending: bool,
+    pub(crate) pending: bool,
 }
 
 pub(crate) fn summary(base: &Path) -> Result<Summary> {

@@ -110,6 +110,7 @@ import './style.css'
 import './shell.css'
 import './redesign.css'
 import './brand-dawn.css'
+import './marketplace/catalog.css'
 import { showRow, stepRow } from './pages/settings/selector'
 
 function wireEvents(): void {
@@ -433,6 +434,11 @@ function wireEvents(): void {
         event.preventDefault()
         profileForm.hidden = true
         dropdownTarget(el('settings-profile'))?.focus()
+        return
+      }
+      if (state.tab === 'Mods' && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f' && el('mc-search')) {
+        event.preventDefault()
+        el<HTMLInputElement>('mc-search')?.select()
         return
       }
       if (navigate(event)) return

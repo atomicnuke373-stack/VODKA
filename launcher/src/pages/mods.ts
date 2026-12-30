@@ -14,6 +14,7 @@ import { flushPendingWrites } from '../flush'
 import { t as profileText } from '../i18n'
 import type { Config } from '../types'
 import type { ModProfiles } from '../mods'
+import { mountMarket, renderMarket } from '../marketplace/catalog'
 
 function modsLocked(): boolean {
   return profileEditBlocked()
@@ -159,7 +160,9 @@ const checks: ModChecks = new Map()
 let progress = ''
 
 function renderModsPage(): string {
-  return renderMods(state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, modsLocked(), { checks, progress })
+  const locked = modsLocked()
+  const existing = renderMods(state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, locked, { checks, progress })
+  return renderMarket(existing, locked)
 }
 
 function repositoryDialog(path: string, source?: ModSource | null): Promise<{ repo: string | null; version: string } | undefined> {
@@ -237,7 +240,11 @@ function wireModKeys(): void {
 }
 
 const modsPage: Page = {
-  render: renderModsPage, restoreFocus: true, mounted: wireModKeys,
+  render: renderModsPage, restoreFocus: true,
+  mounted() {
+    wireModKeys()
+    mountMarket({ change: changeMods, blocked: modsLocked })
+  },
 }
 
 async function runModAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {

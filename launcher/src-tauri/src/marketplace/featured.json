@@ -1,0 +1,309 @@
+[
+  {
+    "repo": "cazrl/held-throttle",
+    "tag": "v0.1.0",
+    "name": "HeldThrottle.dll",
+    "title": "Held Throttle",
+    "category": "Driving",
+    "summary": "Keep a steady speed in boats and aircraft after releasing the keyboard throttle. Use F3 to toggle it.",
+    "area": "native",
+    "requirements": [
+      "Keyboard controls."
+    ],
+    "asset": 888012226,
+    "bytes": 421888,
+    "sha256": "615aa626ef3a2ca2b220113e6c940a74176886d25cf16813035ada0142137bc2",
+    "date": "2026-12-16",
+    "image": "https://raw.githubusercontent.com/cazrl/held-throttle/v0.1.0/images/gauge.png"
+  },
+  {
+    "repo": "kadiratesdev/gta6-companion-pets",
+    "tag": "v1.0.4",
+    "name": "companion-pets.dll",
+    "title": "Companion Pets",
+    "category": "World",
+    "summary": "Call a dog, a cat or an alligator companion with F6. The mod creates its settings file on first use.",
+    "area": "native",
+    "requirements": [],
+    "asset": 881508082,
+    "bytes": 534528,
+    "sha256": "2752a3e097d557dabc028b810f8785b82bcfa3138d1eca016cb3cb1e6a475cfa",
+    "date": "2026-12-14",
+    "image": "https://raw.githubusercontent.com/kadiratesdev/gta6-companion-pets/v1.0.4/docs/ui-mockup.png"
+  },
+  {
+    "repo": "ttolerantss/ViceEditor",
+    "tag": "v0.1.5",
+    "name": "ViceEditor.asi",
+    "title": "Vice Editor",
+    "category": "Camera",
+    "summary": "Record replays and edit camera moves. Export a sequence of stills or make a video with a separate FFmpeg installation.",
+    "area": "plugin",
+    "requirements": [
+      "VISE 0.9.5 or later."
+    ],
+    "asset": 968086572,
+    "bytes": 1650176,
+    "sha256": "b053f86d1775ece1c5acdcef0575f869c776432f2f4842d2b2fae18b0b528f0f",
+    "date": "2026-12-29",
+    "image": "https://raw.githubusercontent.com/ttolerantss/ViceEditor/v0.1.5/assets/hero.webp"
+  },
+  {
+    "repo": "kAly-59/auto-jacket-restore",
+    "tag": "v1.2.0",
+    "name": "AutoJacketRestore.dll",
+    "title": "Auto Jacket Restore",
+    "category": "Appearance",
+    "summary": "Put your jacket back on automatically after you take off body armor.",
+    "area": "native",
+    "requirements": [
+      "Disable other jacket and armor layering mods first."
+    ],
+    "asset": 961065000,
+    "bytes": 42496,
+    "sha256": "4ea1bde553e8ad62baba13179cc86a1b25bd5f955f8b979339f0b567f633cfd8",
+    "date": "2026-12-28",
+    "image": "https://raw.githubusercontent.com/kAly-59/auto-jacket-restore/v1.2.0/media/ajr-banner.png"
+  },
+  {
+    "repo": "nilanshpratapanand/gta-vi-flashlight",
+    "tag": "v2.0.0",
+    "name": "TrailLight-v2.zip",
+    "title": "TrailLight",
+    "category": "World",
+    "summary": "Switch a flashlight on and off with T while walking.",
+    "area": "script",
+    "requirements": [
+      "VISE 1.1.0 or later with Luau enabled."
+    ],
+    "asset": 951876969,
+    "bytes": 2643,
+    "sha256": "d30b7c5390c92086a085421722c45aed576f6d4649f57f7e554395bbe857e4c3",
+    "date": "2026-12-27",
+    "image": "https://raw.githubusercontent.com/nilanshpratapanand/gta-vi-flashlight/v2.0.0/screenshots/gta-vi-flashlight-on.png"
+  },
+  {
+    "repo": "nvianin/GTA-VI-Minimap-Speedometer",
+    "tag": "v1.0.3",
+    "name": "gtavi_minimap_speedometer.asi",
+    "title": "Minimap Speedometer",
+    "category": "Driving",
+    "summary": "See your vehicle speed near the minimap while keeping the rest of the display clear.",
+    "area": "native",
+    "requirements": [],
+    "asset": 918600525,
+    "bytes": 330240,
+    "sha256": "e735a7320096e01c2d3b00fbd432c97e7bf4711c29b2f71a56090fc4a4370bd6",
+    "date": "2026-12-22",
+    "image": "https://avatars.githubusercontent.com/u/31324783?v=4"
+  },
+  {
+    "repo": "nvianin/GTA-VI-Radio-Volume",
+    "tag": "v1.0.4",
+    "name": "gta_vi_radio_volume.asi",
+    "title": "Radio Volume",
+    "category": "Audio",
+    "summary": "Adjust music volume for vehicle radios and earbuds independently of other game audio.",
+    "area": "native",
+    "requirements": [],
+    "asset": 964351901,
+    "bytes": 289792,
+    "sha256": "ac7a561d4d5f99577454d49ca72f2b2521343c01cebd4b91307de128f9ce57cb",
+    "date": "2026-12-29",
+    "image": "https://avatars.githubusercontent.com/u/31324783?v=4"
+  },
+  {
+    "repo": "realdegrees/KeepHeadphones",
+    "tag": "v1.1.0",
+    "name": "KeepHeadphones.asi",
+    "title": "Keep Headphones",
+    "category": "Audio",
+    "summary": "Keep music playing through your headphones as you enter a vehicle.",
+    "area": "plugin",
+    "requirements": [
+      "VISE 0.7.1 or later."
+    ],
+    "asset": 898722590,
+    "bytes": 149504,
+    "sha256": "0e5abab0eaf43104f5f5dc425c3908aa05c0c8c6b1631b5bf666a731c10cdd98",
+    "date": "2026-12-18",
+    "image": "https://raw.githubusercontent.com/realdegrees/KeepHeadphones/v1.1.0/assets/banner.png"
+  },
+  {
+    "repo": "realdegrees/VolumeTiers",
+    "tag": "v1.0.0",
+    "name": "VolumeTiers.asi",
+    "title": "Volume Tiers",
+    "category": "Audio",
+    "summary": "Choose between three volume levels from the radio wheel.",
+    "area": "plugin",
+    "requirements": [
+      "VISE 0.7.1 or later."
+    ],
+    "asset": 905164298,
+    "bytes": 121344,
+    "sha256": "8bc811dc6a519f6e5f5131f9c4dfbddfc165152100fe4b8e09a8812ae825b1e7",
+    "date": "2026-12-19",
+    "image": "https://raw.githubusercontent.com/realdegrees/VolumeTiers/v1.0.0/assets/banner.png"
+  },
+  {
+    "repo": "keiranross/SorryOfficer",
+    "tag": "v1.3.1",
+    "name": "sorryofficer.luau",
+    "title": "Sorry Officer",
+    "category": "Driving",
+    "summary": "Adds traffic stops and speeding tickets to everyday driving.",
+    "area": "script",
+    "requirements": [
+      "VISE with Luau enabled. Use 0.6.2 or later for all features."
+    ],
+    "asset": 910868128,
+    "bytes": 180028,
+    "sha256": "5334f9b63d0ef4ef11836b89ca18b7af01ec395c2a5c3ca2df00a394530708a6",
+    "date": "2026-12-20",
+    "image": "https://avatars.githubusercontent.com/u/71161375?v=4"
+  },
+  {
+    "repo": "eeoonf/ViceCarSleep",
+    "tag": "v0.1.1",
+    "name": "CarSleep.asi",
+    "title": "Car Sleep",
+    "provider": "0x000NULL/vicehook",
+    "category": "World",
+    "summary": "Pass time by sleeping inside a parked vehicle.",
+    "area": "native",
+    "requirements": [
+      "ViceHook 0.16.0 or later."
+    ],
+    "asset": 946228853,
+    "bytes": 313856,
+    "sha256": "ffbaf94d4cb21b13fd44af7b99c4512c1a14ce998aa9efaab049aae1b4c0fcae",
+    "date": "2026-12-26",
+    "image": "https://raw.githubusercontent.com/eeoonf/ViceCarSleep/v0.1.1/assets/banner.jpg"
+  },
+  {
+    "repo": "Tokochev23/realistic-trunks",
+    "tag": "v1.0.2",
+    "name": "RealisticTrunks.asi",
+    "title": "Realistic Trunks",
+    "provider": "0x000NULL/vicehook",
+    "category": "Driving",
+    "summary": "Use storage space that varies by vehicle. Install a single copy of the mod.",
+    "area": "native",
+    "requirements": [
+      "ViceHook 0.31 or later."
+    ],
+    "asset": 940258264,
+    "bytes": 314368,
+    "sha256": "869309d59813cdd8d2af596a96cbb6f75aae35e00345e0e6580b1b8cef4c5689",
+    "date": "2026-12-25",
+    "image": "https://raw.githubusercontent.com/Tokochev23/realistic-trunks/v1.0.2/cover.jpg"
+  },
+  {
+    "repo": "hugoalves6/gta6-auto-drive-any-camera",
+    "tag": "v0.1.4",
+    "name": "auto_drive.luau",
+    "title": "Auto Drive",
+    "category": "Driving",
+    "summary": "Follow a marked GPS route while keeping the camera view you picked.",
+    "area": "script",
+    "requirements": [
+      "VISE with Luau enabled."
+    ],
+    "asset": 968303903,
+    "bytes": 11892,
+    "sha256": "095bd396d746ac1b3bd048f3a780b5c560fe6afedcbda3e9a94cc36cb5ed2bb6",
+    "date": "2026-12-30",
+    "image": "https://raw.githubusercontent.com/hugoalves6/gta6-auto-drive-any-camera/v0.1.4/cover.png"
+  },
+  {
+    "repo": "keiranross/lightbar",
+    "tag": "v1.4.0",
+    "name": "lightbar.luau",
+    "title": "Lightbar",
+    "category": "Driving",
+    "summary": "Run emergency lights independently of the siren.",
+    "area": "script",
+    "requirements": [
+      "VISE with Luau enabled."
+    ],
+    "asset": 906103873,
+    "bytes": 34482,
+    "sha256": "50b0e0f1689d2a7fdbde46bdb531f1655cd76009f1bbc2254790ea522fecd267",
+    "date": "2026-12-19",
+    "image": "https://avatars.githubusercontent.com/u/71161375?v=4"
+  },
+  {
+    "repo": "keiranross/nofilter",
+    "tag": "v1.2.0",
+    "name": "nofilter.luau",
+    "title": "No Filter",
+    "category": "Appearance",
+    "summary": "Remove the color tint and vignette. This changes the look of the game.",
+    "area": "script",
+    "requirements": [
+      "VISE with Luau enabled."
+    ],
+    "asset": 893238848,
+    "bytes": 12949,
+    "sha256": "6e7ef3c4aba4f4e163f59cda0ee1a5ab49bef0a8e571a582aec1d8a4f8ce3494",
+    "date": "2026-12-17",
+    "image": "https://avatars.githubusercontent.com/u/71161375?v=4"
+  },
+  {
+    "repo": "letilav0/VISE",
+    "tag": "v1.2.2",
+    "name": "VISE-Runner-Bundle-1.2.2-windows-x64.zip",
+    "title": "VISE Runner",
+    "category": "Mod tools",
+    "summary": "Run VISE plugins and Luau scripts on Windows. The loader stays off until you turn it on in Installed.",
+    "area": "vise",
+    "requirements": [
+      "Windows x64. Use a separate runner folder with no existing VISE or competing loader.",
+      "Installs the VISE core, plugin support, libraries and profiles. Includes the official xinput1_4.dll adapter, initially disabled. No installer is run.",
+      "Turn on VISE in Installed when ready. A separate mod menu is included with this release."
+    ],
+    "asset": 968586272,
+    "bytes": 19569618,
+    "sha256": "06f92c6684e45f3eb51930889db33a2e8033fbecb0dd18bd5c2ab4086c249cdd",
+    "date": "2026-12-30",
+    "image": "https://raw.githubusercontent.com/letilav0/VISE/v1.2.2/docs/assets/vise-menu-preview.png"
+  },
+  {
+    "repo": "0x000NULL/vicehook",
+    "tag": "v0.38.0",
+    "name": "ViceHook-0.38.0-windows-x64.zip",
+    "title": "ViceHook",
+    "category": "Mod tools",
+    "summary": "Load native ASI plugins with the official ViceHook host in the VODKA mods folder.",
+    "area": "native",
+    "requirements": [
+      "Windows x64. Choose one loader. Do not combine with another ViceHook copy.",
+      "Installs only ViceHook.dll and its license notices. Additional menus and script engines are optional and omitted.",
+      "ViceHook can make separate save backups when the game runs."
+    ],
+    "asset": 966386156,
+    "bytes": 24879906,
+    "sha256": "9fbaefaf41d96b9007270a4aa0e3f0de3afb3123f1acea5e84a92ee502976bd4",
+    "date": "2026-12-29",
+    "image": "https://raw.githubusercontent.com/0x000NULL/vicehook/v0.38.0/assets/social-preview.png"
+  },
+  {
+    "repo": "dazacode/phone-kit",
+    "tag": "v0.3.0",
+    "name": "dazacode.phone-kit-0.3.0.zip",
+    "title": "Phone Kit",
+    "category": "Mod tools",
+    "summary": "Support in-game phone apps with a VISE plugin, a Luau script and a local web host.",
+    "area": "plugin",
+    "requirements": [
+      "Install VISE with Luau support first. Phone apps are separate downloads.",
+      "Includes the phone-kit-host.exe helper. The plugin starts it when a phone app opens in game. VODKA never launches the helper itself."
+    ],
+    "asset": 878255433,
+    "bytes": 289747,
+    "sha256": "85332443295f42342b239212cfea98dff1822609f5476ad7ac627c6690140539",
+    "date": "2026-12-14",
+    "image": "https://raw.githubusercontent.com/dazacode/phone-kit/v0.3.0/docs/images/wallet-in-game.jpg"
+  }
+]

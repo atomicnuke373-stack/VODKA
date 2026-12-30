@@ -1,6 +1,8 @@
 //! Manage the core's two native search locations and VISE's independent loader.
 //! Only rename files discovered in a fresh scan. Never load a mod into the launcher.
 
+pub(crate) mod market_install;
+pub(crate) mod market_layout;
 pub(crate) mod profiles;
 
 use std::{
@@ -128,7 +130,7 @@ pub(crate) fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 
 /// Check each ancestor before descending. Missing directories are allowed only for
 /// the fixed default folder and safe relative VISE folders, which Open can create.
-fn check_dir(dir: &Path) -> Result<bool> {
+pub(crate) fn check_dir(dir: &Path) -> Result<bool> {
     ensure!(
         dir.is_absolute() && dir.parent().is_some(),
         "Choose a local folder, not a drive root"
@@ -153,6 +155,14 @@ fn check_dir(dir: &Path) -> Result<bool> {
         ensure!(meta.is_dir(), "{} is not a directory", path.display());
     }
     Ok(true)
+}
+
+// Different launcher profiles may point to the same running installation.
+pub(crate) fn lock_runner_changes(config: &Config) -> Result<Option<crate::instance::Held>> {
+    if config.paths.larp_exe.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    crate::instance::lock_install(runner(config)?).map(Some)
 }
 
 fn runner(config: &Config) -> Result<&Path> {
@@ -460,7 +470,7 @@ const PROXY: &str = "xinput1_4.dll";
 const PROXY_OFF: &str = "xinput1_4.dll.off";
 const PROXY_DISABLED: &str = "xinput1_4.dll.disabled";
 
-fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_optional(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     let Some(meta) = metadata(path)? else {
         return Ok(None);
     };

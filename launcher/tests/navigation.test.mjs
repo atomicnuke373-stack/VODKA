@@ -4,6 +4,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, modules, statements } from './launcher-source.mjs'
+import { marketTabs } from '../src/marketplace/model.ts'
 
 test('launcher modules have no import cycles and pages never import the shell', () => {
   const graph = new Map()
@@ -38,6 +39,7 @@ const script = launcherScript([registry, ...tabs, ...handlers].map(node => node.
 
 function fixture() {
   const calls = []
+  let activeModTab = marketTabs.browse
   const canvas = { dataset: {}, scrollTop: 120, classList: { toggle: (_, active) => { canvas.logs = active } } }
   const pane = { setAttribute: (key, value) => { pane[key] = value } }
   const page = label => ({ render: () => label })
@@ -48,6 +50,9 @@ function fixture() {
     tab: 'Play', icons: {}, canvas, pane, calls,
     playPage: page('play'), settingsPage: page('settings'), benchmarkPage: page('benchmark'), savesPage: page('saves'),
     modsPage: page('mods'), systemPage: page('system'), logsPage: page('logs'),
+    marketTabs, marketTab: () => activeModTab,
+    selectMarketTab(label) { activeModTab = state.subTab = label },
+    refreshMods: () => calls.push('mods'),
     pathStates: { dataDir: { state: 'ok' } },
     el(id) {
       if (id === 'canvas') return canvas
@@ -72,6 +77,21 @@ function fixture() {
   for (const id of ids) assert.equal(state.normalizeTab(id), id)
   return state
 }
+
+test('Mods uses the native section strip and remembers its selection across pages', () => {
+  const s = fixture()
+  s.selectTab('Mods')
+  assert.equal(s.pane.innerHTML, 'mods')
+  assert.equal(s.subTab, 'Browse mods')
+  assert.deepEqual([...s.sectionTabs().matchAll(/data-sub="([^"]+)"/g)].map(m => m[1]),
+    ['Browse mods', 'Installed', 'Sources'])
+  s.selectSub('Installed')
+  s.selectTab('Saves')
+  s.selectTab('Mods')
+  assert.equal(s.subTab, 'Installed')
+  assert.equal(s.pane['aria-labelledby'], 'tab-Mods')
+  assert.equal(s.calls.filter(c => c === 'mods').length, 2)
+})
 
 test('Benchmark is a Windows-only section of System and falls back to Health', () => {
   const s = fixture()

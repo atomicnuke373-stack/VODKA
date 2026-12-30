@@ -10,6 +10,7 @@ mod displays;
 mod first_run;
 mod hardware;
 mod instance;
+mod marketplace;
 mod memory;
 mod mods;
 mod pcsetup;
@@ -44,6 +45,7 @@ use tauri::{AppHandle, Manager, State, WindowEvent, async_runtime};
 #[derive(Clone)]
 struct Launcher {
     base: PathBuf,
+    mod_jobs: Arc<marketplace::delivery::Jobs>,
     operations: Arc<Mutex<()>>,
     runtime_batch: Arc<Mutex<(u64, Option<runtimes::InstallBatch>)>>,
     auto_runtime: Arc<(Mutex<usize>, Condvar)>,
@@ -58,6 +60,7 @@ impl Launcher {
     fn new(base: PathBuf) -> Self {
         Self {
             base,
+            mod_jobs: Arc::default(),
             operations: Arc::default(),
             runtime_batch: Arc::default(),
             auto_runtime: Arc::default(),
@@ -527,6 +530,7 @@ fn guarded_start(
         Some(config) => config,
         None => reply(Config::load(&state.base))?,
     };
+    reply(marketplace::delivery::recover(&state.base, &config))?;
     start(config)
 }
 
@@ -898,10 +902,27 @@ fn list_mods(state: State<'_, Launcher>, config: Config) -> mods::ModList {
 
 // Serialize changes with Play, shader preparation, save imports and updates.
 fn change_mod<T>(state: &Launcher, change: impl FnOnce() -> Result<T>) -> Reply<T> {
+    guarded_mod_change(state, false, change)
+}
+
+fn guarded_mod_change<T>(
+    state: &Launcher,
+    restoring_profile: bool,
+    change: impl FnOnce() -> Result<T>,
+) -> Reply<T> {
     let (_operation, _settings) =
         begin_operation(state, "Another launcher operation is in progress")?;
     if state.runner.busy() {
         return Err("Stop the current operation before changing mods.".into());
+    }
+    // An interrupted install must settle before a toggle, profile edit or
+    // GitHub link change can move the files the journal refers to. A profile
+    // restore has priority if both operations were interrupted.
+    if reply(mods::market_install::has_pending(&state.base))?
+        && !(restoring_profile && reply(mods::profiles::summary(&state.base))?.pending)
+    {
+        let config = reply(Config::load(&state.base))?;
+        reply(marketplace::delivery::recover(&state.base, &config))?;
     }
     reply(change())
 }
@@ -918,8 +939,9 @@ fn edit_mod_profile(
     action: mods::profiles::Action,
     active: String,
 ) -> Reply<Config> {
-    change_mod(&state, || {
+    guarded_mod_change(&state, matches!(action, mods::profiles::Action::Restore), || {
         platform::ready(&state.base)?;
+        let _held = mods::lock_runner_changes(&config)?;
         mods::profiles::edit_checked(&state.base, config, action, &active)
     })
 }
@@ -931,17 +953,26 @@ fn check_mods_dir(config: Config, path: PathBuf) -> Reply<PathBuf> {
 
 #[tauri::command]
 fn toggle_mod(state: State<'_, Launcher>, config: Config, path: PathBuf, enabled: bool) -> Reply<PathBuf> {
-    change_mod(&state, || mods::set_enabled(&config, &path, enabled))
+    change_mod(&state, || {
+        let _held = mods::lock_runner_changes(&config)?;
+        mods::set_enabled(&config, &path, enabled)
+    })
 }
 
 #[tauri::command]
 fn toggle_vise(state: State<'_, Launcher>, config: Config, enabled: bool) -> Reply<()> {
-    change_mod(&state, || mods::set_vise_enabled(&config, enabled))
+    change_mod(&state, || {
+        let _held = mods::lock_runner_changes(&config)?;
+        mods::set_vise_enabled(&config, enabled)
+    })
 }
 
 #[tauri::command]
 fn toggle_vise_item(state: State<'_, Launcher>, config: Config, kind: String, name: String, enabled: bool) -> Reply<()> {
-    change_mod(&state, || mods::set_vise_item_enabled(&config, &kind, &name, enabled))
+    change_mod(&state, || {
+        let _held = mods::lock_runner_changes(&config)?;
+        mods::set_vise_item_enabled(&config, &kind, &name, enabled)
+    })
 }
 
 #[tauri::command]
@@ -1056,6 +1087,9 @@ fn main() {
     ));
     std::hint::black_box(BUILD_ID);
     tauri::Builder::default()
+        .register_asynchronous_uri_scheme_protocol(marketplace::PICTURES, |context, request, answer| {
+            marketplace::answer_picture(context.app_handle(), &request, answer);
+        })
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             if let Err(error) = setup_launcher(app.handle()) {
@@ -1130,6 +1164,22 @@ fn main() {
             toggle_vise_item,
             mods::updates::link_mod,
             mods::updates::check_mod_update,
+            marketplace::marketplace_list_sources,
+            marketplace::marketplace_probe_source,
+            marketplace::marketplace_add_source,
+            marketplace::marketplace_add_default_sources,
+            marketplace::marketplace_enable_source,
+            marketplace::marketplace_remove_source,
+            marketplace::marketplace_sync_source,
+            marketplace::marketplace_browse,
+            marketplace::marketplace_mod_detail,
+            marketplace::marketplace_defaults,
+            marketplace::delivery::marketplace_stage,
+            marketplace::delivery::marketplace_cancel,
+            marketplace::delivery::marketplace_install,
+            marketplace::delivery::marketplace_installed,
+            marketplace::delivery::marketplace_remove,
+            marketplace::delivery::marketplace_open_page,
             open_link,
             pc_checks,
             pc_fix,

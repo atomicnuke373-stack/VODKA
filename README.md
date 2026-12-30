@@ -4,6 +4,8 @@ This branch contains source code for a developer experiment. **There is no 0.9.4
 
 ## What changed
 
+The development launcher adds [Browse mods, Installed and Sources](launcher/MOD-CATALOG.md) inside the existing Mods screen. The GitHub selection includes pictures, requirements and reviewed download locations. Additional sites are optional. The launcher asks before installing files. See the [implementation notes and upstream credits](docs/development/mod-catalog.md).
+
 A new option lets developers warm only graphics pipelines that stalled in several independent runs. It reuses VODKA's private startup command lists. A second opt-in experiment lets waiting threads release a shared lock once their own pipeline has finished its first call. Diagnostic logs now separate time in the driver call from the full interval. It leaves the normal launch and graphics settings alone. The [experiment guide](docs/development/continuation-map.md) covers the log tool, the control run and the checks for a fair comparison.
 
 This is an independent continuation of skuza's VODKA 0.9.2. The experiment has no verified FPS gain or gameplay results on this revision. It does not include a Microsoft shader database.
