@@ -816,6 +816,38 @@ pub unsafe fn range_allocator(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Ends a task whose target went away during its update by the title's own
+/// exit, where the title reads the null target and crashes
+/// (`0xC0000005` at `+0x81104F`, seen online with many players around).
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` for the lifetime
+/// of the title. Install before any thread can execute the patched code.
+pub unsafe fn gone_target(blake3_hex: &str, base: usize) {
+    let Some(g) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.gone_target) else {
+        tracing::debug!("hook: gone target guard unavailable for this build");
+        return;
+    };
+    // SAFETY: as this function's contract.
+    match unsafe { guard_gone_target(&g, base) } {
+        Ok(()) => tracing::info!("hook: gone target guard installed (title+{:#x})", g.read.rva),
+        Err(error) => tracing::warn!(%error, "hook: gone target guard not installed"),
+    }
+}
+
+/// The check goes in first: nothing reaches it until the read jumps there.
+///
+/// # Safety
+/// As [`gone_target`]'s, for the code `g` names.
+unsafe fn guard_gone_target(g: &larp_game::hooks::GoneTarget, base: usize) -> Result<(), larp_loader::DetourError> {
+    // SAFETY: padding no code runs, then one whole instruction no branch
+    // enters inside; both are compared before they are written.
+    unsafe {
+        larp_loader::patch(base + g.check.rva, g.check.old, g.check.new)?;
+        larp_loader::patch(base + g.read.rva, g.read.old, g.read.new)
+    }
+}
+
 /// The title's functions as they were, for the detours below, and where
 /// its globals for the pager's windows are.
 static RELEASE: AtomicUsize = AtomicUsize::new(0);
@@ -3959,6 +3991,49 @@ mod range_allocator_tests {
             assert!(hook.logged.load(Ordering::Relaxed));
             let events = std::mem::take(&mut *EVENTS.lock().unwrap());
             assert_eq!(events, [Event::Lock(0x42), Event::Ensure(11, size, 22), Event::Unlock(0x42)]);
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod gone_target_tests {
+    /// A page with the read, its call's place, the exit and the padding as
+    /// far apart as in the title: `read(target)` gives what the target points
+    /// to, or 7 from the exit.
+    #[test]
+    fn a_null_target_takes_the_exit_and_any_other_is_read_as_before() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn VirtualAlloc(at: *const u8, bytes: usize, how: u32, protect: u32) -> *mut u8;
+            fn VirtualFree(at: *mut u8, bytes: usize, how: u32) -> i32;
+        }
+        const EXIT: [u8; 6] = [0xB8, 7, 0, 0, 0, 0xC3]; // mov eax, 7; ret
+        let g = larp_game::hooks::hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.gone_target)
+            .unwrap();
+        // SAFETY: a fresh page of ours, freed after the last call into it.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, 0x3000, 0x40);
+            assert!(!page.is_null());
+            let base = (page as usize).wrapping_sub(g.read.rva & !0xFFF);
+            let put = |rva: usize, code: &[u8]| {
+                std::ptr::copy_nonoverlapping(code.as_ptr(), base.wrapping_add(rva) as *mut u8, code.len());
+            };
+            put(g.read.rva, g.read.old);
+            put(g.read.rva + g.read.old.len(), &[0xC3]);
+            put(g.gone, &EXIT);
+            put(g.check.rva, g.check.old);
+            let read = std::mem::transmute::<usize, extern "system" fn(*const u64) -> u64>(base.wrapping_add(g.read.rva));
+            let target = 0x1234_5678_9ABC_u64;
+            assert_eq!(read(&target), target);
+
+            super::guard_gone_target(&g, base).unwrap();
+            assert_eq!(read(&target), target);
+            assert_eq!(read(std::ptr::null()), 7);
+            // Not over its own code, or anyone else's.
+            assert!(super::guard_gone_target(&g, base).is_err());
+            assert_eq!(read(std::ptr::null()), 7);
+            assert_ne!(VirtualFree(page, 0, 0x8000), 0);
         }
     }
 }

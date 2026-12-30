@@ -368,6 +368,20 @@ pub struct RangeAllocator {
     pub head_b: usize,
 }
 
+/// A task's update that reads its target (`+0x780`) again after calls that
+/// can clear it. The update starts with a check that takes a null target to
+/// its own exit (`gone`), which ends the task; the second read has none.
+#[derive(Debug, Clone, Copy)]
+pub struct GoneTarget {
+    /// `mov rax, [rcx]`, the target's method table, becomes a jump to `check`.
+    pub read: Load,
+    /// Padding after the update: a null `rcx` goes to `gone`, any other does
+    /// the displaced read and goes back to the call after it.
+    pub check: Load,
+    /// Clears the task's flag and asks for its last state.
+    pub gone: usize,
+}
+
 /// The reflections' two tile lists, for each of the title's three kinds of
 /// reflecting surface: one lists tiles by half-size texel, the other by
 /// pixel.
@@ -1278,6 +1292,7 @@ pub struct Hooks {
     pub upscaler_mode: Option<UpscalerMode>,
     pub capacities: Option<Capacities>,
     pub range_allocator: Option<RangeAllocator>,
+    pub gone_target: Option<GoneTarget>,
     /// More recording threads than the build's five (`crate::subrender`).
     pub subrender: Option<&'static crate::subrender::Subrender>,
     pub viewports: Option<Viewports>,
@@ -1763,6 +1778,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         watermark: 0x908_F02E,
         head_a: 0x908_F030,
         head_b: 0x908_F032,
+    }),
+    gone_target: Some(GoneTarget {
+        // mov rax, [rcx] -> jmp short check; nop.
+        read: Load { rva: 0x81_104F, old: &[0x48, 0x8B, 0x01], new: &[0xEB, 0x53, 0x90] },
+        // test rcx, rcx; je short gone; mov rax, [rcx]; jmp short read + 3.
+        check: Load {
+            rva: 0x81_10A4,
+            old: &[0xCC; 10],
+            new: &[0x48, 0x85, 0xC9, 0x74, 0xF2, 0x48, 0x8B, 0x01, 0xEB, 0xA4],
+        },
+        gone: 0x81_109B,
     }),
     upscaler_mode: Some(UpscalerMode {
         taau_scales: Function {
@@ -2627,6 +2653,23 @@ mod tests {
         assert_eq!(p.new[..7], p.old[..7]);
         assert_eq!(p.old[7..], [0x74, 0x0A], "je short");
         assert_eq!(p.new[7..], [0x76, 0x0A], "jbe short to the same rejection path");
+    }
+
+    #[test]
+    fn gone_target_jumps_land_on_the_check_the_exit_and_the_call_after_the_read() {
+        let g = retail().gone_target.unwrap();
+        let short = |load: Load, at: usize| (load.rva + at + 2).wrapping_add_signed(load.new[at + 1] as i8 as isize);
+        for load in [g.read, g.check] {
+            assert_eq!(load.old.len(), load.new.len());
+        }
+        assert_eq!((g.read.new[0], short(g.read, 0)), (0xEB, g.check.rva));
+        assert_eq!(g.read.new[2..], [0x90], "the rest of the read");
+        assert_eq!(g.check.new[..3], [0x48, 0x85, 0xC9], "test rcx, rcx");
+        assert_eq!((g.check.new[3], short(g.check, 3)), (0x74, g.gone));
+        assert_eq!(&g.check.new[5..8], g.read.old, "the displaced read");
+        assert_eq!((g.check.new[8], short(g.check, 8)), (0xEB, g.read.rva + g.read.old.len()));
+        // The next function starts at +0x8110B0.
+        assert!(g.check.rva + g.check.new.len() <= 0x81_10B0);
     }
 
     #[test]
