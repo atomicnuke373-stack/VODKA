@@ -6,6 +6,10 @@
 ; built-in self-updater can update vodka-launcher.exe and vodka.exe in place.
 
 Unicode True
+!ifdef HELPER
+  ; The first 0.9.3 Windows launcher validates the PE machine type.
+  Target amd64-unicode
+!endif
 
 !include "MUI2.nsh"
 

@@ -4215,10 +4215,33 @@ fn hardware_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
 
 type SelectedDevice = (ID3D12Device, IDXGIAdapter1, DXGI_ADAPTER_DESC1);
 
+// A hosted Windows test worker has no physical GPU. Use an explicit WARP
+// adapter only in the unit-test binary, never as a fallback in the game.
+#[cfg(test)]
+pub(crate) fn warp_test_adapter() -> Option<IDXGIAdapter1> {
+    if std::env::var_os("VODKA_TEST_WARP").as_deref() != Some(std::ffi::OsStr::new("1")) {
+        return None;
+    }
+    // SAFETY: DXGI provides both live interfaces. A requested test adapter
+    // must be present, otherwise the worker needs to report the failure.
+    let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+        .expect("DXGI factory for WARP tests");
+    Some(unsafe { factory.EnumWarpAdapter::<IDXGIAdapter1>() }.expect("D3D12 WARP test adapter"))
+}
+
 /// Use the launcher's high-performance ordering. Older DXGI and some
 /// Wine versions only provide EnumAdapters1, in display order. Prefer
 /// dedicated memory there, and keep a usable UMA device as a fallback.
 fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
+    #[cfg(test)]
+    if let Some(adapter) = warp_test_adapter() {
+        // SAFETY: this adapter is held throughout both DXGI and D3D12 calls.
+        let desc = unsafe { adapter.GetDesc1()? };
+        assert!(!hardware_adapter(&desc), "WARP tests require the software adapter");
+        let (device, _) = checked_device(&adapter, desc.VendorId, usage)
+            .unwrap_or_else(|failure| panic!("WARP test device: {} ({})", failure.startup_message(), failure.error));
+        return Ok((device, adapter, desc));
+    }
     // SAFETY: each interface and descriptor is returned by this factory.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))? };
     let preferred = factory.cast::<IDXGIFactory6>().ok();

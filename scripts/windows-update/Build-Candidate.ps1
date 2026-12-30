@@ -81,9 +81,25 @@ if ($rust -cnotcontains 'release: 1.98.1' -or $rust -cnotcontains 'host: x86_64-
 }
 
 if ($Stage -eq 'Checks') {
+    # Use a fresh path without a short-name alias. Windows model path tests
+    # deliberately reject non-canonical paths. WARP is test-only and must
+    # satisfy the same D3D12 checks as a hardware adapter. The test process
+    # shares one graphics host, so keep its GPU fixtures sequential.
+    $testTemp = Join-Path $env:RUNNER_TEMP 'vodka-tests'
+    $null = New-Item -Path $testTemp -ItemType Directory
+    $env:TMP = $testTemp
+    $env:TEMP = $testTemp
+    $env:RUST_TEST_THREADS = '1'
+    $env:RUST_BACKTRACE = '1'
+    $env:VODKA_TEST_WARP = '1'
     Invoke-RequiredCommand 'node.exe' @('--test', 'scripts/tests/pipeline-stalls.test.mjs')
     Invoke-RequiredCommand 'python.exe' @('-I', '-B', 'scripts/tests/test_package_preview.py')
     Invoke-RequiredCommand 'powershell.exe' @('-NoProfile', '-NonInteractive', '-File', 'scripts\tests\build-release.ps1')
+    Invoke-RequiredCommand 'cargo.exe' @('test', '--locked', '--lib', '-p', 'larp-gpu', '--',
+        '--exact', '--nocapture',
+        'dlss::nr::runtime::tests::ordinary_local_model_is_pinned_and_still_requires_a_signature',
+        'resource::idle::tests::only_noted_idle_copies_lower_and_next_use_raises_once',
+        'rr::tests::gather_clears_stale_gap_even_when_rr_is_off')
     & .\scripts\check.ps1
     foreach ($crate in @('larp', 'larp-gpu', 'larp-hle')) {
         Invoke-RequiredCommand 'cargo.exe' @('test', '--locked', '-p', $crate, '--features', 'continuation')
@@ -92,8 +108,7 @@ if ($Stage -eq 'Checks') {
     return
 }
 
-Invoke-RequiredCommand 'choco.exe' @('install', 'nsis', '--version=3.13.0', '--yes', '--no-progress')
-$env:MAKENSIS = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'NSIS\makensis.exe'
+$env:MAKENSIS = & (Join-Path $PSScriptRoot 'Stage-Nsis.ps1') -Directory (Join-Path $env:RUNNER_TEMP 'vodka-nsis')
 if (!(Test-Path -LiteralPath $env:MAKENSIS -PathType Leaf)) { throw 'NSIS 3 is missing.' }
 $old = Join-Path $env:RUNNER_TEMP 'original-0.9.3.zip'
 $download = 'https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.3/vodka-win64.zip'

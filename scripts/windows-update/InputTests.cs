@@ -31,6 +31,7 @@ namespace VodkaPatch
 
         private static void Main()
         {
+            Reject(() => Source093.Dictionary(new byte[4]), "unknown compression dictionary");
             var names = new[] { "vodka.exe", "vodka-launcher.exe", "README.md", "CHANGELOG.md", "LICENSE" }
                 .Concat(Enumerable.Range(0, 10).Select(n => "support/" + n))
                 .Concat(Enumerable.Range(0, 184).Select(n => "shader-replace/" + n)).ToArray();

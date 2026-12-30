@@ -57,10 +57,23 @@ namespace VodkaPatch
                 throw new InvalidDataException("Rebuild the launcher without VODKA_LOCAL_PREVIEW.");
 
             var payload = new List<string> { build };
+            if (hashes[0] != Source093.Engine || hashes[1] != Source093.Launcher)
+                throw new InvalidDataException("Unexpected 0.9.3 base files.");
             for (int i = 0; i < Names.Length; ++i)
             {
                 string name = Names[i];
-                byte[] source = sources[i], target = targets[i];
+                byte[] target = targets[i];
+                // NSIS compresses the new launcher once. Both 0.9.3 editions
+                // can use it offline without carrying two large deltas.
+                if (i == 1)
+                {
+                    using (var f = new FileStream(Path.Combine(output, "launcher.payload"), FileMode.CreateNew))
+                        f.Write(target, 0, target.Length);
+                    payload.Add(String.Join(" ", name, sources[i].Length, hashes[i], target.Length,
+                        hashes[i + 2], target.Length, hashes[i + 2]));
+                    continue;
+                }
+                byte[] source = Source093.Dictionary(sources[i]);
                 byte[] patch = null;
                 // SDK SET_EXECUTABLES_1 and RAW_ONLY. Select by actual size after decoding both.
                 foreach (long kind in new long[] { 15, 1 })

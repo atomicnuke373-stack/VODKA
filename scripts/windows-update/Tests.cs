@@ -39,11 +39,13 @@ namespace VodkaPatch
 
         private static void Main(string[] args)
         {
-            if (args.Length != 3) throw new ArgumentException("Expected original, target and compiled wizard.");
+            if (args.Length != 3 && (args.Length != 4 || args[3] != "--early"))
+                throw new ArgumentException("Expected original, target and compiled wizard, optionally --early.");
+            bool early = args.Length == 4;
             string dir = Path.Combine(Path.GetTempPath(), "VODKA fixture Ω-" + Guid.NewGuid().ToString("N"));
             if (Directory.Exists(dir)) throw new IOException();
             Directory.CreateDirectory(dir);
-            var pair = Pair.Open();
+            var pair = Pair.Open(early);
             var engine = new Engine(dir, pair);
             string runtime = Path.Combine(dir, pair.Members[0].Name);
             string launcher = Path.Combine(dir, pair.Members[1].Name);
@@ -80,11 +82,44 @@ namespace VodkaPatch
                 foreach (var k in pair.Members) File.Delete(Path.Combine(dir, k.Name));
                 foreach (var k in pair.Members) File.Copy(Path.Combine(args[0], k.Name), Path.Combine(dir, k.Name));
                 Verify(engine.Inspect() == State.Original, "source");
+                Verify(probe("--inspect") == 30, "identify this 0.9.3 edition");
+                var other = Pair.Open(!early);
+                var wrong = new Engine(dir, other);
+                Fails(() => wrong.Inspect(), "wrong edition must fail with matching version text");
+                for (int i = 0; i < pair.Members.Length; ++i)
+                {
+                    int index = i;
+                    var source = File.ReadAllBytes(Path.Combine(dir, pair.Members[index].Name));
+                    Fails(() => other.Members[index].Upgrade(source), "reject a mixed pair");
+                    byte[] output = pair.Members[index].Upgrade(source);
+                    Verify(output.SequenceEqual(File.ReadAllBytes(Path.Combine(args[1], pair.Members[index].Name))),
+                        "reconstructed target for this edition");
+                    Verify(Delta.Hash(source) == pair.Members[index].OldHash, "input stays unchanged");
+                }
                 using (var taken = File.Open(Path.Combine(dir, ".vodka-install.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
                     Fails(update, "busy installation");
                 using (var taken = File.Open(launcher, FileMode.Open, FileAccess.Read, FileShare.None))
                     Fails(update, "open launcher");
                 var stock = File.ReadAllBytes(runtime);
+                // No original may be written if a different member already
+                // changed and its backup is absent or belongs to another pair.
+                string savedLauncher = Path.Combine(dir, Engine.Backup, "vodka-launcher.exe.original");
+                var oldLauncher = File.ReadAllBytes(launcher);
+                File.WriteAllBytes(launcher, File.ReadAllBytes(Path.Combine(args[1], "vodka-launcher.exe")));
+                Verify(probe("--resume") == 10 && !File.Exists(saved), "missing other backup stops resume");
+                Directory.CreateDirectory(Path.Combine(dir, Engine.Backup));
+                var invalid = (byte[])oldLauncher.Clone();
+                invalid[invalid.Length - 1] ^= 1;
+                File.WriteAllBytes(savedLauncher, invalid);
+                Verify(probe("--resume") == 10 && !File.Exists(saved), "wrong other backup stops resume");
+                Verify(File.ReadAllBytes(savedLauncher).SequenceEqual(invalid), "preserve mismatched backup");
+                File.WriteAllBytes(launcher, oldLauncher);
+                Verify(probe("--update") == 10 && !File.Exists(saved), "reject mixed backup before update");
+                File.Delete(savedLauncher);
+                string stale = Path.Combine(dir, Engine.Backup, "vodka-launcher.exe.pending");
+                File.WriteAllText(stale, "different source pair");
+                Verify(probe("--update") == 10 && !File.Exists(saved), "stale receipt with existing file");
+                File.Delete(stale);
                 var broken = (byte[])stock.Clone();
                 broken[broken.Length - 1] ^= 1;
                 File.WriteAllBytes(runtime, broken);

@@ -42,9 +42,9 @@ $makensis = if ($env:MAKENSIS) { $env:MAKENSIS } else { (Get-Command makensis.ex
 $icon = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\launcher\src-tauri\icons\icon.ico')).FullName
 $script = (Get-Item -LiteralPath (Join-Path $PSScriptRoot '..\vodka-setup.nsi')).FullName
 $options = @('/nologo', '/warnaserror', '/platform:x64', '/codepage:65001', '/optimize+')
-$common = @('Delta.cs', 'Pair.cs', 'Engine.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
+$common = @('Delta.cs', 'Pair.cs', 'Engine.cs', 'Source093.cs') | ForEach-Object { Join-Path $PSScriptRoot $_ }
 $common += Join-Path $PSScriptRoot 'Helper.cs'
-$builder = @($common[0], (Join-Path $PSScriptRoot 'UpdateInputs.cs'))
+$builder = @($common[0], $common[3], (Join-Path $PSScriptRoot 'UpdateInputs.cs'))
 & $csc @options /reference:System.IO.Compression.dll "/out:$inputTest" @builder (Join-Path $PSScriptRoot 'InputTests.cs')
 if ($LASTEXITCODE) { throw 'Archive test compilation failed.' }
 & $inputTest
@@ -61,7 +61,7 @@ if ($Preview) {
 }
 & $pack @packArgs
 if ($LASTEXITCODE) { throw 'ZIP verification or delta reconstruction failed.' }
-$resources = @('pair.txt', 'vodka.exe.delta', 'vodka-launcher.exe.delta') | ForEach-Object {
+$resources = @('pair.txt', 'vodka.exe.delta', 'launcher.payload') | ForEach-Object {
     '/resource:' + (Join-Path $work $_) + ',' + $_
 }
 & $csc @options /target:winexe "/out:$helper" @resources @common
@@ -71,6 +71,15 @@ if ($LASTEXITCODE) { throw 'Test compilation failed.' }
 if ((Get-Item -LiteralPath $helper).VersionInfo.ProductVersion -ne '0.9.4') { throw 'Wrong helper version.' }
 & $makensis /V2 /WX @defines "/DHELPER=$helper" "/DICON=$icon" "/DOUTFILE=$setup" $script
 if ($LASTEXITCODE) { throw 'VODKA setup compilation failed.' }
+# The early launcher rejects 32-bit helpers before it offers Open updater.
+$binary = [IO.File]::ReadAllBytes($setup)
+$pe = [BitConverter]::ToInt32($binary, 60)
+if ($pe -lt 64 -or $pe -gt $binary.Length - 6 -or
+    [BitConverter]::ToUInt16($binary, 0) -ne 0x5a4d -or
+    [BitConverter]::ToUInt32($binary, $pe) -ne 0x4550 -or
+    [BitConverter]::ToUInt16($binary, $pe+4) -ne 0x8664) {
+    throw 'The VODKA 0.9.3 updater requires an x64 Windows executable.'
+}
 if ((Get-Item -LiteralPath $setup).Length -ge $targetFile.Length) {
     throw 'The wizard is no smaller than the full Windows ZIP. Review the deltas.'
 }

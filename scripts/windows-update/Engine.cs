@@ -129,11 +129,13 @@ namespace VodkaPatch
         internal State Inspect()
         {
             CheckFolder();
-            int changed = 0, missing = 0;
+            int missing = 0;
+            var changed = new List<Member>();
             foreach (var item in pair.Members)
             {
-                if (!Present(Target(item), false) && Pending(item)) { ++missing; continue; }
-                if (Updated(item, Read(Target(item), item))) ++changed;
+                bool pending = Pending(item);
+                if (!Present(Target(item), false) && pending) { ++missing; continue; }
+                if (Updated(item, Read(Target(item), item))) changed.Add(item);
             }
             if (missing != 0)
             {
@@ -141,7 +143,14 @@ namespace VodkaPatch
                 foreach (var item in pair.Members) ReadOld(item);
                 return State.Recovery;
             }
-            return changed == 0 ? State.Original : changed == pair.Members.Length ? State.Updated : State.Incomplete;
+            if (changed.Count == pair.Members.Length) return State.Updated;
+            // Refuse a partial or cross-edition rollback before saving even
+            // one new original. Run repeats this check under the file lock.
+            foreach (var item in pair.Members)
+            {
+                if (changed.Contains(item) || Present(Copy(item), false)) ReadOld(item);
+            }
+            return changed.Count == 0 ? State.Original : State.Incomplete;
         }
 
         private void RepairMissing()

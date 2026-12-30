@@ -1,6 +1,11 @@
 # VODKA 0.9.4 for Windows
 
-**Already on 0.9.3?** Close the game, open the regular VODKA launcher and select **Check for updates**. The launcher downloads and verifies the Windows package. Review the notes and choose **Update & Restart**. Check that the version shows **0.9.4**.
+**Already on 0.9.3?** Close the game, open the regular VODKA launcher and select **Check for updates**. Wait for the verified download. Select **Update** to review the notes and use the option your launcher shows.
+
+- **Open updater** closes the launcher and starts the Windows wizard. Confirm the existing VODKA folder and choose **Continue**, then **Finish**.
+- **Update & Restart** installs the package directly and reopens VODKA.
+
+Check that the launcher shows **0.9.4**. If GitHub temporarily limits requests, wait before retrying or use the wizard below.
 
 The [Windows release](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.4) also includes a standalone [0.9.3 to 0.9.4 update wizard](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.4/VODKA-0.9.3-to-0.9.4.exe). Choose one update method. For the wizard, close both the game and the launcher and select the original VODKA folder. The wizard checks both programs, keeps a separate 0.9.3 rollback copy and preserves any older 0.9.2 backup. Run the same wizard again to restore its backup. The in-app updater uses its own recovery process.
 

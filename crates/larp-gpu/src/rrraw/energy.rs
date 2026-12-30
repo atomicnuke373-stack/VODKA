@@ -1390,7 +1390,15 @@ pub(super) mod tests {
     impl Fixture {
         pub fn new() -> Self {
             let mut device = None;
-            unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap() };
+            // Keep the readback fixture independent of the shared game host.
+            // SAFETY: the optional adapter lives through the device creation.
+            unsafe {
+                if let Some(adapter) = crate::host::warp_test_adapter() {
+                    D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+                } else {
+                    D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+                }
+            }
             Self::on_device(device.unwrap())
         }
 

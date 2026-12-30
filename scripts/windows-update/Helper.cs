@@ -18,13 +18,31 @@ namespace VodkaPatch
     // the exact state the user confirmed. Engine.Run rechecks under the lock.
     internal static class Helper
     {
+        // Bind the whole transaction to one source pair. A partial update
+        // must have a matching original for every file it already replaced.
+        private static Engine Select(string folder, out State state)
+        {
+            foreach (bool early in new[] { false, true })
+            {
+                var engine = new Engine(folder, Pair.Open(early));
+                try
+                {
+                    state = engine.Inspect();
+                    if (state != State.Updated || engine.HasVerifiedRollback() || early)
+                        return engine;
+                }
+                catch (InvalidDataException) { if (early) throw; }
+            }
+            throw new InvalidDataException("Keep the matching VODKA 0.9.3 files together.");
+        }
+
         internal static int Run(string[] args)
         {
             if (args.Length != 2 || !Path.IsPathRooted(args[1])) return 20;
             try
             {
-                var engine = new Engine(args[1], Pair.Open());
-                var observed = engine.Inspect();
+                State observed;
+                var engine = Select(args[1], out observed);
                 if (observed == State.Updated && (args[0] == "--inspect" || args[0] == "--restore") &&
                     !engine.HasVerifiedRollback()) return 34;
                 switch (args[0])

@@ -14,14 +14,21 @@ namespace VodkaPatch
         public readonly int OldLength, NewLength;
         private readonly byte[] patch;
 
-        internal Member(string[] row, string name, byte[] delta)
+        internal Member(string[] row, string name, byte[] delta, bool early)
         {
             if (row.Length != 7 || row[0] != name ||
                 !Regex.IsMatch(row[2], @"\A[A-F0-9]{64}\z") || !Regex.IsMatch(row[4], @"\A[A-F0-9]{64}\z") ||
                 row[2] == row[4] || row[6] != Delta.Hash(delta) || Length(row[5]) != delta.Length)
                 throw new InvalidDataException("The embedded update is damaged. Download it again.");
-            Name = name; OldHash = row[2]; NewHash = row[4]; patch = delta;
-            OldLength = Length(row[1]); NewLength = Length(row[3]);
+            bool engine = name == "vodka.exe";
+            Name = name; NewHash = row[4]; patch = delta;
+            NewLength = Length(row[3]);
+            if (row[2] != (engine ? Source093.Engine : Source093.Launcher) ||
+                Length(row[1]) != (engine ? Source093.EngineSize : Source093.LauncherSize) ||
+                (!engine && (NewLength != delta.Length || NewHash != row[6])))
+                throw new InvalidDataException("Invalid VODKA update sources.");
+            OldHash = early ? (engine ? Source093.EarlyEngine : Source093.EarlyLauncher) : row[2];
+            OldLength = early && !engine ? Source093.EarlyLauncherSize : Length(row[1]);
         }
 
         private static int Length(string s)
@@ -36,7 +43,9 @@ namespace VodkaPatch
         {
             if (old.Length != OldLength || Delta.Hash(old) != OldHash)
                 throw new InvalidDataException("This update needs the original VODKA 0.9.3 files.");
-            byte[] updated = Delta.Apply(old, patch, NewLength);
+            byte[] updated = Name == "vodka.exe"
+                ? Delta.Apply(Source093.Dictionary(old), patch, NewLength)
+                : patch;
             if (Delta.Hash(updated) != NewHash)
                 throw new InvalidDataException("The reconstructed file failed verification.");
             return updated;
@@ -47,14 +56,15 @@ namespace VodkaPatch
     {
         internal readonly string BuildId;
         internal readonly Member[] Members;
-        internal Pair(string text, Func<string, byte[]> load)
+        private Pair(string text, Func<string, byte[]> load, bool early)
         {
             string[] rows = text.Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
             if (rows.Length != 3 || !Regex.IsMatch(rows[0], @"\A[0-9a-f]{12}-\d{14}\z"))
                 throw new InvalidDataException("The update metadata is incomplete.");
             BuildId = rows[0];
             Members = new [] { "vodka.exe", "vodka-launcher.exe" }.Select((name, index) =>
-                new Member(rows[index + 1].Split(' '), name, load(name + ".delta"))).ToArray();
+                new Member(rows[index + 1].Split(' '), name,
+                    load(index == 0 ? "vodka.exe.delta" : "launcher.payload"), early)).ToArray();
         }
 
         private static byte[] Embedded(string name)
@@ -68,9 +78,9 @@ namespace VodkaPatch
             }
         }
 
-        internal static Pair Open()
+        internal static Pair Open(bool early = false)
         {
-            return new Pair(Encoding.ASCII.GetString(Embedded("pair.txt")), Embedded);
+            return new Pair(Encoding.ASCII.GetString(Embedded("pair.txt")), Embedded, early);
         }
     }
 }

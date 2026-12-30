@@ -28,7 +28,9 @@ See the [pipeline comparison](development/continuation-map.md) for the controlle
 
 ## Build the 0.9.3 to 0.9.4 update wizard
 
-The preview branch contains wizard source only. The [previous wizard source](https://github.com/atomicnuke373-stack/VODKA/tree/v0.9.3/scripts/windows-update) stays with the 0.9.3 release. Use a clean checkout and keep all outputs in a new private folder outside any installation.
+The [previous wizard source](https://github.com/atomicnuke373-stack/VODKA/tree/v0.9.3/scripts/windows-update) stays with the 0.9.3 release. Use a clean checkout and keep all outputs in a new private folder outside any installation. The first launcher requires an x64 wizard. In a Windows PowerShell build session run `$env:MAKENSIS = & .\scripts\windows-update\Stage-Nsis.ps1 -Directory (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))` to stage the pinned NSIS 3.13 compiler with its matching [Debian x64 stubs](https://packages.debian.org/sid/all/nsis-common/filelist). This step only affects the build.
+
+The wizard checks the two source files against one known 0.9.3 pair. It keeps the exact originals for rollback. It derives the same compression dictionary from both supported engines by omitting their build stamps and debug metadata in a private copy. It verifies the dictionary before reconstructing the engine and verifies both output files. The replacement launcher is compressed once for both paths. The wizard needs no network access after download.
 
 The builder needs two Windows ZIPs. Players only need the finished update EXE for this route.
 
