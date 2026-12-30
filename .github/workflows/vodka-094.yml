@@ -1,0 +1,46 @@
+name: VODKA 0.9.4 Windows
+on: workflow_dispatch
+permissions:
+  contents: read
+env:
+  REVISION: '9246be247ce65b14e83e3977dc9fab5b1bcd95c6'
+jobs:
+  checks:
+    runs-on: windows-2025
+    timeout-minutes: 160
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - shell: powershell
+        run: .\scripts\windows-update\Build-Candidate.ps1 -Stage Checks -Revision $env:REVISION
+  package:
+    needs: checks
+    runs-on: windows-2025
+    timeout-minutes: 160
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ env.REVISION }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - shell: powershell
+        run: .\scripts\windows-update\Build-Candidate.ps1 -Stage Package -Revision $env:REVISION
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: VODKA-0.9.4-candidate
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          path: |
+            ${{ runner.temp }}/vodka-0.9.4-candidate/vodka-win64.zip
+            ${{ runner.temp }}/vodka-0.9.4-candidate/VODKA-0.9.3-to-0.9.4.exe
+            ${{ runner.temp }}/vodka-0.9.4-candidate/SHA256SUMS.txt
