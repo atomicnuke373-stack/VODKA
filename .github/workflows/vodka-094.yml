@@ -3,7 +3,7 @@ on: workflow_dispatch
 permissions:
   contents: read
 env:
-  REVISION: '9246be247ce65b14e83e3977dc9fab5b1bcd95c6'
+  REVISION: '45fc0ec1bc9054bd5034770bb3129b61ac5cb177'
 jobs:
   checks:
     runs-on: windows-2025
