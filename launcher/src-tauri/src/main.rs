@@ -8,6 +8,7 @@ mod cpu;
 mod diagnostics;
 mod displays;
 mod first_run;
+mod github_limits;
 mod hardware;
 mod instance;
 mod marketplace;

@@ -206,11 +206,21 @@ async function checkUpdates(): Promise<void> {
   // Keep the number of simultaneous metadata requests bounded. A broken
   // repository must not hide updates from other authors.
   const pending = paths.values()
+  // One release may own several switches (e.g. VISE). During a single
+  // manual check share its metadata request across the same repo/version.
+  const requested = new Map<string, Promise<ModUpdate | string>>()
   async function worker() {
     for (const path of pending) {
       if (request !== state.modsRequest) return
       const source = state.mods?.updates?.[path]
-      const result = await invoke<ModUpdate>('check_mod_update', { config, path }).catch(error => String(error))
+      if (!source) continue
+      const key = JSON.stringify([source.repo, source.version])
+      let response = requested.get(key)
+      if (!response) {
+        response = invoke<ModUpdate>('check_mod_update', { config, path }).catch(error => String(error))
+        requested.set(key, response)
+      }
+      const result = await response
       if (request !== state.modsRequest) return
       if (source && (typeof result === 'string' ||
         (source.repo === result.source.repo && source.version === result.source.version))) {

@@ -45,6 +45,7 @@ pub enum FetchError {
     Challenge,
     Robots,
     RateLimited,
+    GitHubLimit(String),
     /// A page came where a file was asked for.
     Gate,
     Status(u16),
@@ -69,6 +70,7 @@ impl fmt::Display for FetchError {
                 f,
                 "The site asked for fewer requests. Try again in a few minutes"
             ),
+            FetchError::GitHubLimit(why) => f.write_str(why),
             FetchError::Gate => write!(f, "The site gives this file only to people on its page"),
             FetchError::Status(404 | 410) => write!(f, "The site has no such page"),
             FetchError::Status(code) => write!(f, "The site answered with an error ({code})"),
@@ -86,7 +88,7 @@ impl FetchError {
         match self {
             FetchError::Challenge | FetchError::Gate => HealthStatus::Challenge,
             FetchError::Robots => HealthStatus::Robots,
-            FetchError::RateLimited => HealthStatus::RateLimited,
+            FetchError::RateLimited | FetchError::GitHubLimit(_) => HealthStatus::RateLimited,
             _ => HealthStatus::Error,
         }
     }
@@ -398,6 +400,7 @@ impl Http {
             // (GitHub's interface is made for programs; robots.txt is about pages.)
             let is_api = url.as_str().starts_with(&format!("{}/", self.github_api));
             let pause = if is_api {
+                crate::github_limits::before().map_err(FetchError::GitHubLimit)?;
                 PAUSE
             } else {
                 let robots = self.robots(&url)?;
@@ -419,6 +422,9 @@ impl Http {
                 request = request.header(name, *value);
             }
             let response = request.send().map_err(network)?;
+            if is_api {
+                crate::github_limits::observe(&response).map_err(FetchError::GitHubLimit)?;
+            }
             if response.status().is_redirection() {
                 let next = response
                     .headers()

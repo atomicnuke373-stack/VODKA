@@ -98,11 +98,14 @@ test('manual checks isolate failures and discard late replies after refresh', as
     node.getSourceFile().fileName === 'pages/mods.ts')
   const sources = Object.fromEntries(['blocked', 'offline', 'new', 'unknown'].map(path =>
     [path, { repo: 'owner/' + path, version: '1' }]))
+  sources.plugin = { ...sources.new }
+  const requests = []
   const checks = new Map()
   const app = {
     mods: { updates: sources }, config: {}, checks, progress: '', modsRequest: 1, structuredClone, t,
     async invoke(command, { path }) {
       assert.equal(command, 'check_mod_update')
+      requests.push(path)
       if (path === 'blocked') throw 'Unavailable for legal reasons (HTTP 451).'
       if (path === 'offline') throw 'Cannot reach the repository host.'
       return { source: sources[path], tag: 'v2', available: path === 'new' ? true : null }
@@ -113,6 +116,8 @@ test('manual checks isolate failures and discard late replies after refresh', as
   assert.match(checks.get('blocked').result, /451/)
   assert.match(checks.get('offline').result, /Cannot reach/)
   assert.equal(checks.get('new').result.available, true)
+  assert.equal(checks.get('plugin').result.available, true)
+  assert.equal(requests.length, 4)
   assert.equal(checks.get('unknown').result.available, null)
   const pending = app.checkUpdates()
   ++app.modsRequest

@@ -72,6 +72,7 @@ fn repository_matches(repo: &Repository, expected_id: u64) -> bool {
 }
 
 fn api(client: &Client, path: &str, binary: bool) -> Result<Response> {
+    crate::github_limits::before().map_err(anyhow::Error::msg)?;
     let accept = if binary {
         "application/octet-stream"
     } else {
@@ -84,6 +85,7 @@ fn api(client: &Client, path: &str, binary: bool) -> Result<Response> {
         .send()
         .ok()
         .context(FAILED)?;
+    crate::github_limits::observe(&reply).map_err(anyhow::Error::msg)?;
     match reply.status() {
         StatusCode::TOO_MANY_REQUESTS | StatusCode::FORBIDDEN => {
             bail!("GitHub has limited update requests. Try again later.")

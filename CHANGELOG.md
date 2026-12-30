@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.9.4 - Public source preview
+## 0.9.4 - Windows mod browser and launcher update
+
+- Added **Mods → Browse mods** with pictures, descriptions, requirements and destination review for 15 optional GitHub mods and three tools.
+- Kept VODKA's original switches and profiles in **Installed**. Added repair, removal and recovery for catalog installs, plus two optional sites and custom sources under **Sources**. Credit to recompdev and Xmarc for the adapted Tequila catalog readers.
+- Shared repeated checks for files from the same mod release. The launcher respects GitHub's reported wait time across mods and app updates.
 
 - Added an optional check for threads queued behind the first pipeline bind. The first call remains protected. Each raw reflection variant now tracks its own first use. The `--timing` report compares the outer interval with time inside the API.
 - The update wizard checks both original files before offering to restore a previous version.
@@ -10,7 +14,7 @@
 - Restored the portable preview guides needed by the existing packaging checks. No new game runtime or graphics setting is required.
 - Updated the Windows patch builder for 0.9.3 to 0.9.4. It checks the original ZIP against the public release digest, checks support files and preserves the prior rollback folder. Added tests for the launcher feed and wizard inputs.
 
-This is a source preview. Windows build, visual checks and performance verification remain outstanding.
+The DirectX 12 experiments stay off by default. This build includes no Microsoft Advanced Shader Delivery database. Gameplay, visual comparisons, warm restarts and frame rates remain unverified on this exact build.
 
 ## 0.9.3 - Independent Windows public preview
 

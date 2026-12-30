@@ -1,6 +1,6 @@
 # Measuring slow graphics pipeline switches
 
-VODKA 0.9.4 source preview adds a developer option for testing whether selected graphics pipelines are worth preparing before play. The ordinary launch stays unchanged. There is no in-app setting to turn on and no new runtime requirement for players.
+VODKA 0.9.4 adds a developer option for testing whether selected graphics pipelines are worth preparing before play. The ordinary launch stays unchanged. There is no in-app setting to turn on and no new runtime requirement for players.
 
 This experiment calls `SetPipelineState` on an unsubmitted D3D12 list. It only uses objects that the existing worker and memory policy chose to retain. It never requests a change to rendering, frame generation, the shader cache, or the number of draws. It cannot turn on [Microsoft Advanced Shader Delivery](https://microsoft.github.io/DirectX-Specs/d3d/ExplicitPSDBs.html). That feature consumes a separate driver-compatible precompiled shader database. A successful startup call gives no evidence of a database hit.
 

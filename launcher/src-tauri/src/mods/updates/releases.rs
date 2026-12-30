@@ -119,6 +119,9 @@ fn status(code: u16, limited: bool) -> Result<(), Failure> {
 pub(super) fn latest_tag(repo: &str) -> Result<String> {
     // Revalidate even a hand-edited registry. No mirror, redirects, or retries.
     let repo = repository(repo)?;
+    if repo.endpoint.starts_with("https://api.github.com/") {
+        crate::github_limits::before().map_err(anyhow::Error::msg)?;
+    }
     let response = Client::builder()
         .https_only(true)
         .referer(false)
@@ -130,6 +133,7 @@ pub(super) fn latest_tag(repo: &str) -> Result<String> {
         .build()
         .and_then(|client| client.get(repo.endpoint).header(ACCEPT, repo.accept).send())
         .map_err(|e| anyhow::anyhow!(if e.is_timeout() { TIMEOUT } else { UNREACHABLE }))?;
+    crate::github_limits::observe(&response).map_err(anyhow::Error::msg)?;
     let limited = response
         .headers()
         .get("x-ratelimit-remaining")

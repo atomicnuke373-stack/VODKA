@@ -1,16 +1,22 @@
-# VODKA 0.9.4 · Public source preview
+# VODKA 0.9.4 for Windows
 
-This branch contains source code for a developer experiment. **There is no 0.9.4 Windows installer or launcher update on this branch.** A GitHub source archive cannot update an installation. Players can still use the [0.9.3 Windows download](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.3).
+**Already on 0.9.3?** Close the game, open the regular VODKA launcher and select **Check for updates**. The launcher downloads and verifies the Windows package. Review the notes and choose **Update & Restart**. Check that the version shows **0.9.4**.
 
-## What changed
+The [Windows release](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.4) also includes a standalone [0.9.3 to 0.9.4 update wizard](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.4/VODKA-0.9.3-to-0.9.4.exe). Choose one update method. For the wizard, close both the game and the launcher and select the original VODKA folder. The wizard checks both programs, keeps a separate 0.9.3 rollback copy and preserves any older 0.9.2 backup. Run the same wizard again to restore its backup. The in-app updater uses its own recovery process.
 
-The development launcher adds [Browse mods, Installed and Sources](launcher/MOD-CATALOG.md) inside the existing Mods screen. The GitHub selection includes pictures, requirements and reviewed download locations. Additional sites are optional. The launcher asks before installing files. See the [implementation notes and upstream credits](docs/development/mod-catalog.md).
+## Optional mods
 
-A new option lets developers warm only graphics pipelines that stalled in several independent runs. It reuses VODKA's private startup command lists. A second opt-in experiment lets waiting threads release a shared lock once their own pipeline has finished its first call. Diagnostic logs now separate time in the driver call from the full interval. It leaves the normal launch and graphics settings alone. The [experiment guide](docs/development/continuation-map.md) covers the log tool, the control run and the checks for a fair comparison.
+**Mods → Browse mods** includes 15 mods and three tools from GitHub. Search by name or author and click a picture for a description, requirements and available files. Choose **Install**, check the destination and confirm. VODKA puts supported files in the right native, plugin or script folder. The update itself installs no mods.
 
-This is an independent continuation of skuza's VODKA 0.9.2. The experiment has no verified FPS gain or gameplay results on this revision. It does not include a Microsoft shader database.
+**Installed** keeps the original switches and profiles alongside repair and removal controls. **Mod tools** lists VISE Runner, ViceHook and Phone Kit. VISE starts disabled and includes ViceHook support. Choose one loader. Third-party mods can run code when you play. Install only downloads you trust.
 
-The [Windows update builder](docs/build-windows.md#build-the-093-to-094-update-wizard) now targets the original 0.9.3 launcher and engine. Its source includes a separate rollback folder and checks for changed support files. The launcher will only offer a verified Windows ZIP from a stable release.
+**Sources → Add default sources** adds two optional sites. You can also add a public GitHub repository. Some publishers require a manual download. VODKA now groups repeated mod checks and shows a retry time when GitHub reports a temporary limit. Read the [catalog guide](launcher/MOD-CATALOG.md) and [credits for the Tequila source adapters](docs/development/mod-catalog.md).
+
+## DirectX 12 on Windows
+
+Developers can test preparing selected graphics pipelines at startup to investigate hitches when the game first uses them. A second experiment measures whether threads can resume sooner after the first use. Both are opt-in. The normal launch keeps your graphics settings, ray tracing, shadows, resolution and shader cache. No additional runtime is required.
+
+This build does not ship a driver-specific database for [Microsoft Advanced Shader Delivery](https://microsoft.github.io/DirectX-Specs/d3d/ExplicitPSDBs.html). The [experiment guide](docs/development/continuation-map.md) explains the distinction. In-game visuals, warm restarts and FPS on this exact build remain unverified. VODKA is an independent continuation of skuza's 0.9.2 release.
 
 ## Updating an existing 0.9.2 installation to 0.9.3
 
