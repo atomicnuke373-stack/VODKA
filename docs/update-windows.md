@@ -1,12 +1,12 @@
 # Updating VODKA on Windows
 
-## Direct update to 0.9.5
+## Direct update to 0.9.6
 
-You only need one method. Close the game first. The supported originals are the Windows x64 0.9.2 release, both 0.9.3 GitHub editions and the 0.9.4 Windows release. Modified or mixed programs and incomplete replacement shader packs need repair before a patch can apply.
+You only need one method. Close the game first. The supported originals are the Windows x64 0.9.2 release, both 0.9.3 GitHub editions and the 0.9.4 and 0.9.5 Windows releases. Modified or mixed programs and incomplete replacement shader packs need repair before a patch can apply.
 
 ### In the launcher
 
-In 0.9.3 or 0.9.4, select the version at the bottom of the window, then **Check for updates**. This is a manual check. It picks the newest compatible stable release, skipping drafts and prereleases. After the download passes its size and SHA-256 checks, select **Update** to review the notes.
+In 0.9.3, 0.9.4 or 0.9.5, select the version at the bottom of the window, then **Check for updates**. This is a manual check. It picks the newest compatible stable release, skipping drafts and prereleases. After the download passes its size and SHA-256 checks, select **Update** to review the notes.
 
 - If the button says **Open updater**, open the wizard, close the launcher, and choose the existing VODKA folder.
 - If the button says **Update & Restart**, confirm when ready. This method uses the complete ZIP. It backs up saves and restores the previous files if the restart fails.
@@ -15,13 +15,13 @@ The original 0.9.2 launcher checks the earlier update service. Use the standalon
 
 ### Using one standalone updater
 
-1. Download [the update wizard](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.5/VODKA-0.9.3-to-0.9.5.exe) and check its SHA-256 against [the release checksums](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.5/SHA256SUMS.txt). The file name is required by the early 0.9.3 launcher. The same file also accepts supported 0.9.2 and 0.9.4 installs.
+1. Download [the update wizard](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.6/VODKA-0.9.3-to-0.9.6.exe) and check its SHA-256 against [the release checksums](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.6/SHA256SUMS.txt). The file name is required by the early 0.9.3 launcher. The same file also accepts supported 0.9.2 and 0.9.4 installs.
 2. Close the launcher. Run the updater and choose the existing folder containing both VODKA programs. The wizard checks the files before making changes.
-3. Continue and verify **v0.9.5** in the launcher. There is no need to install intermediate versions. Existing settings, saves, mods, shortcuts and runtime directories stay in place.
+3. Continue and verify **v0.9.6** in the launcher. There is no need to install intermediate versions. Existing settings, saves, mods, shortcuts and runtime directories stay in place.
 
-Keep **VODKA rollback before 0.9.5** with the installation. To undo the standalone update, close the launcher and game and run this same wizard again on the same folder. It checks the backup and restores the exact pair it replaced. If interrupted, use the recovery prompt. Do not combine files from different backups. Older 0.9.2 and 0.9.3 rollback folders remain separate.
+Keep **VODKA rollback before 0.9.6** with the installation. To undo the standalone update, close the launcher and game and run this same wizard again on the same folder. It checks the backup and restores the exact pair it replaced. If interrupted, use the recovery prompt. Do not combine files from different backups. Older 0.9.2 and 0.9.3 rollback folders remain separate.
 
-If your installation does not match a supported original, keep it intact and use the [full setup or portable ZIP](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.5) in a new folder. Back up personal files before moving them. The standalone wizard is available offline once downloaded.
+If your installation does not match a supported original, keep it intact and use the [full setup or portable ZIP](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.6) in a new folder. Back up personal files before moving them. The standalone wizard is available offline once downloaded.
 
 ## Earlier 0.9.2 to 0.9.3 patch
 

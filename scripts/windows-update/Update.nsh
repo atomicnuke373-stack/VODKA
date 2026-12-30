@@ -36,7 +36,7 @@ Function ExplainError
   StrCpy $detail "VODKA could not verify this update. Keep the rollback folder and try the update again."
   ${If} $result == 10
   !ifdef UNIVERSAL
-    StrCpy $detail "Select an intact VODKA 0.9.2, 0.9.3 or 0.9.4 folder with its matching launcher, engine and shader pack. Keep any rollback folders intact."
+    StrCpy $detail "Select an intact VODKA 0.9.2, 0.9.3, 0.9.4 or 0.9.5 folder with its matching launcher, engine and shader pack. Keep any rollback folders intact."
   !else
     StrCpy $detail "Select the supported VODKA 0.9.3 folder with its original files. If recovering, keep the rollback folder intact."
   !endif
@@ -44,7 +44,7 @@ Function ExplainError
     StrCpy $detail "Close the game and launcher, check free space and folder permissions, then try again. Keep the rollback folder."
   ${ElseIf} $result == 34
   !ifdef UNIVERSAL
-    StrCpy $detail "VODKA ${VERSION} is installed. This wizard could not verify the previous files in VODKA rollback before 0.9.5. No files were changed."
+    StrCpy $detail "VODKA ${VERSION} is installed. This wizard could not verify the previous files in VODKA rollback before 0.9.6. No files were changed."
   !else
     StrCpy $detail "VODKA ${VERSION} is installed. This wizard could not verify both files in the VODKA rollback 0.9.3 folder. No files were changed."
   !endif
@@ -64,14 +64,16 @@ Function ReadPair
   ExecWait '"$PLUGINSDIR\VODKA-Patch.exe" --inspect "$INSTDIR\."' $result
   IfErrors reject
   ${If} $result >= 40
-  ${AndIf} $result <= 55
+  ${AndIf} $result <= 59
     StrCpy $paircode $result
     ${If} $paircode < 44
       StrCpy $previous "0.9.2"
     ${ElseIf} $paircode < 52
       StrCpy $previous "0.9.3"
-    ${Else}
+    ${ElseIf} $paircode < 56
       StrCpy $previous "0.9.4"
+    ${Else}
+      StrCpy $previous "0.9.5"
     ${EndIf}
     IntOp $result $paircode % 4
     IntOp $result $result + 30

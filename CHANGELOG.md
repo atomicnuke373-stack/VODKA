@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.6 - Missing target crash fix
+
+- Prevent a null read at `+0x81104f` when a task loses its target during an update. The task follows its existing exit path. Valid targets continue through the original call.
+- The standalone updater now recognizes the 0.9.5 Windows release and can restore it from its own backup. Direct upgrades from 0.9.2, both 0.9.3 editions and 0.9.4 remain supported.
+- The shader pack, graphics settings, performance profiles and Mod Browser are unchanged.
+
 ## 0.9.5 - Windows updates, performance and benchmarks
 
 - **Show changed** clears the search and lists every modified setting across tabs, including unavailable settings. Compare the saved and default values without changing your configuration.

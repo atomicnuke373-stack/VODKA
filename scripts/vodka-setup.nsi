@@ -35,7 +35,7 @@ Unicode True
 !define APP_KEY "Software\${APP_NAME}"
 
 !ifdef HELPER & UNIVERSAL
-  Name "${APP_NAME} ${VERSION} Update (0.9.2, 0.9.3 or 0.9.4)"
+  Name "${APP_NAME} ${VERSION} Update (0.9.2, 0.9.3, 0.9.4 or 0.9.5)"
 !else
   Name "${APP_NAME} ${VERSION}"
 !endif
@@ -65,8 +65,8 @@ ShowUnInstDetails show
   VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
   VIAddVersionKey /LANG=1033 "LegalCopyright" "VODKA contributors, GPL-3.0-or-later"
   !ifdef UNIVERSAL
-    !define MUI_WELCOMEPAGE_TITLE "Update VODKA 0.9.2, 0.9.3 or 0.9.4 to ${VERSION}"
-    !define MUI_WELCOMEPAGE_TEXT "Close the game and launcher first.$\r$\n$\r$\nChoose the folder containing your existing VODKA installation. This wizard checks both programs and the shader pack, then updates the launcher and engine together. Your settings, saves, mods and cache stay in place.$\r$\n$\r$\nKeep this wizard and the VODKA rollback before 0.9.5 folder to restore your previous version."
+    !define MUI_WELCOMEPAGE_TITLE "Update VODKA to ${VERSION}"
+    !define MUI_WELCOMEPAGE_TEXT "Close the game and launcher first.$\r$\n$\r$\nChoose the folder containing your existing VODKA installation. This wizard checks both programs and the shader pack, then updates the launcher and engine together. Your settings, saves, mods and cache stay in place.$\r$\n$\r$\nKeep this wizard and the VODKA rollback before 0.9.6 folder to restore your previous version."
   !else
     !define MUI_WELCOMEPAGE_TITLE "Update ${APP_NAME} to ${VERSION}"
     !define MUI_WELCOMEPAGE_TEXT "Close the game and launcher first.$\r$\n$\r$\nSelect your existing VODKA 0.9.3 folder. This wizard updates the launcher and engine together. Your settings, saves and shader cache stay in place.$\r$\n$\r$\nRun this wizard again to restore 0.9.3 from your backup."
@@ -86,7 +86,7 @@ ShowUnInstDetails show
   !define MUI_PAGE_HEADER_TEXT "Choose the VODKA folder"
   !define MUI_PAGE_HEADER_SUBTEXT "Select the folder containing your existing launcher and engine."
   !ifdef UNIVERSAL
-    !define MUI_DIRECTORYPAGE_TEXT_TOP "Choose the VODKA 0.9.2, 0.9.3 or 0.9.4 folder to update. For a restore, choose the same folder you updated with this wizard."
+    !define MUI_DIRECTORYPAGE_TEXT_TOP "Choose the VODKA 0.9.2, 0.9.3, 0.9.4 or 0.9.5 folder to update. For a restore, choose the same folder you updated with this wizard."
   !else
     !define MUI_DIRECTORYPAGE_TEXT_TOP "Choose the VODKA installation to update. Restoring 0.9.3 requires both verified backup files from this wizard."
   !endif

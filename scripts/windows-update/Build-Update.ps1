@@ -6,12 +6,13 @@ param(
     [Parameter(Mandatory)][string]$TargetZip,
     [Parameter(Mandatory)][ValidatePattern('\A[0-9a-f]{12}-[0-9]{14}\z')][string]$BuildId,
     [Parameter(Mandatory)][string]$Output,
-    # The 0.9.5 wizard needs one real fixture for each additional starting
+    # The 0.9.6 wizard needs one real fixture for each additional starting
     # edition. The standard 0.9.3 pair still comes from the pinned source ZIP.
     [switch]$Universal,
     [string]$Source092,
     [string]$Source093Early,
     [string]$Source094,
+    [string]$Source095,
     [Parameter(Mandatory, ParameterSetName='Test')][switch]$Preview,
     [Parameter(Mandatory, ParameterSetName='Verified')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$TargetZipSHA256,
     [Parameter(Mandatory, ParameterSetName='Verified')][ValidatePattern('\A[0-9a-fA-F]{64}\z')][string]$EngineSHA256,
@@ -33,17 +34,17 @@ if ($PSCmdlet.ParameterSetName -ne 'Verified' -and !$Preview) {
     throw 'Choose -Preview or provide the three verified release hashes.'
 }
 if ($env:VODKA_LOCAL_PREVIEW) { throw 'Use a clean release shell without VODKA_LOCAL_PREVIEW.' }
-$version = if ($Universal) { '0.9.5' } else { '0.9.4' }
+$version = if ($Universal) { '0.9.6' } else { '0.9.4' }
 if ($Universal) {
-    $fixtures = foreach ($folder in @($Source092, $Source093Early, $Source094)) {
-        if (!$folder) { throw 'Supply -Source092, -Source093Early and -Source094 for the universal wizard.' }
+    $fixtures = foreach ($folder in @($Source092, $Source093Early, $Source094, $Source095)) {
+        if (!$folder) { throw 'Supply -Source092, -Source093Early, -Source094 and -Source095 for the universal wizard.' }
         $dir = Get-Item -LiteralPath $folder -Force
         if ($dir -isnot [IO.DirectoryInfo] -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
             throw 'Use an isolated source fixture folder for each version.'
         }
         $dir.FullName
     }
-} elseif ($Source092 -or $Source093Early -or $Source094) {
+} elseif ($Source092 -or $Source093Early -or $Source094 -or $Source095) {
     throw 'Source fixture folders require -Universal.'
 }
 $null = New-Item -ItemType Directory -Path $Output
@@ -53,7 +54,7 @@ $pack = Join-Path $work 'Pack.exe'
 $test = Join-Path $work 'Tests.exe'
 $helper = Join-Path $work 'Update.exe'
 # The first 0.9.3 launcher checks this exact name. The same file serves
-# manual updates from 0.9.2, both 0.9.3 editions and 0.9.4.
+# manual updates from 0.9.2, both 0.9.3 editions, 0.9.4 and 0.9.5.
 $leaf = if ($Preview) { 'PreviewOnly.exe' } else { "VODKA-0.9.3-to-$version.exe" }
 $setup = Join-Path $work $leaf
 $inputTest = Join-Path $work 'InputTests.exe'

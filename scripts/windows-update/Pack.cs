@@ -30,7 +30,7 @@ namespace VodkaPatch
                 throw new ArgumentException("Expected a specific target build ID.");
 
 #if UNIVERSAL
-            const string version = "0.9.5";
+            const string version = "0.9.6";
 #else
             const string version = "0.9.4";
 #endif

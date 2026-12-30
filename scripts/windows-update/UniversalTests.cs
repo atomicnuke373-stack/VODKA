@@ -139,14 +139,15 @@ namespace VodkaPatch
             var source = Source.All[index];
             var pair = Pair.Open(index);
             int code = 40 + 4 * index;
-            string root = Path.Combine(Path.GetTempPath(), "VODKA fixture Ω-" + Guid.NewGuid().ToString("N"));
+            string root = Path.Combine(Path.GetTempPath(), "VODKA fixture ÃŽÂ©-" + Guid.NewGuid().ToString("N"));
             if (Directory.Exists(root)) throw new IOException();
             Directory.CreateDirectory(root);
             string backup = Path.Combine(root, Engine.Backup);
             string launcher = Path.Combine(root, "vodka-launcher.exe");
             var preserved = new[] { ".vodka-wizard-fixture", "launcher-config.json", "bindings.ini", "save.dat",
                 "mods.txt", "cache.bin", "Uninstall.exe", "shader-replace/notes.txt", "VODKA rollback 0.9.2/vodka.exe.original",
-                "VODKA rollback 0.9.3/vodka-launcher.exe.original" };
+                "VODKA rollback 0.9.3/vodka-launcher.exe.original",
+                "VODKA rollback before 0.9.5/source.txt" };
             var shaders = new List<string>();
             Func<int> inspect = () => Helper.Run(new[] { "--inspect", root });
             Func<string, int> wizard = op => Wizard(setup, root, op);
@@ -175,7 +176,7 @@ namespace VodkaPatch
                     File.WriteAllText(path, "preserve " + name);
                 }
                 Verify(inspect() == code, "bind exact source edition");
-                if (index == 3)
+                if (index >= 3)
                 {
                     var location = new Engine(root, pair);
                     Verify(location.UsesInstallation(launcher), "block same installation");
@@ -196,7 +197,8 @@ namespace VodkaPatch
                         finally { File.Delete(path); }
                     }
                 }
-                int other = index == 1 ? 2 : index == 2 ? 1 : 3 - index;
+                int[] mixed = { 3, 2, 1, 4, 3 };
+                int other = mixed[index];
                 Verify(Helper.Run(new[] { "--update", root, (40 + 4 * other).ToString() }) != 0, "stale edition");
                 File.Copy(Path.Combine(sources[other], "vodka-launcher.exe"), launcher, true);
                 Verify(inspect() == 10, "mixed pair, including same-version launchers");
@@ -209,7 +211,7 @@ namespace VodkaPatch
                     "corrupted support, including after confirmation");
                 Flip(shaders[0]);
                 Verify(!Directory.Exists(backup), "rejection before backup");
-                if (index == 3)
+                if (index >= 3)
                 {
                     foreach (var item in pair.Members)
                         File.Copy(Path.Combine(target, item.Name), Path.Combine(root, item.Name), true);
@@ -219,10 +221,10 @@ namespace VodkaPatch
                 }
 
                 Verify(wizard("--update") == 0 && inspect() == code + 1, "update both programs");
-                Verify(FileVersionInfo.GetVersionInfo(launcher).ProductVersion == "0.9.5", "target version");
+                Verify(FileVersionInfo.GetVersionInfo(launcher).ProductVersion == "0.9.6", "target version");
                 CheckPair(pair, root, true);
                 CheckPair(pair, backup, false, ".original");
-                if (index == 3)
+                if (index >= 3)
                 {
                     Verify(wizard("--update") != 0, "no implicit downgrade");
                     string saved = Path.Combine(backup, "vodka.exe.original");
@@ -245,7 +247,7 @@ namespace VodkaPatch
                 Flip(shaders[0]);
                 Verify(inspect() == code, "restore exact previous version");
                 CheckPair(pair, root, false);
-                if (index == 3) Interruptions(root, pair, target, setup, code);
+                if (index >= 3) Interruptions(root, pair, target, setup, code);
                 CheckPair(pair, backup, false, ".original");
                 Verify(preserved.All(k => File.ReadAllText(Path.Combine(root, k)) == "preserve " + k),
                     "rollback chain and user data unchanged");
@@ -266,7 +268,7 @@ namespace VodkaPatch
                     File.Delete(Path.Combine(backup, "source.txt"));
                     Directory.Delete(backup, false);
                 }
-                foreach (var sub in new[] { "shader-replace/nvidia-od", "shader-replace",
+                foreach (var sub in new[] { "VODKA rollback before 0.9.5", "shader-replace/nvidia-od", "shader-replace",
                     "VODKA rollback 0.9.2", "VODKA rollback 0.9.3" })
                     if (Directory.Exists(Path.Combine(root, sub))) Directory.Delete(Path.Combine(root, sub), false);
                 Directory.Delete(root, false);
@@ -275,8 +277,8 @@ namespace VodkaPatch
 
         private static void Main(string[] args)
         {
-            if (args.Length != 6) throw new ArgumentException("Expected original, target, wizard and three source folders.");
-            var sources = new[] { args[3], args[4], args[0], args[5] };
+            if (args.Length != 7) throw new ArgumentException("Expected original, target, wizard and four source folders.");
+            var sources = new[] { args[3], args[4], args[0], args[5], args[6] };
             Verify(Source.All.Length == sources.Length, "all supported sources");
             for (int i = 0; i < sources.Length; ++i) Exercise(sources, i, args[1], args[2]);
             Console.WriteLine("Passed {0} isolated universal updater checks.", count);

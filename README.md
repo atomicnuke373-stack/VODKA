@@ -1,16 +1,16 @@
-# VODKA 0.9.5 for Windows
+# VODKA 0.9.6 for Windows
 
-[Download the Windows release](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.5) · [Installation and recovery](docs/update-windows.md) · [Changelog](CHANGELOG.md)
+[Download the Windows release](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.6) · [Installation and recovery](docs/update-windows.md) · [Changelog](CHANGELOG.md)
 
-VODKA is an independent continuation of skuza's 0.9.2 release. This update keeps the Mod Browser and adds a complete list of changed settings, a newer benchmark and Windows performance profiles.
+VODKA is an independent continuation of skuza's 0.9.2 release. Version 0.9.6 fixes a crash when a task loses its target. It keeps the Mod Browser, the full list of changed settings, VIrage and the Windows performance profiles from 0.9.5.
 
 ## Choose one way to update
 
-| Installed version | How to get 0.9.5 |
+| Installed version | How to get 0.9.6 |
 | --- | --- |
-| 0.9.2 | Close the game and launcher. Run the [standalone updater](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.5/VODKA-0.9.3-to-0.9.5.exe) on your existing folder. You can skip 0.9.3 and 0.9.4. |
-| 0.9.3 or 0.9.4 | Select the version in the launcher, then **Check for updates**. Review **Update** and choose **Open updater** or **Update & Restart**. The standalone updater also works directly. |
-| New installation or another build | Use [Windows setup](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.5/VODKA-Setup.exe) or extract the [complete ZIP](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.5/vodka-win64.zip) to its own folder. |
+| 0.9.2 | Close the game and launcher. Run the [standalone updater](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.6/VODKA-0.9.3-to-0.9.6.exe) on your existing folder. You can skip intermediate versions. |
+| 0.9.3, 0.9.4 or 0.9.5 | Select the version in the launcher, then **Check for updates**. Review **Update** and choose **Open updater** or **Update & Restart**. The standalone updater also works directly. |
+| New installation or another build | Use [Windows setup](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.6/VODKA-Setup.exe) or extract the [complete ZIP](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.6/vodka-win64.zip) to its own folder. |
 
 The standalone file keeps **0.9.3** in its name so the first GitHub launcher can find it. It verifies the original launcher, engine and shader pack before writing. Both supported editions of 0.9.3 work. Keep the backup it creates so you can restore your previous pair later. The launcher's GitHub check is manual. It downloads a verified package and waits for your confirmation before installing.
 

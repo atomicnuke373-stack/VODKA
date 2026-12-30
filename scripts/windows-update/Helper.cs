@@ -6,11 +6,11 @@ using System.Runtime.InteropServices;
 
 [assembly: AssemblyProduct("VODKA")]
 #if UNIVERSAL
-[assembly: AssemblyTitle("VODKA 0.9.5 Update")]
-[assembly: AssemblyDescription("Update VODKA 0.9.2, 0.9.3 or 0.9.4, or restore the original pair.")]
-[assembly: AssemblyVersion("0.9.5.0")]
-[assembly: AssemblyFileVersion("0.9.5.0")]
-[assembly: AssemblyInformationalVersion("0.9.5")]
+[assembly: AssemblyTitle("VODKA 0.9.6 Update")]
+[assembly: AssemblyDescription("Update VODKA 0.9.2, 0.9.3, 0.9.4 or 0.9.5, or restore the original pair.")]
+[assembly: AssemblyVersion("0.9.6.0")]
+[assembly: AssemblyFileVersion("0.9.6.0")]
+[assembly: AssemblyInformationalVersion("0.9.6")]
 #else
 [assembly: AssemblyTitle("VODKA 0.9.4 Update")]
 [assembly: AssemblyDescription("Update an existing 0.9.3 installation or restore its original files.")]
@@ -28,7 +28,7 @@ namespace VodkaPatch
     {
 #if UNIVERSAL
         // Return 40 + 4 * edition + state. Never infer the edition from a
-        // version string or from the launcher alone. A fresh 0.9.5 pair
+        // version string or from the launcher alone. A fresh 0.9.6 pair
         // without a verified wizard rollback is a read-only result (34).
         private static int Probe(string folder)
         {

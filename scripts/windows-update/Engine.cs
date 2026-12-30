@@ -16,8 +16,8 @@ namespace VodkaPatch
     internal sealed class Engine
     {
 #if UNIVERSAL
-        internal const string Backup = "VODKA rollback before 0.9.5";
-        private const string Expected = "VODKA 0.9.2, 0.9.3 or 0.9.4";
+        internal const string Backup = "VODKA rollback before 0.9.6";
+        private const string Expected = "VODKA 0.9.2, 0.9.3, 0.9.4 or 0.9.5";
 #else
         internal const string Backup = "VODKA rollback 0.9.3";
         private const string Expected = "VODKA 0.9.3";

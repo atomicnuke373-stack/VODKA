@@ -33,7 +33,9 @@ namespace VodkaPatch
             new Source("0.9.3", Source093.EngineSize, Source093.Engine,
                 Source093.LauncherSize, Source093.Launcher),
             new Source("0.9.4", 42906624, "67AAA77AB39F6D7121878300B232750385B0EFA3BEC5E6A9D6FABB464751ADEE",
-                26492416, "ECE502439818A4E7262EECD28C6E5EC4009245A9A45193630B6BC5CCA112539D")
+                26492416, "ECE502439818A4E7262EECD28C6E5EC4009245A9A45193630B6BC5CCA112539D"),
+            new Source("0.9.5", 44202496, "53D0A9BD9C0999C9F4E5B389C5EBC4C446D9F86E57A0134312F9B2E9BECD3B20",
+                26627072, "CA160CB8C8B0DCAFF7A79C74D923DDBE8190B9E9D1478D56E6200871AB291E15")
         };
     }
 
@@ -83,7 +85,7 @@ namespace VodkaPatch
             return Encoding.ASCII.GetString(Embedded(name)).Replace("\r\n", "\n").TrimEnd('\n').Split('\n');
         }
 
-        // Allocate and verify only one pair even when probing all four editions.
+        // Allocate and verify only one pair even when probing all five editions.
         private static readonly Lazy<Pair[]> Pairs = new Lazy<Pair[]>(Load);
         internal static Pair Open(int index) { return Pairs.Value[index]; }
 
