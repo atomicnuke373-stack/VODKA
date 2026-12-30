@@ -1,10 +1,10 @@
-import { prepareRow, rowShortcut, showRow, syncPicker } from './settings/selector'
-import { parents, settingsSections } from './settings/sections'
+import { prepareRow, rowShortcut, showRow, syncChangeValues, syncPicker } from './settings/selector'
+import { parents, settingsSections, type Section } from './settings/sections'
 import { profileLabel, renderProfileControls } from '../profiles'
 import { settingCopy } from './settings/copy'
 import { pinKeys } from '../runner-settings'
 import { int8Advice, presetAdvice, suggestInt8 } from '../budget'
-import { fitBadges, icons, launchFields, resolutionChoices, resolutionForAspect, settingsTabs } from '../controls'
+import { fitBadges, icons, launchFields, padActionOf, resolutionChoices, resolutionForAspect, settingsTabs } from '../controls'
 import { currentFit, renderFitBar } from '../vram-fit'
 import { chosenDisplay, gameDisplayOptions, refreshDisplays } from '../displays'
 import { setNotice, updateSyncPill } from '../feedback'
@@ -157,7 +157,7 @@ function renderSettings(): string {
         <span id="row-announcement" class="spoken-value" aria-live="polite" aria-atomic="true"></span>
         <p id="next-launch" hidden>${tx('Applies on next launch')}</p>
         <div class="settings-tools">
-          <button type="button" class="btn sm" id="changed-filter" data-action="changed-filter" aria-pressed="${state.changedOnly}">
+          <button type="button" class="btn sm" id="changed-filter" data-action="changed-filter" aria-controls="settings-content" aria-pressed="${state.changedOnly}">
             ${tx('Show changed')} <b id="changed-count"></b>
           </button>
           <button type="button" class="btn sm ghost" id="reset-tab-btn" data-action="reset-tab">${tx('Reset section')}</button>
@@ -170,12 +170,14 @@ function renderSettings(): string {
   </div>`
 }
 
-export function syncSettingsCounts(): void {
+export function syncSettingsCounts(snapshot?: ReadonlySet<string>): void {
   if (!el('settings-content')) return
   const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
-  const changed = changedSettings(sections)
+  const changed = snapshot ?? changedSettings(sections)
   const filtering = !!state.search.trim() || state.changedOnly
   el('changed-count')!.textContent = `(${changed.size})`
+  const heading = el('changed-heading')
+  if (heading) heading.textContent = t('{0} changed', changed.size)
   el('changed-filter')!.setAttribute('aria-pressed', String(state.changedOnly))
   el('search-clear')!.hidden = !state.search
   const reset = el<HTMLButtonElement>('reset-tab-btn')!
@@ -202,6 +204,10 @@ export function syncSettingsCounts(): void {
   for (const row of document.querySelectorAll<HTMLElement>('#settings-content [data-row-key]')) {
     row.classList.toggle('is-modified', changed.has(row.dataset.rowKey!))
     syncPicker(row)
+    // While dragging, leave the other rows' comparison text in place.
+    if (state.changedOnly && (snapshot || row.contains(document.activeElement) || row.classList.contains('focused'))) {
+      syncChangeValues(row, row.dataset.rowKey!)
+    }
   }
   const rowReset = el('row-reset')
   if (rowReset) rowReset.hidden = !document.querySelector('#settings-content .setting-row.focused.is-modified')
@@ -303,6 +309,32 @@ function renderInspectorNotes(filtering: boolean, host: HTMLElement): string {
   return ''
 }
 
+// Reset ownership and visual placement differ. For example, Controls owns the
+// aircraft switches but Key bindings renders them. Match the actual rows first.
+function selectChangedRows(groups: { section: Section; block: HTMLElement }[], changed: ReadonlySet<string>): void {
+  const missing = new Set(changed)
+  for (const { block } of groups) {
+    for (const row of block.querySelectorAll<HTMLElement>('.setting-row')) {
+      const key = row.dataset.rowKey ?? row.dataset.pathRow!
+      if (!missing.delete(key) && key !== state.capturingBind?.action) row.remove()
+    }
+  }
+  // A saved preference can outlive its platform, hardware or optional editor.
+  // Keep it visible in its own section without manufacturing a live control.
+  for (const { section, block } of groups) {
+    for (const key of section.keys) {
+      if (!missing.delete(key)) continue
+      const id = key.startsWith('runner-') ? key.slice(7) : key
+      const label = settingCopy[id]?.label ?? state.definitions.get(id)?.label
+        ?? launchFields.find(field => field.key === id)?.label ?? padActionOf(key)?.label ?? key
+      block.insertAdjacentHTML('beforeend', `<div class="setting-row is-dimmed" data-row-key="${esc(key)}" aria-disabled="true">
+        <div class="setting-info"><span class="setting-label">${tx(label)}</span></div>
+        <span class="row-tag">${tx('Unavailable')}</span>
+      </div>`)
+    }
+  }
+}
+
 function drawSettingsTabContent(): void {
   const host = el('settings-content')
   if (!host) return
@@ -326,18 +358,21 @@ function drawSettingsTabContent(): void {
   const changed = state.changedOnly ? changedSettings(sections) : undefined
   const parent = parents[state.settingsTab]
   const breadcrumb = el('breadcrumb')!
-  breadcrumb.innerHTML = parent && !filtering
+  breadcrumb.innerHTML = changed && !terms.length ? '<strong id="changed-heading" role="status"></strong>'
+    : parent && !filtering
     ? `<button class="back" data-settings-tab="${parent}">‹ ${tx(settingsTabs.find(tab => tab.id === parent)!.label)}</button>
        <strong>${tx(settingCopy[state.settingsTab].label)}</strong>` : ''
   el('reload-ini')!.hidden = filtering || !['advanced', 'experimental'].includes(state.settingsTab)
   const fragment = document.createDocumentFragment()
   const fit = currentFit()
-  for (const section of sections) {
-    if (!filtering && section.id !== state.settingsTab) continue
-    if (changed && !section.keys.some(key => changed.has(key))) continue
+  const groups = sections.filter(section => filtering || section.id === state.settingsTab).map(section => {
     const block = document.createElement('section')
     block.className = 'settings-group'
     block.innerHTML = renderSection(section, filtering)
+    return { section, block }
+  })
+  if (changed) selectChangedRows(groups, changed)
+  for (const { section, block } of groups) {
     for (const row of block.querySelectorAll<HTMLElement>('.setting-row')) {
       const key = row.dataset.rowKey ?? row.dataset.pathRow!
       row.dataset.rowKey = key
@@ -345,8 +380,7 @@ function drawSettingsTabContent(): void {
       // A capture replaces its key pill with the prompt. Keep the row
       // mounted even if the player found it by searching for that pill.
       const capturing = state.capturingBind?.action === key
-      if (!capturing && ((changed && !changed.has(key)) ||
-          (terms.length && !filterRow(row, key, state.definitions.get(key), terms, section.label)))) {
+      if (!capturing && terms.length && !filterRow(row, key, state.definitions.get(key), terms, section.label)) {
         row.remove()
         continue
       }
@@ -387,7 +421,7 @@ function drawSettingsTabContent(): void {
     fragment.append(empty)
   }
   host.setAttribute('role', filtering ? 'region' : 'tabpanel')
-  host.setAttribute('aria-labelledby', filtering ? 'setting-search' : parent ? 'breadcrumb' : 'category-' + state.settingsTab)
+  host.setAttribute('aria-labelledby', terms.length ? 'setting-search' : changed ? 'changed-filter' : parent ? 'breadcrumb' : 'category-' + state.settingsTab)
   // Reopen disclosures before replaceContent restores the focused select.
   if (host.querySelector('.runner-pins[open]')) {
     const pins = fragment.querySelector<HTMLDetailsElement>('.runner-pins')
@@ -397,7 +431,7 @@ function drawSettingsTabContent(): void {
   const top = !filtering && state.settingsTab === 'graphics'
   drawGraphicsTop(fit, top)
   const selected = replaceSettingsRows(host, fragment, fallback)
-  syncSettingsCounts()
+  syncSettingsCounts(changed)
   // Start on the current mix and follow keyboard focus through preset changes.
   if (top && !prevRow) showPreset(document.activeElement?.closest<HTMLElement>('.look')?.dataset.profile)
   else showRow(selected)

@@ -378,7 +378,7 @@ fn fsr_version() -> String {
 }
 
 /// What was asked for.
-pub(crate) fn asked() -> u32 {
+pub fn asked() -> u32 {
     ASKED.load(Relaxed)
 }
 

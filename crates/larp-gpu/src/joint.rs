@@ -179,16 +179,27 @@ pub(crate) fn queue_work() -> bool {
     MODE.get().is_some_and(|p| matches!(p.mode, Mode::Qwork8 | Mode::Qwork5))
 }
 
+/// Select the same optional sibling at pipeline creation and at draw time.
+/// Native promotion never asks for timers or changes the stock blob key.
+#[inline]
+pub(crate) fn pixel_promoted() -> bool {
+    crate::pipeline::host::variant_replay::promoted_request().is_some()
+}
+
 // A separate timing run. This arm never rotates compute choices, enables
 // the frozen geometry option, records pictures or counts as elapsed FPS.
 #[inline]
-pub(crate) fn pixel_promoted() -> bool {
+pub(crate) fn measuring_pixel_promotion() -> bool {
     MODE.get().is_some_and(|p| p.mode == Mode::Pwork8)
 }
 
 // Same frozen plan and controls as qtime8, with private CPU observations.
 #[inline]
 pub(crate) fn gate_watch() -> bool {
+    #[cfg(feature = "local-performance")]
+    if crate::local_performance::combined::observing_waits() {
+        return true;
+    }
     MODE.get().is_some_and(|p| p.mode == Mode::Gatewatch8)
 }
 
@@ -385,7 +396,7 @@ fn choose(
 
 static MODE: OnceLock<Profile> = OnceLock::new();
 
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 pub(super) fn overrides(key: &str) -> bool {
     EXCLUDE.contains(&key) || TILE_EXCLUDE.contains(&key) || key == OWN
 }
@@ -395,7 +406,7 @@ pub(super) fn overrides(key: &str) -> bool {
 // no change to the shader cache key.
 pub(crate) fn arm(device: u32, driver: Option<u64>) {
     // A release never interprets lab switches or opens a choice list.
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return;
     }
     let Some(flag) = std::env::var_os(FLAG) else {
@@ -453,19 +464,45 @@ pub(crate) fn arm(device: u32, driver: Option<u64>) {
     }
 }
 
+/// Driver-checked GPU implementation and its command lifetime guarantees.
+/// These remain in force when a validated local policy owns CPU choices.
+#[inline]
+pub(crate) fn rendering() -> bool {
+    #[cfg(feature = "native-profile")]
+    { crate::continuation::enabled() }
+    #[cfg(not(feature = "native-profile"))]
+    { MODE.get().is_some() }
+}
+
+/// The fixed profile normally owns all choices. The private combined
+/// launch supplies its own checked dispatch grouping, slab index,
+/// decompression and RT decode policies instead of layering two owners.
+#[inline]
+fn fixed_policy(enabled: bool) -> bool {
+    #[cfg(feature = "local-performance")]
+    if crate::local_performance::combined::approved() {
+        return false;
+    }
+    enabled
+}
+
+/// Only private comparisons can select this policy independently of the GPU.
+#[cfg(feature = "local-performance")]
+#[inline]
+pub fn combined_experiments() -> bool {
+    crate::local_performance::combined::approved()
+}
+
 #[inline]
 pub fn active() -> bool {
-    #[cfg(feature = "continuation")]
-    { crate::continuation::enabled() }
-    #[cfg(not(feature = "continuation"))]
-    { MODE.get().is_some() }
+    fixed_policy(rendering())
 }
 
 #[inline]
 pub fn reuse() -> bool {
-    #[cfg(feature = "continuation")]
-    { crate::continuation::reuse() }
-    #[cfg(not(feature = "continuation"))]
+    #[cfg(feature = "native-profile")]
+    { fixed_policy(crate::continuation::reuse()) }
+    #[cfg(not(feature = "native-profile"))]
     { active() }
 }
 
@@ -491,9 +528,7 @@ pub(crate) fn texture_donor() -> Option<bool> {
 
 pub(crate) fn report(frame: u64) {
     crate::draw::pixel_shift::report(frame);
-    if pixel_promoted() {
-        crate::draw::indirect_pixel::promoted::report(frame);
-    }
+    crate::draw::indirect_pixel::promoted::report(frame);
     if gate_watch() {
         crate::host::scratch_demand::report(frame);
     }
@@ -512,6 +547,8 @@ pub(crate) fn report(frame: u64) {
         crate::draw::words::report(frame);
         crate::directslab::report_trial(frame);
     }
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    crate::host::twins27::report_profile(frame);
 }
 
 #[cfg(test)]

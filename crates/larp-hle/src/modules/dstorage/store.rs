@@ -49,6 +49,7 @@ use windows_sys::Win32::Storage::FileSystem::ReOpenFile;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{FILE_ZERO_DATA_INFORMATION, FSCTL_SET_SPARSE, FSCTL_SET_ZERO_DATA};
 
+use super::inflate_cache::records;
 use super::scratch::{RETAIN_CAP, Scratch};
 use super::{BCPACK, MEMORY_SOURCE, Request, ZLIB};
 
@@ -1670,17 +1671,36 @@ thread_local! {
     static READER: RefCell<Reader> = const { RefCell::new(Reader::new()) };
 }
 
-/// A stored result read back: the thread-local scratch buffer returned on
-/// drop, and the slice of decoded bytes inside it.
+/// A checked result. Ordinarily the complete record belongs to scratch.
+/// A split read keeps the header in scratch and the payload private.
 pub(crate) struct Stored {
     record: Scratch,
     start: usize,
+    prepared: Option<Vec<u8>>,
 }
 
 impl Stored {
     pub(crate) fn bytes(&self) -> &[u8] {
-        &self.record[self.start..]
+        self.prepared.as_deref().unwrap_or_else(|| &self.record[self.start..])
     }
+
+    pub(super) fn into_prepared(mut self) -> Result<Vec<u8>, Self> {
+        match self.prepared.take() {
+            Some(bytes) => Ok(bytes),
+            None => Err(self),
+        }
+    }
+}
+
+fn read_parts(
+    header: &mut [u8], payload: &mut [u8], offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let invalid = std::io::ErrorKind::InvalidInput;
+    let at = offset.checked_add(header.len() as u64).ok_or(invalid)?;
+    at.checked_add(payload.len() as u64).ok_or(invalid)?;
+    read(header, offset)?;
+    read(payload, at)
 }
 
 /// Why a stored result was not served: this thread lacks a data file handle
@@ -1757,20 +1777,31 @@ impl Store {
 impl Wanted<'_> {
     /// The stored result, checked, if there is one.
     pub(crate) fn get(&self) -> Option<Stored> {
+        self.get_planned(None)
+    }
+
+    pub(super) fn get_planned(&self, plan: Option<records::Plan>) -> Option<Stored> {
         let store = current_store()?;
         if store.state.load(Acquire) != READY {
             UNREADY.fetch_add(1, Relaxed);
             return None;
         }
-        self.get_from(store)
+        self.get_from_planned(store, plan)
     }
 
+    #[cfg(test)]
     fn get_from(&self, store: &Store) -> Option<Stored> {
+        self.get_from_planned(store, None)
+    }
+
+    fn get_from_planned(&self, store: &Store, plan: Option<records::Plan>) -> Option<Stored> {
         let Some(loc) = store.lookup(&self.key) else {
             MISSES.fetch_add(1, Relaxed);
             return None;
         };
-        match self.read(store, &loc) {
+        let result = plan.and_then(|p| self.read_split(store, &loc, p))
+            .unwrap_or_else(|| self.read(store, &loc));
+        match result {
             Ok(stored) => {
                 HITS.fetch_add(1, Relaxed);
                 HIT_BYTES.fetch_add(u64::from(loc.len), Relaxed);
@@ -1788,6 +1819,48 @@ impl Wanted<'_> {
         }
     }
 
+    // Never expose an intermediate result. If either part fails I/O,
+    // discard both and retry the original complete read exactly once.
+    fn read_split(
+        &self, store: &Store, loc: &Loc, plan: records::Plan,
+    ) -> Option<Result<Stored, Unread>> {
+        if !self.key.plain_zlib() || loc.path_len as usize != self.file.path.len() {
+            return None;
+        }
+        let start = RECORD_HEAD.checked_add(loc.path_len as usize)?;
+        let mut payload = plan.prepare(loc.len as usize)?;
+        let mut header = Scratch::read(start).ok()?;
+        let read = READER.with(|cell| {
+            let mut reader = cell.borrow_mut();
+            let file = match &loc.segment {
+                Some(segment) => segment.reader(),
+                None => reader.file_for(&store.data)?,
+            };
+            Some(read_parts(&mut header, &mut payload, loc.offset, |out, at| read_all_at(file, out, at)))
+        })?;
+        if read.is_err() {
+            records::retry();
+            return None;
+        }
+        if !self.valid_record(loc, &header, &payload) {
+            return Some(Err(Unread::Bad));
+        }
+        if let Some(segment) = &loc.segment {
+            segment.touch(store);
+        }
+        Some(Ok(Stored { record: header, start, prepared: Some(payload) }))
+    }
+
+    fn valid_record(&self, loc: &Loc, header: &[u8], payload: &[u8]) -> bool {
+        header.len() == RECORD_HEAD + loc.path_len as usize
+            && header[..4] == RECORD_MAGIC.to_le_bytes()
+            && header[4..8] == loc.path_len.to_le_bytes()
+            && header[8..RECORD_HEAD] == self.key.0
+            && header[RECORD_HEAD..] == *self.file.path.as_bytes()
+            && payload.len() == loc.len as usize
+            && zlib_rs::crc32::crc32(0, payload) == loc.crc
+    }
+
     /// A segment handle stays alive through the complete checked read.
     fn read(&self, store: &Store, loc: &Loc) -> Result<Stored, Unread> {
         let need = loc.record_len() as usize;
@@ -1802,17 +1875,11 @@ impl Wanted<'_> {
             Ok(record)
         })?;
         let start = RECORD_HEAD + loc.path_len as usize;
-        let slice = &record[..];
-        let ok = slice[..4] == RECORD_MAGIC.to_le_bytes()
-            && slice[4..8] == loc.path_len.to_le_bytes()
-            && slice[8..RECORD_HEAD] == self.key.0
-            && slice[RECORD_HEAD..start] == *self.file.path.as_bytes()
-            && zlib_rs::crc32::crc32(0, &slice[start..]) == loc.crc;
-        if ok {
+        if self.valid_record(loc, &record[..start], &record[start..]) {
             if let Some(segment) = &loc.segment {
                 segment.touch(store);
             }
-            Ok(Stored { record, start })
+            Ok(Stored { record, start, prepared: None })
         } else {
             Err(Unread::Bad)
         }
@@ -2127,6 +2194,21 @@ mod tests {
 
     #[test]
     fn plain_zlib_roundtrip_stores_serves_and_skips_small_and_memory() {
+        check_plain_zlib_roundtrip(ZLIB_STORE_MIN_BYTES, false);
+    }
+
+    #[test]
+    fn split_store_execution_hands_off_the_same_allocation_only_in_trials() {
+        use super::super::inflate_cache;
+        if !inflate_cache::tests::alone_with_env("LARP_TEST_RECORD_HANDOFF", &[
+            ("LARP_INFLATE_REUSE", "combined_records"), ("LARP_NO_MODS", "1"),
+        ]) {
+            return;
+        }
+        check_plain_zlib_roundtrip((256 << 10) + 7, !cfg!(feature = "continuation"));
+    }
+
+    fn check_plain_zlib_roundtrip(size: u32, split: bool) {
         use super::super::{Destination, FILE_VTABLE, File, Instance, Object, Served, execute, inflate_cache};
 
         // Only this test thread sees the fixture. Drain its queue synchronously
@@ -2137,7 +2219,7 @@ mod tests {
         let mut files = load(store, &dir.0).unwrap();
         store.state.store(READY, Release);
         LOCAL_STORE.set(Some(store));
-        let size = ZLIB_STORE_MIN_BYTES;
+        inflate_cache::records::LAST_MOVE.set(None);
         let payload = vec![0x33; size as usize - 7];
         let mut buf = vec![0; zlib_rs::compress_bound(payload.len())];
         let (stream, status) = zlib_rs::compress_slice(&mut buf, &payload, Default::default());
@@ -2161,7 +2243,7 @@ mod tests {
             source_size: stream.len() as u32,
             ..fake_request(0, size)
         };
-        assert!(wanted(&Request { destination_size: size - 1, ..req }, file).is_none());
+        assert!(wanted(&Request { destination_size: ZLIB_STORE_MIN_BYTES - 1, ..req }, file).is_none());
         assert!(wanted(&Request { options: ZLIB | MEMORY_SOURCE, ..req }, file).is_none());
         assert!(wanted(&req, None).is_none());
         assert!(wanted(&Request { options: 2, ..req }, file).is_some());
@@ -2202,7 +2284,13 @@ mod tests {
         req.intermediate_size = u32::MAX;
         inflate_cache::tests::LIMIT.set(Some(1 << 20));
         assert!(matches!(run(req), Served::Stored));
-        assert!(matches!(inflate_cache::lookup(&req), inflate_cache::Lookup::Hit(_)));
+        let inflate_cache::Lookup::Hit(hit) = inflate_cache::lookup(&req) else {
+            panic!("expected the verified disk result in RAM");
+        };
+        let moved = inflate_cache::records::LAST_MOVE.take();
+        assert_eq!(moved, split.then_some(hit.as_ptr() as usize));
+        assert_eq!(hit.as_slice(), &payload[..]);
+        drop(hit);
         // RAM hits use the decoded path, bypassing both disk and the writer.
         assert!(matches!(run(req), Served::Decoded));
         assert!(store.queue.lock().unwrap().is_empty());
@@ -2456,6 +2544,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn split_reads_require_every_header_byte_and_verified_payload() {
+        let file = fake_file("record.fixture");
+        let payload = vec![0xc3; 512];
+        let entry = zlib_entry(&file, 121, &payload);
+        let wanted = Wanted { key: entry.key, file: &file };
+        let loc = Loc {
+            segment: None,
+            offset: 55,
+            path_len: file.path.len() as u32,
+            len: payload.len() as u32,
+            crc: zlib_rs::crc32::crc32(0, &payload),
+        };
+        let mut header = RECORD_MAGIC.to_le_bytes().to_vec();
+        header.extend_from_slice(&loc.path_len.to_le_bytes());
+        header.extend_from_slice(&entry.key.0);
+        header.extend_from_slice(file.path.as_bytes());
+        assert!(wanted.valid_record(&loc, &header, &payload));
+        for i in 0..header.len() {
+            assert!(!wanted.valid_record(&loc, &header[..i], &payload));
+            header[i] ^= 1;
+            assert!(!wanted.valid_record(&loc, &header, &payload));
+            header[i] ^= 1;
+        }
+        for i in 0..payload.len() {
+            assert!(!wanted.valid_record(&loc, &header, &payload[..i]));
+            let mut bad = payload.clone();
+            bad[i] ^= 1;
+            assert!(!wanted.valid_record(&loc, &header, &bad));
+        }
+    }
+
+    #[test]
+    fn split_read_failure_never_uses_a_partial_buffer_or_wrapped_offset() {
+        for fail in [0, 1, 2] {
+            let mut visited = Vec::new();
+            let (mut header, mut data) = ([0xee; 63], [0xfe; 513]);
+            let result = read_parts(&mut header, &mut data, 137, |out, at| {
+                visited.push((at, out.len()));
+                out[0] = 1;
+                if fail == visited.len() {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                out.fill(0x15);
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fail != 0);
+            if fail == 0 {
+                assert_eq!(data, [0x15; 513]);
+                assert_eq!(header, [0x15; 63]);
+            }
+            assert_eq!(visited, &[(137u64, 63usize), (200, 513)][..if fail == 1 { 1 } else { 2 }]);
+        }
+        for offset in [u64::MAX, u64::MAX - 5, u64::MAX - 17] {
+            let result = read_parts(&mut [0; 16], &mut [0; 2], offset, |_, _| unreachable!());
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn both_readers_reject_a_damaged_segment_and_preserve_the_pinned_hit() {
+        let dir = TempDir::new("record-reads");
+        let file = fake_file("pair.fixture");
+        let store = Store::new(&dir.0, 16 << 20);
+        let mut files = load(&store, &dir.0).unwrap();
+        let data = vec![0x2f; 256 << 10];
+        let entry = zlib_entry(&file, 14, &data);
+        let wanted = Wanted { key: entry.key, file: &file };
+        append_entry(&store, &mut files, &entry, &mut Vec::new()).unwrap();
+        let plan = records::Plan::fixture(data.len());
+        let held = wanted.get_from_planned(&store, Some(plan)).unwrap();
+        assert_eq!(held.bytes(), &data[..]);
+        assert!(held.prepared.is_some());
+        let addr = held.bytes().as_ptr();
+        let original = wanted.get_from(&store).unwrap();
+        assert!(original.prepared.is_none());
+        assert_eq!(original.bytes(), held.bytes());
+        let mut loc = store.lookup(&entry.key).unwrap();
+        loc.crc ^= 1;
+        assert!(matches!(wanted.read_split(&store, &loc, plan), Some(Err(Unread::Bad))));
+        assert!(matches!(wanted.read(&store, &loc), Err(Unread::Bad)));
+        let segment = &files.segments.last().unwrap().pair;
+        write_all_at(&segment.data, &[0x45], segment.data_end - 1).unwrap();
+        assert!(wanted.get_from_planned(&store, Some(plan)).is_none());
+        assert!(store.lookup(&entry.key).is_none());
+        let Ok(moved) = held.into_prepared() else { panic!("split lost its payload") };
+        assert_eq!(moved.as_ptr(), addr);
+        assert_eq!(moved, data);
+        assert_eq!(original.bytes(), &data[..]);
     }
 
     #[test]

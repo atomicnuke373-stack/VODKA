@@ -5,6 +5,9 @@
 
 use super::*;
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod ranks;
+
 static LAST_REQUEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_TRIM: AtomicU64 = AtomicU64::new(u64::MAX);
 static READY: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
@@ -220,7 +223,22 @@ fn users_all_shown(store: &Store, g: &Group) -> bool {
 }
 
 fn candidates(lock: &RwLock<Option<Mips>>, sparse: &[u64], caller: Caller) -> Option<Vec<Group>> {
-    let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    {
+        let table = ranks::Ranks::new(sparse);
+        candidates_by(lock, caller, |heap| table.rank(heap))
+    }
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    {
+        candidates_by(lock, caller, |heap| sparse.iter().position(|&h| h == heap))
+    }
+}
+
+fn candidates_by(
+    lock: &RwLock<Option<Mips>>,
+    caller: Caller,
+    rank: impl Fn(u64) -> Option<usize>,
+) -> Option<Vec<Group>> {
     let mut guard = caller.acquire_read(lock)?;
     let has_sparse_kept = guard.as_ref().is_some_and(|m| {
         !m.store.kept.is_empty()

@@ -186,15 +186,23 @@ function selectedRuns(): BenchmarkRun[] {
   return page.selected.flatMap(id => page.history.runs.find(run => run.id === id) ?? [])
 }
 
+// VIrage 1.0 measures native engine frames. Even an unchanged zone file
+// cannot make a recording from a different recorder version comparable.
+function sameMeasurement(first: BenchmarkRun, run: BenchmarkRun): boolean {
+  return first.virage === run.virage && first.trackHash === run.trackHash
+}
+
 function selectable(run: BenchmarkRun): boolean {
   const first = selectedRuns()[0]
   return page.selected.includes(run.id) ||
-    (comparable(run) && page.selected.length < MAX_SELECTION && (!first || first.trackHash === run.trackHash))
+    (comparable(run) && page.selected.length < MAX_SELECTION && (!first || sameMeasurement(first, run)))
 }
 
 function unavailableReason(run: BenchmarkRun): string {
   if (!comparable(run)) return t('Only finished runs can be compared.')
   if (page.selected.length >= MAX_SELECTION) return t('Select at most 3 runs.')
+  const first = selectedRuns()[0]
+  if (first && first.virage !== run.virage) return t('This run used another VIrage version.')
   return t('This run used another track.')
 }
 
@@ -203,7 +211,7 @@ function reportRuns(): Measured[] | undefined {
   const chosen = selectedRuns()
   const runs = chosen.filter(comparable)
   const first = runs[0]
-  return first && runs.length >= 1 && runs.length === chosen.length && runs.every(run => run.trackHash === first.trackHash)
+  return first && runs.length >= 1 && runs.length === chosen.length && runs.every(run => sameMeasurement(first, run))
     ? runs
     : undefined
 }
@@ -436,7 +444,7 @@ function renderBenchmark(): string {
       <div><h1 id="bench-title">${tx('Benchmark')}</h1><button type="button" class="bench-link" data-bench-link>${brand} · The VIrage Team · GPLv3+</button></div>
       <div class="bench-actions">${head}</div>
     </div>
-    ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('First run downloads VIrage (~6.4 MB) from GTA Hub.')}</p>` : ''}
+    ${version && !busy && !page.history.virageInstalled ? `<p class="setting-desc">${tx('First run downloads VIrage (~10 MB) from GitHub.')}</p>` : ''}
     ${status ? `<div class="page-cols"><div class="page-main bench-main">${options}</div><div class="bench-aside">${status}</div></div>` : `<div class="bench-main">${options}</div>`}
     ${renderLatest()}
     ${renderHistory()}

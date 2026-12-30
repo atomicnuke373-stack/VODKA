@@ -2,15 +2,16 @@ import { icons } from '../../controls'
 import { optionAvailable, syncDropdowns } from '../../dropdown'
 import { getLanguage, t } from '../../i18n'
 import {
-  el, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
+  el, formatChoiceLabel, formatSliderReadout, getFieldDimState, isIntelGpu, isNvidiaGpu,
   selectedFrameGenProvider, settingValue, tx,
 } from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { bindingDefaults, defaultKeys } from './bindings'
+import type { Pin } from '../../runner-settings'
 import { currentFit } from '../../vram-fit'
 import { settingCopy, type SettingCopy } from './copy'
-import { remapDefaultName } from '../remap'
+import { remapChangedName, remapDefaultName } from '../remap'
 
 const radioSelector = '[role=radio], .theme-chip'
 const choices = (row: Element) => [...row.querySelectorAll<HTMLButtonElement>(radioSelector)]
@@ -216,6 +217,51 @@ function defaultText(row: HTMLElement, key: string): string {
   return row.querySelector('.revert-btn') ? t('Auto') : ''
 }
 
+// Compare against the saved preference, not a hardware fallback shown by the
+// control (e.g. an imported DLSS choice or an inactive frame generator).
+function changeValues(row: HTMLElement, key: string): [string, string] {
+  if (key.startsWith('runner-')) {
+    const pin = key.slice(7) as Pin
+    const label = (value?: string) => value ? formatChoiceLabel(value) : t('Inherit')
+    return [label(state.boot.platform.defaultPins?.[pin]), label(state.config.linux?.pins[pin])]
+  }
+  if (key === 'bindings' || key === 'shaderReplace') return [t('Auto'), state.config.paths[key]]
+  if (key === 'mfgUnlocker') return [t('Auto'), state.config.launch.mfgUnlocker]
+  if (key === 'rememberWindowState') return [t('On'), state.config.rememberWindowState === false ? t('Off') : t('On')]
+  if (key === 'language') return [t('Auto'), row.querySelector('select')?.selectedOptions[0]?.textContent ?? state.config.language]
+  if (key === 'uiScale' || key === 'theme') {
+    return [key === 'theme' ? t('VODKA') : t('Auto'), choices(row).find(checked)?.textContent?.trim() || t('Custom')]
+  }
+  const original = defaultText(row, key) || t('Auto')
+  if (Object.hasOwn(defaultKeys, key)) return [original, state.bindingsState?.keys[key]?.join(' / ') || t('Off')]
+  if (key.startsWith('pad:')) return [original, remapChangedName(key)]
+  const value = Object.hasOwn(bindingDefaults, key) ? state.bindingsState?.[key as keyof typeof bindingDefaults]
+    : Object.hasOwn(state.boot.defaultLaunch, key) ? state.config.launch[key as keyof typeof state.config.launch]
+    : settingValue(key, 'saved')
+  if (typeof value === 'boolean') return [original, switchLabels(key)[Number(value)]]
+  if (value == null || value === '') return [original, t('Auto')]
+  const raw = String(value)
+  if (row.querySelector('[data-slider]')) return [original, formatSliderReadout(key, raw).text]
+  const item = choices(row).find(button => Object.values(button.dataset).includes(raw))
+  const option = [...row.querySelectorAll<HTMLOptionElement>('select:not(.choice-list) option')].find(o => o.value === raw)
+  return [original, item?.textContent?.trim() || option?.textContent || formatChoiceLabel(raw)]
+}
+
+export function syncChangeValues(row: HTMLElement, key: string): void {
+  const info = row.querySelector<HTMLElement>('.setting-info')
+  if (!info) return
+  let note = info.querySelector<HTMLElement>('.change-values')
+  if (!note) {
+    note = document.createElement('div')
+    note.className = 'change-values'
+    note.id = 'change-' + key
+    row.setAttribute('aria-describedby', note.id)
+    info.append(note)
+  }
+  const [original, current] = changeValues(row, key)
+  note.innerHTML = `<span>${tx('Default')} <bdi>${esc(original)}</bdi></span><span>${tx('Current')} <bdi>${esc(current)}</bdi></span>`
+}
+
 function frameGeneratorNotes(key: string): { info: string[]; warn: string[] } {
   const info: string[] = []
   const warn: string[] = []
@@ -337,7 +383,7 @@ export function showRow(row?: HTMLElement): void {
     info.append(extra.cloneNode(true))
   const reset = el<HTMLButtonElement>('row-reset')
   if (reset) {
-    reset.disabled = !!row.querySelector('.revert-btn:disabled')
+    reset.disabled = row.ariaDisabled === 'true' || !!row.querySelector('.revert-btn:disabled')
     info.append(reset)
   }
 }

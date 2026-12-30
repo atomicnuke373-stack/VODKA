@@ -331,17 +331,23 @@ pub fn run(
     let settings = larp_hle::runtime::title().settings_file();
     let evidence = crate::evidence::begin(&settings, false)?;
     larp_hle::settings::load(settings);
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     if hash.as_str() == gi_ultra::BUILD
         && card_budget.is_none() && stream_budget.is_none()
         && matches!(larp_hle::console::current(), larp_hle::console::Console::SeriesX)
     {
         let size = crate::mods::ultrawide_target().map(|v| v.output).or_else(larp_hle::settings::output_size);
-        let native = size == Some((3440, 1440))
-            && std::env::var("LARP_RT").as_deref() == Ok("hardware")
-            && std::env::var("LARP_LAZY_PIPELINES").as_deref() == Ok("0")
-            && larp_hle::settings::native_rendering();
-        larp_gpu::continuation::request(crate::mods::clean_launch(), native);
+        let mut misses = larp_hle::settings::native_misses();
+        for (met, need) in [
+            (size == Some((3440, 1440)), "resolution=3440x1440"),
+            (std::env::var("LARP_RT").as_deref() == Ok("hardware"), "LARP_RT=hardware"),
+            (std::env::var("LARP_LAZY_PIPELINES").as_deref() == Ok("0"), "LARP_LAZY_PIPELINES=0"),
+        ] {
+            if !met {
+                misses.push(need.to_owned());
+            }
+        }
+        larp_gpu::continuation::request(crate::mods::clean_launch(), misses);
     }
     larp_gpu::windowplace::remember_in(larp_hle::runtime::title().window_file());
     larp_loader::report_crashes();
@@ -392,16 +398,31 @@ pub fn run(
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
     crate::hooks::render_phases(&hash, image.base());
+    #[cfg(feature = "local-performance")]
+    let before_hooks = std::time::Instant::now();
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
+    #[cfg(feature = "local-performance")]
+    let before_mode = std::time::Instant::now();
     let rr_at_start = dlss(&hash, &image)?;
+    #[cfg(feature = "local-performance")]
+    let before_device = std::time::Instant::now();
     // The upscaler is optional. The GPU is required for CPU-addressed
     // textures, including the first water readback. Stop before spawn_main
     // with the original initialization error instead of aborting there.
     larp_gpu::require_gameplay_device().map_err(anyhow::Error::msg)?;
+    #[cfg(feature = "local-performance")]
+    let after_device = std::time::Instant::now();
+    #[cfg(feature = "local-performance")]
+    tracing::info!(
+        hooks_us = before_mode.duration_since(before_hooks).as_micros() as u64,
+        mode_us = before_device.duration_since(before_mode).as_micros() as u64,
+        device_us = after_device.duration_since(before_device).as_micros() as u64,
+        "startup timing: gameplay setup"
+    );
     if let Some(launch) = evidence {
         launch.device_ready()?;
     }

@@ -2,7 +2,7 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { icons } from '../controls'
 import { t } from '../i18n'
-import { esc } from '../ui'
+import { esc, navigationIndex } from '../ui'
 import { state } from '../state'
 import { views } from '../views'
 import { setNotice } from '../feedback'
@@ -11,10 +11,12 @@ import { flushPendingWrites } from '../flush'
 import { saveConfig } from '../persistence'
 import {
   canStage,
+  favoriteLimit,
   featuredId,
   formatSize,
   installLabel,
   marketTabs,
+  modFavorites,
   oneChoice,
   sourceAddress,
   validKey,
@@ -29,8 +31,20 @@ import {
 } from './model'
 
 type ModAction = (action: () => Promise<unknown>, status?: string) => Promise<void>
-type Owner = { change: ModAction; blocked(): boolean }
+type Owner = { change: ModAction; blocked(): boolean; refreshInventory(): Promise<void> }
+type DetailRead = { key: string; paths: string; response: Promise<Detail> }
+type SavedDetail = { item: Detail; file: string; image: number }
 const tr = (label: string, ...args: (string | number)[]) => esc(t(label, ...args))
+const localCopy = {
+  pathsChanged: 'Launcher folders changed. Review the mod again before installing.',
+  favorite: 'Favorite',
+  add: 'Add to favorites',
+  remove: 'Remove from favorites',
+  favoritesFirst: 'Favorites first',
+  installedFirst: 'Installed first',
+  full: 'You can keep up to {0} favorites. Remove a favorite to add another.',
+  session: 'Favorites are available for this session only.',
+}
 const page = () => document.querySelector<HTMLElement>('#mod-market')
 function draw() {
   if (state.tab !== 'Mods') return
@@ -49,7 +63,8 @@ function draw() {
 const say = (label: string, ...args: (string | number)[]) => setNotice(t(label, ...args))
 const atTop = () => document.getElementById('canvas')?.scrollTo(0, 0)
 const text = (value: unknown) => esc(String(value ?? '').replace(/[\u202a-\u202e\u2066-\u2069]/g, ''))
-const protectedPath = () => JSON.stringify([state.config.paths.larpExe, state.config.paths.modsDir])
+// Match the native marketplace's full path check, including a changed game folder.
+const protectedPath = (paths = state.config.paths) => JSON.stringify(paths)
 const stateKey = (item: Listing) => item.key.slice(0, 16)
 const sourceOf = (item: Listing) => result?.sources.find((s) => s.id === stateKey(item))
 const isGitHub = (item: Listing) => stateKey(item) === featuredId || sourceOf(item)?.format === 'github'
@@ -59,11 +74,14 @@ const icon = (
 ) => `<span class="mc-icon" aria-hidden="true">${icons[key]}</span>`
 
 let section: Section = 'browse'
+const favorites = modFavorites()
+let shownFirst: string[] | undefined
 let result: Results | undefined
 let receiptList: Receipt[] = []
+let receiptPaths = ''
 let receiptError = ''
 let detail: Detail | undefined
-let previousDetail: Detail | undefined
+let previousDetail: SavedDetail | undefined
 let selected = ''
 let loading = false
 let sourceBusy = false
@@ -81,15 +99,53 @@ let url = ''
 let defaults: string[] | undefined
 let searchTimer: number | undefined
 let rootKey = ''
+let refreshInventory = false
+let refreshReceipts = false
 let initial = false
 let browseGeneration = 0
 let receiptGeneration = 0
-let detailGeneration = 0
-let detailBusy = false
+let reading: DetailRead | undefined
 let focus = ''
 let lastY = 0
 let imageIndex = 0
 let cleared = false
+
+function inventoryReady() {
+  return !!state.mods && !state.pendingPaths?.size && receiptPaths === protectedPath()
+}
+
+// The shell renders before it mounts. Drop the old installation before any
+// receipt, dependency, loader or stored selection can reach that first frame.
+function syncInstallation() {
+  const key = protectedPath()
+  if (rootKey === key) return
+  if (rootKey) {
+    state.mods = undefined
+    refreshInventory = true
+  }
+  rootKey = key
+  refreshReceipts = true
+  ++receiptGeneration
+  receiptList = []
+  receiptPaths = receiptError = selected = ''
+  reading = detail = previousDetail = undefined
+}
+
+export function leaveMarket() {
+  // Keep the user's catalog and selected subtab. On re-entry the shell starts
+  // a new inventory read, and mountMarket checks receipts for that visit.
+  rootKey = ''
+  refreshInventory = false
+  ++receiptGeneration
+  receiptPaths = ''
+  reading = undefined
+  if (pending) cleared = true
+  if (loading) {
+    window.clearTimeout(searchTimer)
+    ++browseGeneration
+    initial = loading = false
+  }
+}
 
 function button(
   action: string,
@@ -145,22 +201,41 @@ function filters(data: Results) {
     ${selector('sort', 'Filter', sort, [
       ['newest', t('Newest')],
       ['name', t('Name')],
+      ['favorites', t(localCopy.favoritesFirst)],
+      ['installed', t(localCopy.installedFirst)],
     ])}
   </div>`
 }
 
-function image(item: Listing, number: 't' | number = 't') {
-  const small = number === 't'
+function image(item: Listing, number: 't' | number = 't', lazy = number === 't') {
   // No network URLs from listings enter the webview. Only local IDs reach the image protocol.
   const src =
-    supported(item) && (item.pictures > 0 || (small && item.pictureOnPage))
+    supported(item) && (item.pictures > 0 || (number === 't' && item.pictureOnPage))
       ? convertFileSrc(item.key + '-' + number, 'market-img')
       : ''
   const publisher = item.tags.includes('Publisher image')
   return `<span class="mc-image${publisher ? ' mc-portrait' : ''}" aria-hidden="true">
     <span class="mc-monogram">${text([...item.title].slice(0, 1).join('').toUpperCase())}</span>
-    ${src ? `<img src="${esc(src)}" alt="" ${small ? 'loading="lazy"' : ''} decoding="async" referrerpolicy="no-referrer">` : ''}
+    ${src ? `<img src="${esc(src)}" alt="" ${lazy ? 'loading="lazy"' : ''} decoding="async" referrerpolicy="no-referrer">` : ''}
   </span>`
+}
+
+const gallerySize = (item: Detail) => Math.min(item.pictures, 24)
+
+function selectImage(index: number, moveFocus = false) {
+  if (!detail || !supported(detail) || !Number.isInteger(index) || index < 0 || index >= gallerySize(detail)) return
+  const root = page()
+  const hero = root?.querySelector<HTMLImageElement>('.mc-gallery > .mc-image img')
+  const strip = root?.querySelectorAll<HTMLButtonElement>('.mc-strip button')
+  if (!hero || !strip?.[index]) return
+  if (index !== imageIndex) {
+    strip[imageIndex]?.setAttribute('aria-pressed', 'false')
+    strip[index].setAttribute('aria-pressed', 'true')
+    imageIndex = index
+    hero.hidden = false
+    hero.src = convertFileSrc(detail.key + '-' + index, 'market-img')
+  }
+  if (moveFocus) strip[index].focus()
 }
 
 function badge(item: Listing) {
@@ -229,6 +304,17 @@ function actionButton(item: Listing, busy: boolean) {
   })
 }
 
+function favoriteButton(item: Listing) {
+  const saved = favorites.has(item.key)
+  return `<button type="button" class="mc-favorite" id="mc-favorite-${item.key}" data-mc="favorite"
+    data-key="${item.key}" aria-pressed="${saved}" aria-label="${tr(localCopy.favorite)} · ${text(item.title)}"
+    title="${tr(saved ? localCopy.remove : localCopy.add)}"${pending ? ' disabled' : ''}>
+    <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+      <path d="M12 2.5l2.95 6.05 6.65.95-4.8 4.7 1.13 6.6L12 17.68 6.07 20.8 7.2 14.2 2.4 9.5l6.65-.95z"/>
+    </svg>
+  </button>`
+}
+
 function gridItem(item: Listing, busy: boolean) {
   const own = receiptList.find((p) => p.key === item.key)
   const version = item.version || ''
@@ -239,9 +325,12 @@ function gridItem(item: Listing, busy: boolean) {
       ${image(item)}${own ? `<span class="mc-stamp">${icon('check')}${tr('Installed')}</span>` : ''}
     </button>
     <div class="mc-card-body">
-      <div class="mc-identity">
-        <button id="${id}-title" type="button" data-mc="detail" data-key="${item.key}"><bdi>${text(item.title)}</bdi></button>
-        ${publisher(item)}
+      <div class="mc-card-head">
+        <div class="mc-identity">
+          <button id="${id}-title" type="button" data-mc="detail" data-key="${item.key}"><bdi>${text(item.title)}</bdi></button>
+          ${publisher(item)}
+        </div>
+        ${favoriteButton(item)}
       </div>
       <p class="mc-summary" dir="auto">${text(item.summary || item.categories.map((k) => t(k)).join(' · ') || t('Open details'))}</p>
       <div class="mc-footer"><div class="mc-spec">${badge(item)}
@@ -314,7 +403,7 @@ function details(item: Detail, busy: boolean) {
   const needs = dependency(item)
   const external = managedElsewhere(item)
   const conflict = loaderConflict(item)
-  const imageCount = Math.min(item.pictures, 24)
+  const imageCount = gallerySize(item)
   const description = item.descriptionHtml || item.summary
   const reviewButton = files.length
     ? button('review', owner && owner.version === current?.version ? 'Repair' : 'Download and review', {
@@ -349,7 +438,7 @@ function details(item: Detail, busy: boolean) {
             ? `<div class="mc-strip">${Array.from(
                 { length: imageCount },
                 (_, i) =>
-                  `<button type="button" data-mc="image" data-key="${i}" aria-pressed="${i === imageIndex}" aria-label="${tr('Open image')} ${i + 1}">${image(item, i)}</button>`,
+                  `<button type="button" data-mc="image" data-key="${i}" aria-pressed="${i === imageIndex}" aria-label="${tr('Open image')} ${i + 1}">${image(item, i, true)}</button>`,
               ).join('')}</div>`
             : ''
         }
@@ -361,6 +450,7 @@ function details(item: Detail, busy: boolean) {
         <div class="mc-spec"><bdi>${text(item.version)}</bdi><span>${text(item.updatedAt)}</span><span>${formatSize(item.fileSizeBytes)}</span></div>
         <div class="mc-actions">
           ${actions}
+          ${favoriteButton(item)}
           ${item.pageUrl ? button('publisher', 'View publisher page', { style: 'ghost', key: item.key }) : ''}
         </div>
       </div>
@@ -386,7 +476,7 @@ function details(item: Detail, busy: boolean) {
       ${
         needs
           ? `<p class="mc-warning">${tr('Requires {0}', needs.name)}</p>`
-          : external || files.length === 1
+          : external || conflict || files.length === 1
             ? ''
             : files.length
               ? reviewButton
@@ -404,7 +494,7 @@ function installed(original: string, busy: boolean) {
       return `<div class="mc-row">
       <div><strong dir="auto">${text(r.title)}</strong><small dir="auto">${text([r.repo, r.version].filter(Boolean).join(' · '))}</small></div>
       <div class="mc-actions">
-        ${visible ? button('detail', 'Details', { key: r.key }) + button('repair', 'Repair', { key: r.key, disabled: busy }) : ''}
+        ${visible ? button('detail', 'Details', { key: r.key, id: 'mc-receipt-' + r.key }) + button('repair', 'Repair', { key: r.key, disabled: busy }) : ''}
         ${button('remove', 'Remove', { key: r.key, disabled: busy, style: 'ghost' })}
       </div></div>`
     })
@@ -461,7 +551,8 @@ function sourceScreen(sources: Source[]) {
 }
 
 function operation() {
-  if (!pending && !sourceBusy && !detailBusy) return ''
+  if (!pending && !sourceBusy)
+    return `<div id="mc-reading" role="status"${reading ? '' : ' hidden'}><span class="mc-working">${tr('Checking…')}</span></div>`
   const p = lastProgress
   const progress = p
     ? `<progress id="mc-bar" ${p.total ? `value="${p.bytes}" max="${p.total}"` : ''}></progress>`
@@ -471,7 +562,9 @@ function operation() {
     ${pending && phase === 'Downloading…' ? button('cancel', 'Cancel', { id: 'mc-cancel' }) : ''}</div>`
 }
 
-export function renderMarket(installedHtml: string, busy: boolean): string {
+export function renderMarket(renderInstalled: () => string, busy: boolean): string {
+  syncInstallation()
+  const locked = busy || !inventoryReady()
   const inactive = state.mods?.noMods || state.config.launch.disableNativeMods
   const warning = state.config.paths.larpExe
     ? ''
@@ -479,7 +572,7 @@ export function renderMarket(installedHtml: string, busy: boolean): string {
   return `<div id="mod-market" class="mc-root">
     ${operation()}
     ${error ? `<div role="alert" class="mc-warning mc-row"><span>${text(error)}</span>${retryPage ? button('retry', 'Retry') : ''}</div>` : ''}
-    ${receiptError && section === 'installed' ? `<div role="alert" class="mc-warning">${text(receiptError)}</div>` : ''}
+    ${receiptError && section !== 'sources' ? `<div role="alert" class="mc-warning mc-row">${text(receiptError)}${button('receipts', 'Retry')}</div>` : ''}
     ${
       warning && section === 'browse'
         ? `<div class="mc-warning mc-row"><span>${warning}</span>
@@ -489,13 +582,13 @@ export function renderMarket(installedHtml: string, busy: boolean): string {
     ${inactive && section === 'browse' ? `<p class="mc-off">${tr('Mods are turned off. Installing a mod leaves them off.')}</p>` : ''}
     ${
       detail
-        ? details(detail, busy)
+        ? details(detail, locked)
         : section === 'installed'
-          ? installed(installedHtml, busy)
+          ? installed(renderInstalled(), locked)
           : section === 'sources'
             ? sourceScreen(result?.sources ?? [])
             : result
-              ? browse(result, busy)
+              ? browse(result, locked)
               : error
                 ? ''
                 : `<div class="mc-skeleton" role="status">${tr('Checking…')}</div>`
@@ -520,21 +613,35 @@ export function previewBody(p: Preview): string {
   </div>`
 }
 
-// In-flight reads are bound to the query and runner that requested them.
-async function loadCatalog(pageNumber = 1) {
+function firstKeys() {
+  if (sort === 'favorites') return favorites.list()
+  if (sort === 'installed') return [...new Set(receiptList.map((r) => r.key))]
+}
+
+function currentOrder(first: string[] | undefined) {
+  const now = firstKeys()
+  return first?.length === now?.length && !first?.some((key, index) => key !== now?.[index])
+}
+
+// Sort across the entire local catalog, before the backend truncates to a page.
+async function loadCatalog(pageNumber = 1, orderOnly = false): Promise<void> {
   const serial = ++browseGeneration
   retryPage = undefined
   loading = true
+  const first = firstKeys()
   const query = {
     query: search.trim(),
     source: source || null,
     category: category || null,
-    sort,
+    ...(first ? { sort: 'first', first } : { sort }),
     page: pageNumber,
   }
   try {
     const data = await invoke<Results>('marketplace_browse', { query })
     if (serial !== browseGeneration) return
+    // A star or an install may have changed while this page was loading.
+    if (!currentOrder(first)) return loadCatalog(pageNumber, true)
+    shownFirst = first
     result = data
     count = pageNumber
   } catch (e) {
@@ -545,7 +652,16 @@ async function loadCatalog(pageNumber = 1) {
   } finally {
     if (serial === browseGeneration) {
       loading = false
-      draw()
+      if (!orderOnly || retryPage || (!detail && section === 'browse')) {
+        const focused = document.activeElement?.id
+        draw()
+        if (orderOnly && focused?.startsWith('mc-favorite-')) {
+          // An unstarred item may have moved beyond the loaded pages.
+          const target = document.getElementById(focused)
+            ?? page()?.querySelector<HTMLButtonElement>('.mc-card .mc-favorite')
+          target?.focus()
+        }
+      }
     }
   }
 }
@@ -553,22 +669,27 @@ async function loadCatalog(pageNumber = 1) {
 export async function loadReceipts() {
   const serial = ++receiptGeneration
   const paths = protectedPath()
+  // Old rows may still be visible while a new installation is being checked.
+  receiptPaths = ''
   try {
     const items = await invoke<Receipt[]>('marketplace_installed', { config: state.config })
     if (serial !== receiptGeneration || paths !== protectedPath()) return
     receiptList = items.filter((r) => validKey(r.key))
+    receiptPaths = paths
     receiptError = ''
   } catch (e) {
     if (serial !== receiptGeneration || paths !== protectedPath()) return
     receiptList = []
     receiptError = String(e)
   }
+  if (sort === 'installed' && !loading && !currentOrder(shownFirst)) return loadCatalog(count)
   draw()
 }
 
 function beforeSearch() {
   window.clearTimeout(searchTimer)
   ++browseGeneration
+  setReading(undefined)
   error = ''
 }
 function resetSearch() {
@@ -580,10 +701,9 @@ async function switchTo(tab: Section) {
   section = tab
   if (state.tab === 'Mods') state.subTab = marketTab()
   retryPage = undefined
-  ++detailGeneration
+  setReading(undefined)
   detail = undefined
   previousDetail = undefined
-  detailBusy = false
   error = ''
   selected = ''
   draw()
@@ -595,33 +715,42 @@ async function switchTo(tab: Section) {
   }
 }
 
+function setReading(request: DetailRead | undefined) {
+  reading = request
+  // Keep the grid, focused button, loaded images and scroll position until a detail is ready.
+  const status = page()?.querySelector<HTMLElement>('#mc-reading')
+  if (status) status.hidden = !request
+}
+
 async function readDetails(key: string): Promise<Detail | undefined> {
-  if (!validKey(key)) return
-  const serial = ++detailGeneration
-  detailBusy = true
-  error = ''
-  draw()
+  if (!validKey(key) || sourceBusy) return
+  const paths = protectedPath()
+  // Reuse the in-flight response, never the intent. A later Details click must
+  // supersede an Install click for the same entry without starting a download.
+  const response = reading?.key === key && reading.paths === paths
+    ? reading.response
+    : invoke<Detail>('marketplace_mod_detail', { key, refresh: false })
+  const request = { key, paths, response }
+  const current = () => reading === request && state.tab === 'Mods' && paths === protectedPath()
+  setReading(request)
   try {
-    const item = await invoke<Detail>('marketplace_mod_detail', { key, refresh: false })
-    if (serial === detailGeneration && supported(item) && item.key === key && state.tab === 'Mods') {
+    const item = await response
+    if (current() && supported(item) && item.key === key) {
       // Some listing pages only supply a description on the detail page.
       const card = result?.mods.find((m) => m.key === key)
       if (card && !card.summary && item.summary) card.summary = item.summary
       return item
     }
   } catch (e) {
-    if (serial === detailGeneration && state.tab === 'Mods') throw e
+    if (current()) throw e
   } finally {
-    if (serial === detailGeneration) {
-      detailBusy = false
-      draw()
-    }
+    if (reading === request) setReading(undefined)
   }
 }
 
-function showDetails(item: Detail) {
+function showDetails(item: Detail, saved?: SavedDetail) {
   if (!detail) {
-    focus = document.activeElement?.id || 'mc-item-' + item.key
+    focus = document.activeElement?.id || (section === 'installed' ? 'mc-receipt-' : 'mc-item-') + item.key
     lastY = document.getElementById('canvas')?.scrollTop || 0
   }
   selected = oneChoice(item.files, isGitHub(item))?.id ?? ''
@@ -630,22 +759,23 @@ function showDetails(item: Detail) {
     if (allowed.length === 1) selected = allowed[0].id
   }
   detail = item
-  imageIndex = 0
+  if (saved) selected = saved.file
+  imageIndex = saved?.image ?? 0
   draw()
   atTop()
   document.getElementById('mc-back')?.focus({ preventScroll: true })
 }
 
 function back() {
+  setReading(undefined)
   if (previousDetail) {
     const saved = previousDetail
     previousDetail = undefined
-    showDetails(saved)
+    showDetails(saved.item, saved)
     return
   }
   detail = undefined
   error = ''
-  ++detailGeneration
   draw()
   document.getElementById('canvas')?.scrollTo(0, lastY)
   document.getElementById(focus)?.focus({ preventScroll: true })
@@ -653,6 +783,7 @@ function back() {
 
 async function changeSources(action: () => Promise<void>) {
   if (sourceBusy || pending) return
+  setReading(undefined)
   sourceBusy = true
   error = ''
   draw()
@@ -724,9 +855,11 @@ async function persisted() {
 }
 
 async function review(owner: Owner, key: string, fileId?: string, repairOnly = false) {
-  if (owner.blocked() || pending || sourceBusy || detailBusy || !validKey(key)) return
+  if (owner.blocked() || pending || sourceBusy || !inventoryReady() || !validKey(key)) return
+  const paths = protectedPath()
+  if (detail?.key === key) setReading(undefined)
   const item = detail?.key === key ? detail : await readDetails(key)
-  if (!item || owner.blocked() || pending) return
+  if (!item || owner.blocked() || pending || !inventoryReady() || paths !== protectedPath()) return
   const file = fileId ? item.files.find((f) => f.id === fileId) : oneChoice(item.files, isGitHub(item))
   const receipt = receiptList.find((r) => r.key === key)
   if (
@@ -749,13 +882,21 @@ async function review(owner: Owner, key: string, fileId?: string, repairOnly = f
     draw()
     let stop: undefined | (() => void)
     let staged = false
+    // A review only authorizes the folders in use at the original click.
+    const stopped = (snapshot = paths) => {
+      if (cleared || state.tab !== 'Mods') return true
+      if (inventoryReady() && snapshot === paths && paths === protectedPath()) return false
+      error = t(localCopy.pathsChanged)
+      return true
+    }
     try {
       const config = await persisted()
+      if (stopped(protectedPath(config.paths))) return
       stop = await listen<Progress>('marketplace:progress', progress)
-      if (cleared || state.tab !== 'Mods') return
+      if (stopped()) return
       const p = await invoke<Preview>('marketplace_stage', { config, key, fileId: file.id })
       staged = true
-      if (p.package.key !== key || cleared || state.tab !== 'Mods') return
+      if (p.package.key !== key || stopped()) return
       if (repairOnly && p.package.version !== receipt?.version) {
         showDetails(item)
         return
@@ -777,6 +918,7 @@ async function review(owner: Owner, key: string, fileId?: string, repairOnly = f
         ))
       )
         return
+      if (stopped()) return
       if (
         !p.verified &&
         !(await confirmAction(
@@ -787,9 +929,9 @@ async function review(owner: Owner, key: string, fileId?: string, repairOnly = f
         ))
       )
         return
-      if (cleared || state.tab !== 'Mods') return
       phase = 'Installing…'
       draw()
+      if (stopped()) return
       await invoke('marketplace_install', { config, token: p.token, trustUnverified: !p.verified })
       staged = false
       say(p.replacing ? 'Updated {0}.' : 'Installed {0}.', p.package.title)
@@ -810,6 +952,21 @@ async function review(owner: Owner, key: string, fileId?: string, repairOnly = f
 async function uninstall(owner: Owner, key: string) {
   const item = receiptList.find((p) => p.key === key)
   if (!item || owner.blocked()) return
+  const { version } = item
+  const paths = receiptPaths
+  const serial = receiptGeneration
+  // The same key and version can exist in multiple installations. Neither a
+  // pending path edit nor a refreshed receipt may inherit this confirmation.
+  const current = (snapshot = paths) => {
+    if (state.tab !== 'Mods' || section !== 'installed' || detail || pending || state.updateInstalling) return false
+    if (
+      paths && !state.pendingPaths?.size && snapshot === paths && paths === protectedPath() &&
+      serial === receiptGeneration && receiptList.find((p) => p.key === key) === item && item.version === version
+    ) return true
+    say('Something changed since the preview, so nothing was changed. Review it again.')
+    return false
+  }
+  if (!current()) return
   if (
     !(await confirmAction(
       t('Remove {0}?', item.title),
@@ -818,9 +975,12 @@ async function uninstall(owner: Owner, key: string) {
     ))
   )
     return
+  if (owner.blocked() || !current()) return
   await owner.change(async () => {
+    if (!current()) return
     const config = await persisted()
-    await invoke('marketplace_remove', { config, key, version: item.version })
+    if (!current(protectedPath(config.paths))) return
+    await invoke('marketplace_remove', { config, key, version })
     say('Removed {0}.', item.title)
     await loadReceipts()
   })
@@ -837,6 +997,18 @@ async function operate(btn: HTMLButtonElement, owner: Owner) {
     return
   }
   if (pending) return
+  if (action === 'favorite') {
+    const item = detail ?? result?.mods.find((entry) => entry.key === key)
+    if (!item || item.key !== key || !supported(item)) return
+    const status = favorites.toggle(key)
+    if (status === 'full') return say(localCopy.full, favoriteLimit)
+    if (status === 'session') say(localCopy.session)
+    const saved = favorites.has(key)
+    btn.setAttribute('aria-pressed', String(saved))
+    btn.title = t(saved ? localCopy.remove : localCopy.add)
+    if (sort === 'favorites' && !loading) await loadCatalog(count, true)
+    return
+  }
   error = ''
   const failedPage = retryPage
   retryPage = undefined
@@ -850,6 +1022,9 @@ async function operate(btn: HTMLButtonElement, owner: Owner) {
     case 'retry':
       if (failedPage) await loadCatalog(failedPage)
       break
+    case 'receipts':
+      await loadReceipts()
+      break
     case 'reset':
       resetSearch()
       await loadCatalog()
@@ -862,20 +1037,23 @@ async function operate(btn: HTMLButtonElement, owner: Owner) {
       await loadCatalog()
       break
     case 'more':
+      if (loading || !result?.hasMore) break
+      btn.disabled = true
       await loadCatalog(count + 1)
       break
     case 'prerequisite':
     case 'detail': {
       const d = await readDetails(key)
       if (d) {
-        previousDetail = action === 'prerequisite' ? detail : undefined
+        previousDetail = action === 'prerequisite' && detail
+          ? { item: detail, file: selected, image: imageIndex }
+          : undefined
         showDetails(d)
       }
       break
     }
     case 'image':
-      imageIndex = Number(key)
-      draw()
+      selectImage(Number(key))
       break
     case 'publisher':
       await invoke('marketplace_open_page', { key })
@@ -977,12 +1155,25 @@ export function mountMarket(owner: Owner) {
     input.oninput = () => {
       search = input.value
       beforeSearch()
+      loading = true
       searchTimer = window.setTimeout(() => void loadCatalog(), 165)
     }
   root.onkeydown = (e) => {
-    if (e.key === 'Escape' && detail && !pending) {
+    if (e.key === 'Escape' && (reading || detail) && !pending) {
       e.preventDefault()
-      back()
+      if (reading) setReading(undefined)
+      else back()
+      return
+    }
+    if (!detail || pending || state.updateInstalling) return
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return
+    const button = (e.target as HTMLElement).closest<HTMLButtonElement>('button[data-mc="image"]')
+    if (!button) return
+    const rtl = document.documentElement.dir === 'rtl'
+    const next = navigationIndex(e.key, Number(button.dataset.key), gallerySize(detail), rtl)
+    if (next !== null) {
+      e.preventDefault()
+      selectImage(next, true)
     }
   }
   for (const img of root.querySelectorAll('img')) {
@@ -995,15 +1186,13 @@ export function mountMarket(owner: Owner) {
     }
     if (img.complete && img.naturalWidth === 0) hide()
   }
-  const key = protectedPath()
-  if (rootKey !== key) {
-    rootKey = key
-    receiptList = []
-    receiptError = ''
-    ++detailGeneration
-    detailBusy = false
-    detail = undefined
-    previousDetail = undefined
+  syncInstallation()
+  if (refreshInventory) {
+    refreshInventory = false
+    void owner.refreshInventory()
+  }
+  if (refreshReceipts) {
+    refreshReceipts = false
     void loadReceipts()
   }
   if (!initial) {

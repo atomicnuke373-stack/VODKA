@@ -63,6 +63,22 @@ use crate::staging::{Made, Piece, Staging, Want};
 /// `LARP_HEAP_DIRECT`: write announcements in place on supported hosts.
 mod direct;
 
+#[cfg(feature = "local-performance")]
+pub(crate) mod adaptive;
+
+// In the combined profile bulk uploads still use the copy queue. Keep
+// its bounded, ownership-checked coalescing and scratch limits. Explicit
+// standalone trials retain the short scratch and zero-gap defaults.
+#[inline]
+fn scatter_staging() -> bool {
+    let scatter = heap_scatter_enabled();
+    #[cfg(feature = "local-performance")]
+    if scatter && adaptive::enabled() {
+        return false;
+    }
+    scatter
+}
+
 // Most announcements cover a single range. Spill only when the card's
 // own ranges split a write into more than four pieces.
 type InPlace = smallvec::SmallVec<[(usize, *mut u8, usize); 4]>;
@@ -598,7 +614,7 @@ pub(crate) fn note_heap_scatter_failed() {
 /// Use one switch for graphics scatter, drain scheduling and the gap default.
 pub(crate) fn heap_scatter_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| scatter_requested(std::env::var("LARP_HEAP_SCATTER").ok().as_deref()));
+    let on = *ON.get_or_init(|| scatter_requested(crate::trial_env::var("LARP_HEAP_SCATTER").ok().as_deref()));
     on && !HEAP_SCATTER_FAILED.load(Ordering::Acquire)
 }
 
@@ -636,7 +652,7 @@ fn coalesce_gap() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
     });
     // Scatter entries are cheap. Avoid reading and staging unwritten bytes.
-    explicit.unwrap_or_else(|| default_gap(heap_scatter_enabled()))
+    explicit.unwrap_or_else(|| default_gap(scatter_staging()))
 }
 
 fn coalesce_on() -> bool {
@@ -1448,6 +1464,8 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, piece: Piece, at: u64, len: u64) {
+        #[cfg(feature = "local-performance")]
+        adaptive::staged(len);
         let Piece { buffer, offset, data, arena } = piece;
         // An appended piece may cross into a new stripe. Mark every
         // piece, even if it won't get its own queue entry.
@@ -2189,6 +2207,8 @@ impl Shard {
         made: &mut Option<Made>,
     ) -> Result<Pending, Want> {
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(byte_len as u64, made)?;
+        #[cfg(feature = "local-performance")]
+        adaptive::staged(byte_len as u64);
         let writer = &SHARD_WRITING[index].0[GENERATION.load(Ordering::Relaxed) & 1];
         writer.fetch_add(1, Ordering::AcqRel);
         let (at, len) = ((from - start) as u64, byte_len as u64);
@@ -2303,7 +2323,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
         return true;
     }
     let (index, shard) = my_shard(shards);
-    let limit = if coalesce_on() { scratch_limit(heap_scatter_enabled()) } else { 0 };
+    let limit = if coalesce_on() { scratch_limit(scatter_staging()) } else { 0 };
     if in_place {
         count_refused(written_in_place(shard, index, start, (from, to), event, limit));
         return true;
@@ -2570,6 +2590,9 @@ fn take_all(number: u64, feed_queued: &mut Vec<Queued>, sc: &mut SubmitCoalescer
     let mut small_max = 0u64;
     let generation = {
         let held = shards.each_ref().map(|shard| shard.lock().unwrap_or_else(|e| e.into_inner()));
+        // Feed and every shard are locked. Reset exactly at this cut.
+        #[cfg(feature = "local-performance")]
+        adaptive::taking();
         let generation = next_generation();
         // All shards were held at the generation cut. Once a shard's old
         // queues are detached, its next writer can use the new generation
@@ -2914,6 +2937,15 @@ fn touches_card_ranges(at: u64, len: u64, ranges: &[(usize, usize)]) -> bool {
 /// made once and never let go (the feed holds it for the run), so what
 /// is made on its buffer or answers with it needs no count of its own.
 static FED: OnceLock<Arc<Shadow>> = OnceLock::new();
+
+/// Only the buffer field of the permanent copy can supply descriptors
+/// across lists. Compare the field by reference, never the COM address:
+/// clones and transient slices of the same allocation remain ineligible.
+#[cfg(feature = "local-performance")]
+#[inline]
+pub(crate) fn is_permanent_buffer(buffer: &ID3D12Resource) -> bool {
+    FED.get().is_some_and(|fed| std::ptr::eq(&fed.buffer, buffer))
+}
 
 /// [`FED`], if title memory `[at, at + len)` lies in the fed heap.
 pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {

@@ -83,10 +83,15 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HOST_RAM_FLOOR_MB",
     "LARP_ASYNC_RESIDENT",
     "LARP_MIPS_READ_POOL",
+    // CPU-only descriptor copies and exact footprint lookups. The pipeline is unchanged.
+    "LARP_DESCRIPTOR_REUSE",
+    "LARP_MIP_FOOTPRINTS",
+    "LARP_MIP_RECORDS",
+    "LARP_UPLOAD_HOLDS",
     "LARP_TEXEVENTS_DEFER_BLOCKED",
     "LARP_TEXEVENTS_WAIT_LOG",
     "LARP_ADAPTIVE_MIP_LIMITS",
-    "LARP_TEXTURE_ALLOC_INFO_CACHE",
+    "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXTURE_INFO_REUSE", "LARP_TEXTURE_BUDGET_READS",
     "LARP_TEXTURE_AT_CACHE",
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_CARD_HEAP_MB",
@@ -200,7 +205,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SEND_AS_PREPARED",
     "LARP_SEND_AS_PREPARED_PARTS",
     "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
-    "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
+    "LARP_SEND_AS_PREPARED_MAX_INFLIGHT", "LARP_SEND_AS_PREPARED_SEARCH",
     "LARP_DEFER_CLOSE",
     "VODKA_BATCH_DETILE",
     "LARP_SYNC_LOG",
@@ -213,7 +218,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_IN_WORLD_PIPELINE_WORKERS",
     "LARP_HITCH_MS",
     "LARP_SNAPSHOT_WIPE",
-    "LARP_SNAPSHOT_SCATTER",
+    "LARP_SNAPSHOT_SCATTER", "LARP_SNAPSHOT_RANGES", "LARP_SNAPSHOT_RETURN", "LARP_SNAPSHOT_SCAN", "LARP_SNAPSHOT_MERGE",
     "LARP_RR_PREWARM_SR",
     "LARP_RR_FRESH_FRAMES",
     // The raw forms are pipelines of their own, made beside the title's.
@@ -226,7 +231,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_DRIVER_CACHE_TRIM", "LARP_DRIVER_CACHE_WARM", "LARP_KEEP_MIN_FREE_MB",
     "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD",
-    // Resource placement and which thread records the same command lists.
+    // Runtime allocation, read ownership and recording never change a description.
+    "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_ROOT_LOOKUP", "LARP_INFLATE_REUSE", "LARP_INFLATE_PEERS", "LARP_DETILE_GROUP",
+    "LARP_PSO_HOLD_REUSE", "LARP_RT_BUILD_ORDER", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RT_TRIANGLE_COPIES", "LARP_RT_PACKED_READS", "LARP_RT_POSITION_READS", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
+    "LARP_BARRIER_SEARCH", "LARP_BUFFER_HEAP_SEARCH", "LARP_CARD_REFRESH_SEARCH", "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_DIRECT_SLAB_FIT", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS", "LARP_PIPELINE_BLOB_READ",
     "LARP_PLACE_MOVE", "LARP_COPY_ADMIT_RESERVE_MB", "LARP_COPY_SLAB_BUDGET", "LARP_COPY_SLAB_BINS", "LARP_COPY_SLAB_REUSE",
     "LARP_BIND_SPARE_TRIM", "LARP_IDLE_INDIRECT_CAP_MB",
     "LARP_ASYNC_CLOSE", "LARP_CBV_SCRATCH_REUSE", "LARP_SECONDARY_MIP_BIAS",
@@ -251,6 +259,11 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LOG",
     "LARP_LOG_FILE",
     "LARP_CARD_TIMES",
+    // Local observers only record timing. They do not participate
+    // in shader selection, descriptors or the PSO cache name.
+    "LARP_LOCAL_QUEUE_TRACE",
+    "LARP_LOCAL_THIN_TRACE",
+    "LARP_LOCAL_LIST_COSTS",
     "LARP_CARD_WAIT",
     "LARP_CARD_WAIT_BOUND_S",
     // Private recording paths, sample position and pacing have no effect
@@ -366,7 +379,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_CARD_CLOCK",
     "LARP_HEAP_DIRECT",
     "LARP_HEAP_DIRECT_SHARDED",
-    "LARP_HEAP_SCATTER",
+    "LARP_HEAP_SCATTER", "LARP_HEAP_SCATTER_GROUP",
     "LARP_HEAP_GAP",
     // Which queue runs the same upload copies.
     "LARP_PRELUDE_UPLOADS",
@@ -398,6 +411,7 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SHED_DXIL",
     "LARP_COMPACT_TEXTURES",
     "LARP_COMPACT_TIMING",
+    "LARP_COMPACT_LOOKUP",
     "LARP_GPU_DETILE",
     "LARP_DLSS_KEEP_SR",
     "LARP_RR_HOLD_FRAMES",
@@ -1111,7 +1125,16 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
                 affects_blobs(key)
             }
         })
-        .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
+        .map(|(key, value)| {
+            // The presence of a PSO override can affect release eligibility.
+            // Keep that distinction. Its value only changes synchronization
+            // after the first bind and cannot change a pipeline description.
+            if key.eq_ignore_ascii_case(OsStr::new("LARP_PSO_BIND_HANDOFF")) {
+                (b"LARP_PSO_BIND_HANDOFF".to_vec(), b"0".to_vec())
+            } else {
+                (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec())
+            }
+        })
         .collect();
     env.sort();
     env
@@ -1329,7 +1352,7 @@ mod tests {
         let vars = [
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
-            "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
+            "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_MIP_FOOTPRINTS", "LARP_MIP_RECORDS", "LARP_UPLOAD_HOLDS", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXTURE_INFO_REUSE", "LARP_TEXTURE_BUDGET_READS", "LARP_TEXHEAP_FAST_SEARCH",
             "LARP_GEOMETRY_CHUNK_MB", "LARP_GEOMETRY_FULLEST_FIRST",
             "LARP_FED_DIRECT", "LARP_RT_TRANSIENT_POOL",
             "LARP_RT_COMPACT_SEGREGATE", "LARP_RT_SCOPED_BARRIERS", "LARP_GUARD_RT_DISPATCH",
@@ -1339,13 +1362,13 @@ mod tests {
             "LARP_THIN_BOOST_CAP_STREAMING", "LARP_THIN_STEAL_SMALLEST", "LARP_THIN_PREFIX_FLUSH",
             "LARP_STAGE_QUICK_META", "LARP_COPY_SIMPLE_FAST_WRITE", "LARP_COMPACT_TRANSIENT_CACHE",
             "LARP_EVIDENCE_TELEMETRY", "LARP_EVIDENCE_INVENTORY", "LARP_EVIDENCE_TEST_SOURCE_FALLBACK",
-            "LARP_CARD_HEAP_MB", "LARP_TEX_BLOCK_MB", "LARP_COMPACT_TIMING", "LARP_COMPACT_TEXTURES",
+            "LARP_CARD_HEAP_MB", "LARP_TEX_BLOCK_MB", "LARP_COMPACT_TIMING", "LARP_COMPACT_TEXTURES", "LARP_COMPACT_LOOKUP",
             "LARP_PREPARE_FORCE_PIPELINES", "LARP_WEATHER",
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "LARP_HIDE_PIPELINE_BANNER",
-            "LARP_LOG_HITCH_DETAIL", "LARP_LOG_FRAME_INTERVALS",
+            "LARP_LOG_HITCH_DETAIL", "LARP_LOG_FRAME_INTERVALS", "LARP_LOG_NATIVE_DETAIL",
             "LARP_GAME_LANGUAGE", "LARP_WEATHER_FIX", "LARP_RAIN_FIX", "LARP_VSYNC", "LARP_NO_TEARING", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
@@ -1423,7 +1446,7 @@ mod tests {
             "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_CLEAN_EXIT", "LARP_CLEAN_EXIT_TIMEOUT_MS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE", "LARP_VIEW_CACHE_HOST_KEY",
-            "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_GAP",
+            "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_SCATTER_GROUP", "LARP_HEAP_GAP",
             "LARP_COMPUTE_RUN",
             "LARP_WINE_STATIC_SAMPLER_ORDER", "LARP_WINE_RESERVED_PAGES",
             "LARP_PRELUDE_UPLOADS", "LARP_COPY_QUEUE_PARALLEL", "LARP_HEAP_DIRECT", "LARP_HEAP_DIRECT_SHARDED",
@@ -1441,7 +1464,7 @@ mod tests {
             "LARP_LIGHTING_3WAY_SYNC", "LARP_LIGHTING_A1_SYNC", "LARP_LIGHTING_BOOST", "LARP_LIGHTING_PROF",
             "LARP_P11_SPLIT", "LARP_RT_PHASE_BOOST",
             "LARP_SEND_AS_PREPARED", "LARP_SEND_AS_PREPARED_PARTS", "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
-            "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
+            "LARP_SEND_AS_PREPARED_MAX_INFLIGHT", "LARP_SEND_AS_PREPARED_SEARCH",
             "LARP_SL_REFLEX_LIMIT", "LARP_SL_REFLEX_MARKERS_OPT", "LARP_SL_REFLEX_SLEEP",
             "LARP_D3D12_BG_MODE", "LARP_D3D12_DRED", "LARP_REFLEX_WITH_XEFG", "LARP_REFLEX_CPU_SLEEP",
             "LARP_REFLEX_OVERLAP", "LARP_REFLEX_SAMPLE",
@@ -1481,7 +1504,7 @@ mod tests {
             "LARP_DSTORAGE_ZLIB_ROTATE",
             "LARP_FRAME_BATCH_POOL",
             "LARP_FRAME_BATCH_RECOVERY",
-            "LARP_SNAPSHOT_WIPE", "LARP_SNAPSHOT_SCATTER",
+            "LARP_SNAPSHOT_WIPE", "LARP_SNAPSHOT_SCATTER", "LARP_SNAPSHOT_RANGES", "LARP_SNAPSHOT_RETURN", "LARP_SNAPSHOT_SCAN", "LARP_SNAPSHOT_MERGE",
             "LARP_INSTANCE_LIST_GUARD", "LARP_WINDOW_FENCE", "LARP_RECORD_POOL", "LARP_NR_DIRECT_LEGACY",
             "LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT", "LARP_FRAME_CATCH_UP", "LARP_PSO_FIRST_BIND_LOCK",
             "LARP_DISPLAY", "LARP_WINDOW_MEMORY",
@@ -1507,7 +1530,7 @@ mod tests {
             for spelling in [key.to_owned(), key.replace("LARP_", "Larp_")] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));
                 assert!(affects_blobs(OsStr::new(&format!("{spelling}_EXTRA"))));
-                for value in ["0", "off", "false", "no", "1"] {
+                for value in ["0", "off", "false", "no", "1", "vector", "pair", "quad", "balanced", "trimmed"] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                     assert_eq!(base.identity(), changed.identity());
@@ -1523,7 +1546,7 @@ mod tests {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for key in [
-            "LARP_THIN_CAP_16T",
+            "LARP_THIN_CAP_16T", "LARP_THIN_LARGEST_FIRST",
             "LARP_STREAM_SCORE",
             "LARP_DSTORAGE_SHIELD",
             "LARP_STREAM_SPEED_RULE",
@@ -1535,13 +1558,67 @@ mod tests {
             assert!(RUNTIME_ONLY.contains(&key));
             assert!(!affects_blobs(OsStr::new(key)));
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
-            for value in ["0", "off", "false", "no", "1", "4", "50", "title", "soft", "force"] {
+            for value in ["0", "off", "false", "no", "1", "4", "50", "title", "soft", "force", "rank", "lookup", "combined"] {
                 let mut changed = base.clone();
                 changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
                 assert_eq!(base.identity(), changed.identity());
                 assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
             }
         }
+    }
+
+    #[test]
+    fn runtime_trials_preserve_the_same_warm_entries() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        assert!(affects_blobs(OsStr::new("LARP_LOCAL_PERFORMANCE")));
+        for key in ["LARP_LOCAL_QUEUE_TRACE", "LARP_LOCAL_THIN_TRACE", "LARP_LOCAL_LIST_COSTS"] {
+            assert!(!affects_blobs(OsStr::new(key)));
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+            for value in ["", "1", "0"] {
+                assert!(blob_env([(OsString::from(key), OsString::from(value))].into_iter()).is_empty());
+            }
+        }
+        for key in [
+            "LARP_BARRIER_SEARCH", "LARP_BUFFER_HEAP_SEARCH", "LARP_CARD_REFRESH_SEARCH", "LARP_COPY_SLAB_SEARCH", "LARP_COPY_SLAB_RETURN", "LARP_DIRECT_SLAB_FIT", "LARP_COPY_SLAB_BATCH", "LARP_TIGHT_HASH_BUFFERS",
+            "LARP_DESCRIPTOR_REUSE", "LARP_PIPELINE_BLOB_READ", "LARP_RT_DECODE_REUSE", "LARP_ROOT_CONSTANT_SCAN", "LARP_ROOT_LOOKUP", "LARP_INFLATE_REUSE", "LARP_INFLATE_PEERS",
+            "LARP_DETILE_GROUP", "LARP_PSO_HOLD_REUSE", "LARP_RT_BUILD_ORDER", "LARP_RT_INPUT_WRITES", "LARP_RT_INSTANCE_SEARCH", "LARP_RT_INSTANCE_TABLE", "LARP_RT_TRIANGLE_COPIES", "LARP_RT_PACKED_READS", "LARP_RT_POSITION_READS", "LARP_RESIDENCY_TRACKING", "LARP_RT_DECODE_DISPATCH", "LARP_CLAMP_SINGLE", "LARP_SPLIT_COMMANDS",
+        ] {
+            assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
+            for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
+                for value in [
+                    "0", "1", "rank", "bound", "join", "rescue", "observe", "borrow", "native",
+                    "hint", "cached", "tracked",
+                    "direct", "spill", "adaptive", "compact", "index", "groups", "both", "entries", "spares", "scratch",
+                    "tile", "format", "eager", "repeat", "changed", "span", "word",
+                    "probe", "timeline", "split", "drain", "combined", "paired", "roots",
+                    "indices", "positions", "dense", "grow", "tail", "blocks", "words", "resume", "owner", "check", "inline", "runs", "quads", "tiles", "adjacent", "striped",
+                    "small", "texture", "snapshot",
+                ] {
+                    let mut changed = base.clone();
+                    changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
+                    assert_eq!(base.identity(), changed.identity());
+                    assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handoff_keeps_override_presence_separate_but_reuses_the_control() {
+        let identity = |key: &str, value: &str| {
+            let mut changed = parts();
+            changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+            changed.identity()
+        };
+        let control = identity("LARP_PSO_BIND_HANDOFF", "0");
+        assert_ne!(control, parts().identity());
+        assert_eq!(control, identity("LARP_PSO_BIND_HANDOFF", "1"));
+        assert_eq!(control, identity("larp_pso_bind_handoff", "1"));
+        assert_eq!(control, identity("LARP_PSO_BIND_HANDOFF", "wide"));
+        assert_eq!(control, identity("LARP_PSO_BIND_HANDOFF", "spread"));
+        assert_ne!(control, identity("LARP_PSO_BIND_HANDOFF_EXTRA", "1"));
+        assert_ne!(identity("LARP_SHADER_REPLACE", "one"), identity("LARP_SHADER_REPLACE", "two"));
     }
 
     #[test]
@@ -1556,7 +1633,8 @@ mod tests {
             assert!(affects_blobs(OsStr::new(&format!("{key}_EXTRA"))));
             for spelling in [key.to_owned(), key.to_ascii_lowercase()] {
                 assert!(!affects_blobs(OsStr::new(&spelling)));
-                for value in ["0", "1", "auto", "dry", "16", "768", "sharp", "soft", "off"] {
+                for value in ["0", "1", "auto", "dry", "16", "768", "sharp", "soft", "off", "local", "checked", "repeat",
+                    "signal", "bounded", "reclaim", "wide", "short", "long"] {
                     let mut changed = base.clone();
                     changed.env.extend(blob_env([(OsString::from(&spelling), OsString::from(value))].into_iter()));
                     assert_eq!(base.identity(), changed.identity());

@@ -32,6 +32,9 @@ pub(crate) fn peek_ground_quad<'a>(this: super::This) -> Option<&'a HostPipeline
     super::make::peek(super::pipeline(this).quad.get()?)
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod root_lookup;
+
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
 
@@ -970,6 +973,38 @@ impl Stage {
     }
 }
 
+/// Startup selection belongs to the host object that was actually
+/// built. Keep the existing optional timer independent of this choice.
+/// The ordinary build still stores just the optional timer.
+pub(crate) struct BindRecord {
+    trace: Option<Box<BindTrace>>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    slots: [Option<u16>; 2],
+}
+
+impl BindRecord {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pub(super) fn first_slot(&self, compute: bool) -> Option<u16> {
+        self.slots[usize::from(compute)]
+    }
+
+    pub(crate) fn is_some(&self) -> bool {
+        self.trace.is_some()
+    }
+
+    pub(crate) fn is_none(&self) -> bool {
+        self.trace.is_none()
+    }
+
+    pub(crate) fn as_deref(&self) -> Option<&BindTrace> {
+        self.trace.as_deref()
+    }
+
+    pub(super) fn as_deref_mut(&mut self) -> Option<&mut BindTrace> {
+        self.trace.as_deref_mut()
+    }
+}
+
 /// Allocated once per host PSO only when tracing is enabled. First use is
 /// scoped to State::bind, independent of any prebind during creation.
 pub(crate) struct BindTrace {
@@ -984,7 +1019,7 @@ fn parse_bind_trace_us(raw: Option<&str>) -> u64 {
 }
 
 impl BindTrace {
-    fn new(blob: String) -> Option<Box<Self>> {
+    fn new(blob: String) -> BindRecord {
         static US: OnceLock<u64> = OnceLock::new();
         let us = *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()));
         // The isolated, unscored timing audit needs the slow PSO's
@@ -993,7 +1028,11 @@ impl BindTrace {
         // before adapter selection never latches an incorrect choice.
         #[cfg(feature = "compiler-trials")]
         let us = if crate::joint::auditing() { 500 } else { us };
-        Self::with_threshold(blob, us)
+        BindRecord {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            slots: crate::pipeline::make::first_slots(&blob),
+            trace: Self::with_threshold(blob, us),
+        }
     }
 
     fn with_threshold(blob: String, threshold_us: u64) -> Option<Box<Self>> {
@@ -1032,6 +1071,9 @@ impl BindTrace {
     }
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod first_stripes;
+
 /// Serializes the first `SetPipelineState` of each host PSO across threads
 /// (#2624, #911).
 ///
@@ -1057,7 +1099,7 @@ const FIRST_BIND_STRIPES: usize = 64;
 static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
     [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
 
-fn first_bind_lock_enabled() -> bool {
+pub(super) fn first_bind_lock_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref()))
 }
@@ -1076,6 +1118,73 @@ fn first_bind_stripe(key: usize) -> usize {
     (mixed >> 58) as usize & (FIRST_BIND_STRIPES - 1)
 }
 
+// Resolve the same lock in workers and in tests, including a process
+// that explicitly selected the wider trial before its first cold bind.
+fn first_bind_turn(key: usize) -> (&'static Mutex<()>, bool, usize) {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    {
+        first_stripes::turn(key)
+    }
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    {
+        static HANDOFF: OnceLock<bool> = OnceLock::new();
+        let handoff = *HANDOFF.get_or_init(|| {
+            std::env::var("LARP_PSO_BIND_HANDOFF").ok().as_deref() == Some("1")
+        });
+        (&FIRST_BIND_LOCKS[first_bind_stripe(key)], handoff, FIRST_BIND_STRIPES)
+    }
+}
+
+/// One unscored trace observation. No pointer, bucket number or object
+/// name is required to determine whether the first attempt was busy.
+pub(crate) struct BindWait {
+    pub(crate) state: &'static str,
+    pub(crate) us: u64,
+    pub(crate) stripes: usize,
+}
+
+impl Default for BindWait {
+    fn default() -> Self {
+        Self { state: "none", us: 0, stripes: 0 }
+    }
+}
+
+impl BindWait {
+    fn acquire<'a>(
+        &mut self,
+        lock: &'a Mutex<()>,
+        published: &AtomicBool,
+        stripes: usize,
+        on_busy: impl FnOnce(),
+    ) -> std::sync::MutexGuard<'a, ()> {
+        use std::sync::TryLockError;
+        let start = std::time::Instant::now();
+        let (held, busy) = match lock.try_lock() {
+            Ok(held) => (held, false),
+            Err(TryLockError::Poisoned(err)) => (err.into_inner(), false),
+            Err(TryLockError::WouldBlock) => {
+                on_busy();
+                (lock.lock().unwrap_or_else(|e| e.into_inner()), true)
+            }
+        };
+        self.us = start.elapsed().as_micros() as u64;
+        self.stripes = stripes;
+        self.state = if !busy {
+            "ready"
+        } else if published.load(std::sync::atomic::Ordering::Acquire) {
+            "busy_done"
+        } else {
+            "busy_first"
+        };
+        held
+    }
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+pub(super) fn prebind_stripe_for_test(key: usize) -> &'static Mutex<()> {
+    first_bind_turn(key).0
+}
+
 impl FirstBind {
     /// Runs `bind` for the object at `key`: under its stripe's lock until a
     /// first bind of it has returned, then without any lock.
@@ -1088,35 +1197,68 @@ impl FirstBind {
         self.run_if(first_bind_lock_enabled, key, bind)
     }
 
+    /// Trace only. Keep the same publication and handoff path as run().
+    pub(crate) fn run_traced<R>(
+        &self, key: usize, wait: &mut BindWait, bind: impl FnOnce() -> R,
+    ) -> R {
+        #[cfg(feature = "compiler-trials")]
+        let bind = || {
+            let _clock = crate::list::TranslationSection::Bind.begin();
+            bind()
+        };
+        *wait = BindWait::default();
+        self.guarded(first_bind_lock_enabled, key, bind, Some(wait))
+    }
+
     /// [`FirstBind::run`], with the lock only if `enabled`, which is asked
     /// only while no first bind has returned.
     #[inline]
     fn run_if<R>(&self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R) -> R {
+        self.guarded(enabled, key, bind, None)
+    }
+
+    #[inline]
+    fn guarded<R>(
+        &self, enabled: impl FnOnce() -> bool, key: usize, bind: impl FnOnce() -> R,
+        wait: Option<&mut BindWait>,
+    ) -> R {
         // Acquire: whatever the finished first bind did happens before ours.
         if self.0.load(std::sync::atomic::Ordering::Acquire) || !enabled() {
             return bind();
         }
-        self.run_locked(key, bind)
+        self.run_locked(key, bind, wait)
     }
 
     #[cold]
     #[inline(never)]
-    fn run_locked<R>(&self, key: usize, bind: impl FnOnce() -> R) -> R {
-        // Read the policy only on this cold path, before taking a shared lock.
-        static HANDOFF: OnceLock<bool> = OnceLock::new();
-        let handoff = *HANDOFF.get_or_init(|| {
-            std::env::var("LARP_PSO_BIND_HANDOFF").ok().as_deref() == Some("1")
-        });
+    fn run_locked<R>(
+        &self, key: usize, bind: impl FnOnce() -> R, wait: Option<&mut BindWait>,
+    ) -> R {
+        let (lock, handoff, stripes) = first_bind_turn(key);
         // `SetPipelineState` returns nothing and does not call back into the
         // layer, so a poisoned stripe guards nothing broken.
         #[cfg(feature = "compiler-trials")]
         let stripe = crate::list::TranslationSection::Stripe.begin();
-        let held = FIRST_BIND_LOCKS[first_bind_stripe(key)]
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let held = match wait {
+            Some(probe) => probe.acquire(lock, &self.0, stripes, || {}),
+            None => lock.lock().unwrap_or_else(|e| e.into_inner()),
+        };
         #[cfg(feature = "compiler-trials")]
         drop(stripe);
-        self.after_lock(held, handoff, bind)
+        let result = self.after_lock(held, handoff, bind);
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        {
+            use crate::trial_counts as counts;
+            // Count returned lock turns. A prebind callback can decline the driver call.
+            match (handoff, stripes) {
+                (false, FIRST_BIND_STRIPES) => counts::TURN_ORIGINAL.add(1),
+                (true, FIRST_BIND_STRIPES) => counts::TURN_HANDOFF.add(1),
+                (true, 4096) => counts::TURN_WIDE.add(1),
+                (true, 65536) => counts::TURN_SPREAD.add(1),
+                _ => {}
+            }
+        }
+        result
     }
 
     #[inline]
@@ -1131,6 +1273,8 @@ impl FirstBind {
         // equivalent to a new caller arriving after publication.
         if handoff && self.0.load(std::sync::atomic::Ordering::Acquire) {
             drop(held);
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            crate::trial_counts::TURN_RELEASE.add(1);
             return bind();
         }
         let result = bind();
@@ -1170,7 +1314,7 @@ pub(crate) struct BuiltPipeline {
     pub(crate) decal_route: Option<decal_route::Profile>,
     #[cfg(feature = "compiler-trials")]
     pub(crate) root_screen: Option<Box<crate::draw::root_observer::Profile>>,
-    pub(crate) bind_trace: Option<Box<BindTrace>>,
+    pub(crate) bind_trace: BindRecord,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
@@ -1640,8 +1784,34 @@ fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
         && (can_reduce || INLINE_RETRY.replace(false))
 }
 
+// Carry the successful attempt's CS allocation only until trial setup. It
+// must not become part of the persistent PSO or survive a fallback retry.
+struct CreatedPipeline {
+    built: BuiltPipeline,
+    #[cfg(feature = "compiler-trials")]
+    compute_code: Option<Arc<[u8]>>,
+}
+
+impl CreatedPipeline {
+    fn graphics(built: BuiltPipeline) -> Self {
+        Self {
+            built,
+            #[cfg(feature = "compiler-trials")]
+            compute_code: None,
+        }
+    }
+}
+
+#[cfg(feature = "compiler-trials")]
+fn compute_trial_source(
+    cs: &D3D12_SHADER_BYTECODE, bytes: Option<Arc<[u8]>>,
+) -> Option<Arc<[u8]>> {
+    bytes.filter(|b| !b.is_empty() && cs.BytecodeLength == b.len()
+        && cs.pShaderBytecode == b.as_ptr().cast())
+}
+
 /// Logs a pipeline that gets no host pipeline, once per reason.
-fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline> {
+fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<CreatedPipeline> {
     if super::inline_v2::trying_pair() {
         tracing::debug!(?shaders, reason, "inline v2 candidate refused");
         return None;
@@ -1690,7 +1860,11 @@ impl HostPipeline {
         {
             super::inline_v2::try_pair(shaders, |selected| BuiltPipeline::build(selected, g, false, false, lean))
         } else { None };
-        let built = match candidate {
+        let CreatedPipeline {
+            built,
+            #[cfg(feature = "compiler-trials")]
+            compute_code,
+        } = match candidate {
             Some(p) => p,
             None if super::inline_v2::graphics() && blobs::passed_over() => return None,
             None if inline_only => with_inline_retry(build)?,
@@ -1722,8 +1896,10 @@ impl HostPipeline {
             _ => None,
         };
         #[cfg(feature = "compiler-trials")]
-        let trial = match &built.stages[..] {
-            [stage] if built.compute && raw.is_none() => variant_replay::Trial::build(stage, &built.root, built.group_base, &built.pso),
+        let trial = match (&built.stages[..], compute_code.as_deref()) {
+            ([stage], Some(code)) if built.compute && raw.is_none() => {
+                variant_replay::Trial::build(stage, &built.root, built.group_base, &built.pso, code)
+            }
             _ => None,
         };
         Some(HostPipeline {
@@ -1804,7 +1980,7 @@ impl HostPipeline {
         quad: bool,
         fallback: bool,
         lean: LeanStages,
-    ) -> Option<HostPipeline> {
+    ) -> Option<CreatedPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
         // has on disk from here on.
@@ -2386,6 +2562,8 @@ impl HostPipeline {
             }
             return refuse("root signature still exceeds 64 DWORDs", shaders);
         }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let root_signature = root_lookup::signature;
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) if can_fallback => {
@@ -2491,7 +2669,7 @@ impl HostPipeline {
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
-            return Some(HostPipeline {
+            let built = HostPipeline {
                 #[cfg(feature = "compiler-trials")]
                 ground_use: None,
                 #[cfg(feature = "compiler-trials")]
@@ -2557,6 +2735,11 @@ impl HostPipeline {
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
                 group_base,
+            };
+            return Some(CreatedPipeline {
+                built,
+                #[cfg(feature = "compiler-trials")]
+                compute_code: compute_trial_source(&desc.CS, dxils.into_iter().next().flatten()),
             });
         }
         let Some(g) = g else {
@@ -2596,7 +2779,11 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, MeshStorage::Cached(&name)) {
+            let storage = MeshStorage::Cached(&name);
+            #[cfg(all(feature = "local-performance", vodka_local_mesh_db))]
+            let storage = host.delivery.as_ref().filter(|db| db.selects(&name))
+                .map_or(storage, |db| MeshStorage::Delivery(&name, db));
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, storage) {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };
@@ -2735,7 +2922,7 @@ impl HostPipeline {
                     Some((p, format!("{shaders:?}").into()))
                 },
             );
-            return Some(HostPipeline {
+            return Some(CreatedPipeline::graphics(HostPipeline {
                 #[cfg(feature = "compiler-trials")]
                 tile_gs: Default::default(),
                 #[cfg(feature = "compiler-trials")]
@@ -2783,7 +2970,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 group_base: None,
-            });
+            }));
         }
 
         // A pipeline the title makes for rectangles gets a geometry stage
@@ -2911,7 +3098,7 @@ impl HostPipeline {
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
-        Some(HostPipeline {
+        Some(CreatedPipeline::graphics(HostPipeline {
             #[cfg(feature = "compiler-trials")]
             ground_use: None,
             // Only inspect the ordinary geometry adapter actually accepted
@@ -3004,7 +3191,7 @@ impl HostPipeline {
                     b.RenderTargetWriteMask
                 )
             },
-        })
+        }))
     }
 }
 
@@ -3035,6 +3222,7 @@ fn with_cached<D>(
 
 /// A stream subobject: its type, then its description, pointer-aligned.
 #[repr(C, align(8))]
+#[derive(Clone, Copy)]
 struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
 
 fn stream_pipeline<S>(
@@ -3146,14 +3334,41 @@ fn graphics_depth_bounds_pipeline(
 #[derive(Clone, Copy)]
 enum MeshStorage<'a> {
     Cached(&'a str),
+    #[cfg(all(feature = "local-performance", vodka_local_mesh_db))]
+    Delivery(&'a str, &'a crate::host::asd::Session),
     #[cfg(feature = "compiler-trials")]
     Trial,
 }
 
 impl MeshStorage<'_> {
-    fn create<S>(self, device: &ID3D12Device, stream: &mut S) -> windows::core::Result<ID3D12PipelineState> {
+    fn create<S: Copy>(self, device: &ID3D12Device, stream: &mut S) -> windows::core::Result<ID3D12PipelineState> {
         match self {
             Self::Cached(name) => stream_pipeline(device, stream, name, "mesh"),
+            #[cfg(all(feature = "local-performance", vodka_local_mesh_db))]
+            Self::Delivery(name, session) => {
+                // Append PSDB *after* the optional application blob. Both
+                // forms use the same normal load/make guard and blob policy.
+                #[repr(C)]
+                struct Cached<S> {
+                    stream: S,
+                    cached: Sub<D3D12_CACHED_PIPELINE_STATE>,
+                }
+                let device = device.cast::<ID3D12Device2>()?;
+                super::blobs::pipeline(name, "mesh", |attempt| {
+                    // SAFETY: the mesh stream contains only plain subobjects and
+                    // borrowed data. The signature, shaders, session and optional
+                    // blob outlive both synchronous calls through the guard.
+                    let invoke = |desc: &D3D12_PIPELINE_STATE_STREAM_DESC| unsafe {
+                        attempt.create(PipelineDesc::Stream(&device, desc))
+                    };
+                    if let Some(blob) = attempt.cached {
+                        let cached = Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO, cached_pso(Some(blob)));
+                        session.create(Cached { stream: *stream, cached }, invoke)
+                    } else {
+                        session.create(*stream, invoke)
+                    }
+                })
+            }
             #[cfg(feature = "compiler-trials")]
             Self::Trial => {
                 let device = device.cast::<ID3D12Device2>()?;
@@ -3188,6 +3403,7 @@ fn mesh_pipeline(
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct Stream<D> {
         root: Sub<*mut std::ffi::c_void>,
         ms: Sub<D3D12_SHADER_BYTECODE>,
@@ -4026,7 +4242,7 @@ pub(super) mod tests {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
         use std::sync::mpsc::channel;
         let key = 0x7ff0_1234_5670;
-        let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
+        let stripe = first_bind_turn(key).0;
         let (first, finished) = (&FirstBind::default(), &AtomicBool::new(false));
         std::thread::scope(|scope| {
             let (entered, is_in) = channel();
@@ -4111,9 +4327,63 @@ pub(super) mod tests {
     fn a_first_bind_with_the_lock_turned_off_takes_none() {
         let key = 0x7ff0_1234_5670;
         let first = FirstBind::default();
-        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        let _held = first_bind_turn(key).0.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(first.run_if(|| false, key, || 7), 7);
         assert!(!first.done(), "nothing is noted of it");
+    }
+
+    #[test]
+    fn first_bind_trace_distinguishes_unlocked_and_ready_turns() {
+        let obj = FirstBind::default();
+        let mut wait = BindWait::default();
+        let result = obj.guarded(|| false, 7, || 9, Some(&mut wait));
+        assert_eq!(result, 9);
+        assert_eq!((wait.state, wait.us, wait.stripes), ("none", 0, 0));
+        assert!(!obj.done());
+
+        let lock = Mutex::new(());
+        let held = wait.acquire(&lock, &obj.0, 64, || unreachable!());
+        assert_eq!((wait.state, wait.stripes), ("ready", 64));
+        obj.after_lock(held, true, || assert!(lock.try_lock().is_err()));
+        assert!(obj.done());
+        let mut fresh = BindWait::default();
+        assert_eq!(obj.guarded(|| unreachable!(), 7, || 11, Some(&mut fresh)), 11);
+        assert_eq!((fresh.state, fresh.us, fresh.stripes), ("none", 0, 0));
+    }
+
+    #[test]
+    fn first_bind_trace_separates_busy_completed_and_still_first() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        for finished in [false, true] {
+            let lock = Mutex::new(());
+            let obj = FirstBind::default();
+            let mut wait = BindWait::default();
+            std::thread::scope(|scope| {
+                let held = lock.lock().unwrap();
+                let (notify, busy) = channel::<()>();
+                let lock = &lock;
+                let obj = &obj;
+                let sample = &mut wait;
+                let worker = scope.spawn(move || {
+                    let turn = sample.acquire(lock, &obj.0, 4096, || notify.send(()).unwrap());
+                    obj.after_lock(turn, true, || {
+                        assert_eq!(obj.done(), finished);
+                        assert_eq!(lock.try_lock().is_ok(), finished);
+                    });
+                });
+                busy.recv_timeout(Duration::from_secs(15)).unwrap();
+                if finished {
+                    obj.after_lock(held, true, || {});
+                } else {
+                    drop(held);
+                }
+                worker.join().unwrap();
+            });
+            assert_eq!(wait.stripes, 4096);
+            assert_eq!(wait.state, if finished { "busy_done" } else { "busy_first" });
+            assert!(obj.done());
+        }
     }
 
     #[test]

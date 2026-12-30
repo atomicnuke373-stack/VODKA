@@ -34,12 +34,20 @@ function resetLiveMetrics(kind: ProcessKind): void {
   }
 }
 
-function ingestLogMetrics(line: LogLine): void {
-  const text = line.text
-  if (state.process?.active && state.process.kind === 'play') {
-    updateFrameMetrics(state.telemetry, text)
+function ingestLogMetrics(payload: LogLine | LogLine[]): void {
+  if (!state.process?.active) return
+  const lines = Array.isArray(payload) ? payload : [payload]
+  if (state.process.kind === 'play') {
+    for (const line of lines) updateFrameMetrics(state.telemetry, line.text)
+  } else if (state.process.kind === 'shaders') {
+    // Status arrives in batches. Consume every count and memory-limit transition,
+    // then format numbers and touch the DOM once for this batch.
+    let changed = false
+    for (const line of lines) {
+      if (state.shaderStats.ingest(line.text)) changed = true
+    }
+    if (changed) updateShaderDrawer()
   }
-  if (state.process?.active && state.process.kind === 'shaders' && state.shaderStats.ingest(text)) updateShaderDrawer()
 }
 
 function updateShaderDrawer(): void {
@@ -52,6 +60,12 @@ function updateShaderDrawer(): void {
   const drawer = el('shader-drawer')
   const show = !!state.process?.active && state.process.kind === 'shaders'
   if (drawer) drawer.hidden = !show
+  const driver = el('shader-driver')
+  if (driver) {
+    const counts = show ? state.shaderStats.driverSummary(t, getLanguage()) : ''
+    driver.hidden = !counts
+    if (driver.textContent !== counts) driver.textContent = counts
+  }
   const limitEl = el('shader-compile-limit')
   if (limitEl) {
     const limit = show ? state.shaderStats.compileLimit : null
@@ -76,10 +90,12 @@ function updateShaderDrawer(): void {
 
   const label = el('shader-counter-label')
   if (label) label.textContent = t(state.shaderStats.label)
-  const done = state.process.done ?? state.shaderStats.done
-  const total = state.process.total ?? state.shaderStats.total
+  const total = state.shaderStats.total ?? state.process.total
+  const done = state.shaderStats.done != null && state.process.done != null && total === state.process.total
+    ? Math.max(state.shaderStats.done, state.process.done)
+    : state.shaderStats.done ?? state.process.done
   const hasDeterminate = done != null && total != null && total > 0
-  const pct = hasDeterminate ? Math.min(100, Math.round((Math.min(done, total) / total) * 100)) : null
+  const pct = hasDeterminate ? (done >= total ? 100 : Math.min(99, Math.round(done / total * 100))) : null
 
   if (msgEl) {
     if (hasDeterminate) {
@@ -219,6 +235,7 @@ export function launchNotices(): string {
             <span class="shader-drawer-msg" id="shader-msg">${tx('Starting…')}</span>
           </div>
         </div>
+        <p class="callout-text" id="shader-driver" hidden></p>
         <p class="callout-text" id="shader-compile-limit" role="status" hidden></p>
         <dl class="shader-counters">
           <div class="shader-counter"><dt id="shader-counter-label">${tx('Processed')}</dt><dd id="shader-c-translated">—</dd></div>

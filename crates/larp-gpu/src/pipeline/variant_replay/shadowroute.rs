@@ -34,7 +34,51 @@ const RULES: &[Rule] = &[
     (0xd2c5_2fcd_9369_85b4, Unread, Schedule, &[5, 6, 10]),
 ];
 
+// These exact local rows share one late-bind path and one original writer
+// record. A rejected command cannot become a generic pre-bind or direct trial.
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+const WRITERS: &[Rule] = &[
+    (plan::RAY_MASKS, DispatchSource::Writer, Method::March, &[24]),
+    (plan::GATHER_0, DispatchSource::Writer, Method::GuardSat, &[7]),
+    (plan::GATHER_19, DispatchSource::Writer, Method::GuardSat, &[9]),
+];
+
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+fn writer_slot(program: u64) -> Option<usize> {
+    WRITERS.iter().position(|r| r.0 == program)
+}
+
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+impl super::Trial {
+    pub(crate) fn fixed_writer(&self) -> bool {
+        self.planned && writer_slot(self.program).is_some()
+    }
+
+    pub(crate) fn writer_marker(&self, recorded: bool) {
+        use std::sync::Once;
+        static ELIGIBLE: [Once; WRITERS.len()] = [const { Once::new() }; WRITERS.len()];
+        static RECORDED: [Once; WRITERS.len()] = [const { Once::new() }; WRITERS.len()];
+        let Some(slot) = writer_slot(self.program) else { return };
+        let mark = if recorded { &RECORDED[slot] } else { &ELIGIBLE[slot] };
+        mark.call_once(|| {
+            let sites = WRITERS[slot].3[0];
+            match (self.program == plan::RAY_MASKS, recorded) {
+                (true, false) => tracing::info!(program = "982f3cccd5c04294", profile = 1, sites, "ray masks: eligible writer"),
+                (true, true) => tracing::info!(program = "982f3cccd5c04294", arm = 2, "ray masks: recorded and restored"),
+                (false, false) => tracing::info!(program = %format_args!("{:016x}", self.program), sites,
+                    "guard sat: eligible writer"),
+                (false, true) => tracing::info!(program = %format_args!("{:016x}", self.program), sites, arm = 2,
+                    "guard sat: recorded and restored"),
+            }
+        });
+    }
+}
+
 fn rule(program: u64) -> Option<&'static Rule> {
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    if let Some(slot) = writer_slot(program) {
+        return Some(&WRITERS[slot]);
+    }
     let i = RULES.binary_search_by_key(&program, |r| r.0).ok()?;
     RULES.get(i)
 }
@@ -81,6 +125,12 @@ fn root_matches(
 
 pub(super) fn pipeline(program: u64, p: &HostPipeline) -> bool {
     let [stage] = p.stages.as_slice() else { return false };
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    if matches!(program, plan::GATHER_0 | plan::GATHER_19)
+        && (stage.plan.needs_inline_v2 || crate::pipeline::inline_v2::trying_pair())
+    {
+        return false;
+    }
     if !p.compute || p.mesh || p.quad_stage || stage.quad || stage.lean || stage.fallback
         || stage.shader.stage != "compute" || stage.shader.hash.len() != 16
         || u64::from_str_radix(&stage.shader.hash, 16).ok() != Some(program)
@@ -107,9 +157,14 @@ fn records(source: DispatchSource, bytes: u64, stride: u32, actual: u32) -> bool
         }
 }
 
-// Only the two explicit mixed forms of the legacy indirect programs
-// need the new proof. Their legacy forms retain their existing route.
+// Private frozen writers and the two explicit mixed forms must prove the
+// actual command input. Other legacy forms retain their existing route.
 fn extra_input(key: u64, method: Method, sites: u32) -> Option<Option<DispatchSource>> {
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    if let Some(slot) = writer_slot(key) {
+        let row = &WRITERS[slot];
+        return admitted(row, method, sites).then_some(Some(row.1));
+    }
     match method {
         Method::Blend => {
             if !matches!((key, sites), (0x7168_dd78_1ca7_efb9, 2) | (0xa47d_0bb7_c7e1_e8ca, 1))
@@ -158,6 +213,85 @@ mod tests {
     use super::super::IndirectRoute;
 
     const SHADOW: u64 = 0xbe6c_e5d8_49d5_1127;
+
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn local_guard_sat_needs_distinct_original_writer_records_and_real_root_proof() {
+        assert_eq!(writer_slot(plan::RAY_MASKS), Some(0));
+        assert_eq!(writer_slot(plan::GATHER_0), Some(1));
+        assert_eq!(writer_slot(plan::GATHER_19), Some(2));
+        assert_eq!(writer_slot(SHADOW), None);
+        for (key, sites, wrong) in [(plan::GATHER_0, 7, 9), (plan::GATHER_19, 9, 7)] {
+            let id = format!("{key:016x}");
+            assert_eq!(bounded(&id), Some(Bound::Writer));
+            assert!(!guarded(&id));
+            let route = extra_input(key, Method::GuardSat, sites).unwrap().unwrap();
+            assert_eq!(route, DispatchSource::Writer);
+            assert_eq!(extra_input(key, Method::GuardSat, wrong), None);
+            for method in [Method::March, Method::Aligned, Method::Predicate, Method::Flags] {
+                assert_eq!(extra_input(key, method, sites), None);
+            }
+            let r = IndirectRoute {
+                live: true, base: Some((3, 6)), parts: None, n: 1,
+                original: true, scratch: false, bounded: Some(Bound::Writer),
+            };
+            assert!(r.permits(key));
+            for bad in [
+                IndirectRoute { live: false, ..r }, IndirectRoute { scratch: true, ..r },
+                IndirectRoute { n: 2, ..r }, IndirectRoute { n: 0, ..r },
+                IndirectRoute { original: false, ..r }, IndirectRoute { parts: r.base, ..r },
+                IndirectRoute { base: Some((64, 6)), ..r }, IndirectRoute { bounded: None, ..r },
+                IndirectRoute { bounded: Some(Bound::Cpu), ..r },
+            ] { assert!(!bad.permits(key)); }
+            assert!(records(route, 12, 12, 12));
+            assert!(records(route, 16, 16, 16));
+            for (bytes, stride, actual) in [(8,8,8), (12,12,16), (14,14,14), (24,12,12)] {
+                assert!(!records(route, bytes, stride, actual));
+            }
+            let declared = Some((3, 8));
+            assert!(root_matches(declared, r.base, [(6, true)].into_iter()));
+            assert!(!root_matches(declared, r.base, [(6, true), (6, false)].into_iter()));
+            assert!(!root_matches(declared, r.base, [(7, true)].into_iter()));
+            assert!(!active_base(r.base, declared, |_,_,_| false));
+            assert!(!active_base(r.base, Some((2, 8)), |_,_,_| panic!("wrong root")));
+            assert!(active_base(r.base, declared, |p,w,n| (p,w,n) == (3,6,8)));
+        }
+    }
+
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn local_ray_masks_only_accept_one_original_writer_with_exact_record_and_live_base() {
+        let key = plan::RAY_MASKS;
+        let id = format!("{key:016x}");
+        assert_eq!(bounded(&id), Some(Bound::Writer));
+        assert!(!guarded(&id));
+        let route = extra_input(key, Method::March, 24).unwrap().unwrap();
+        assert_eq!(route, DispatchSource::Writer);
+        for (method, sites) in [(Method::March, 2), (Method::March, 26),
+            (Method::Predicate, 24), (Method::Aligned, 24), (Method::Schedule, 24)] {
+            assert_eq!(extra_input(key, method, sites), None);
+        }
+        assert_eq!(extra_input(key ^ 1, Method::March, 24), None);
+        let r = IndirectRoute {
+            live: true, base: Some((1, 6)), parts: None, n: 1,
+            original: true, scratch: false, bounded: Some(Bound::Writer),
+        };
+        assert!(r.permits(key));
+        for bad in [
+            IndirectRoute { live: false, ..r }, IndirectRoute { scratch: true, ..r },
+            IndirectRoute { base: Some((1, 64)), ..r }, IndirectRoute { original: false, ..r },
+            IndirectRoute { parts: r.base, ..r }, IndirectRoute { n: 0, ..r },
+            IndirectRoute { n: 2, ..r }, IndirectRoute { bounded: None, ..r },
+            IndirectRoute { bounded: Some(Bound::Unread), ..r },
+        ] { assert!(!bad.permits(key)); }
+        assert!(records(route, 12, 12, 12));
+        assert!(records(route, 16, 16, 16));
+        for (bytes, stride, actual) in [(8,8,8), (12,12,16), (14,14,14), (24,12,12)] {
+            assert!(!records(route, bytes, stride, actual));
+        }
+        assert!(!active_base(r.base, Some((1, 8)), |_,_,_| false));
+        assert!(active_base(r.base, Some((1, 8)), |p,w,n| (p,w,n) == (1,6,8)));
+    }
 
     #[test]
     fn shadowroute_only_named_policy_and_exact_original_source() {

@@ -1002,10 +1002,14 @@ mod tests {
         sent.slots[0][3] = SentSlot {
             kind: Some(Arg::Constants),
             value: 0,
+            #[cfg(not(feature = "continuation"))]
+            constant_index: 0,
         };
         sent.slots[0][6] = SentSlot {
             kind: Some(Arg::Table),
             value: 47,
+            #[cfg(not(feature = "continuation"))]
+            constant_index: 0,
         };
         sent.const_words_mut(0, 3).set_words(&words);
         (sent, words, Probe::new(MS))

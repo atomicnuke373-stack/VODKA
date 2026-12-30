@@ -6,6 +6,8 @@ use smallvec::SmallVec;
 use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+use crate::host::indirect_cost;
 
 #[cfg(feature = "compiler-trials")]
 pub(super) mod clock24;
@@ -39,7 +41,20 @@ fn thread_cycles() -> Option<u64> {
     None
 }
 
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+fn processor() -> u32 {
+    use windows_sys::Win32::System::{Kernel::PROCESSOR_NUMBER, Threading::GetCurrentProcessorNumberEx};
+    let mut p = PROCESSOR_NUMBER::default();
+    // SAFETY: p is writable and holds both the group and logical index.
+    unsafe { GetCurrentProcessorNumberEx(&mut p) };
+    (u32::from(p.Group) << 8) | u32::from(p.Number)
+}
+
 pub(super) struct Start {
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    cpu: Option<u32>,
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    allocations: Option<indirect_cost::Scope>,
     #[cfg(feature = "compiler-trials")]
     upload: Option<crate::draw::upload_search::Scope>,
     at: Instant,
@@ -50,10 +65,18 @@ impl Start {
     pub(super) fn now() -> Self {
         #[cfg(feature = "compiler-trials")]
         let upload = crate::draw::upload_search::Scope::begin();
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let cpu = super::wait_trace::with_costs().then(processor);
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let allocations = cpu.map(|_| indirect_cost::Scope::begin());
         let cycles = thread_cycles();
         Self {
             #[cfg(feature = "compiler-trials")]
             upload,
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            cpu,
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            allocations,
             at: Instant::now(),
             cycles,
         }
@@ -65,6 +88,10 @@ impl Start {
         Chunk {
             #[cfg(feature = "compiler-trials")]
             upload: self.upload.and_then(crate::draw::upload_search::Scope::finish),
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            cpus: self.cpu.map_or([u32::MAX; 2], |first| [first, processor()]),
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            allocations: self.allocations.map(|scope| scope.finish(duration)).unwrap_or_default(),
             start: self.at, duration, calls, closed, worker, tid: crate::host::thread_id(), cycles,
         }
     }
@@ -79,6 +106,10 @@ impl Chunk {
 
 #[derive(Clone, Copy)]
 pub(super) struct Chunk {
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    cpus: [u32; 2],
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    allocations: indirect_cost::Sample,
     #[cfg(feature = "compiler-trials")]
     upload: Option<crate::draw::upload_search::Sample>,
     start: Instant,
@@ -278,6 +309,59 @@ impl RecordingTrace {
         w
     }
 
+    // Report one proved target, without guessing which recording was the
+    // slowest from its completion time. Numbers in the timeline describe
+    // whole chunks including those which straddled the batch entry.
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_cost(
+        &self, entered: Instant, end: Instant, charge_us: u64, tid: u32, leg: &'static str, slot: u64, words: u64,
+    ) {
+        let Some(finished) = self.finished else { return };
+        if finished < entered || finished > end || self.history.is_empty() {
+            return;
+        }
+        let w = self.window(entered, finished);
+        // A peak can include work by other recordings in the same run.
+        // This timeline describes only the named recording. Report its
+        // placement, even for the last recording with zero followers.
+        let (position, run, attached) = self.operations.placement.unwrap_or_default();
+        tracing::info!(
+            charge_us, tid, leg, slot, words, position, run, attached, dropped = self.overflow,
+            window_ns = (finished - entered).as_nanos() as u64,
+            elapsed_ns = (end - entered).as_nanos() as u64,
+            translate_ns = w.translate.as_nanos() as u64,
+            close_ns = w.close_chunk.as_nanos() as u64,
+            queue_ns = w.queue.as_nanos() as u64,
+            resume_ns = w.resume_to_start.as_nanos() as u64,
+            leading_ns = w.leading.as_nanos() as u64,
+            between_ns = w.inter_chunk.as_nanos() as u64,
+            trailing_ns = w.trailing.as_nanos() as u64,
+            unknown_ns = w.unknown.as_nanos() as u64,
+            complete = w.full_chunks, partial = w.partial_chunks,
+            calls = w.full_calls, samples = w.cycle_samples,
+            cycles = w.full_cycles, logical_cpus = %Processors(self), timeline = %Timeline(self, entered),
+            "local list work v1"
+        );
+        // Join on the complete common key, not adjacency or log order.
+        // Each field in allocations describes a whole retained timeline chunk.
+        tracing::info!(
+            charge_us, tid, leg, slot, words, position, run, attached, dropped = self.overflow,
+            window_ns = (finished - entered).as_nanos() as u64,
+            elapsed_ns = (end - entered).as_nanos() as u64,
+            retained = self.history.len(),
+            untracked = self.chunks().filter(|c| !c.allocations.tracked()).count(),
+            allocations = %Allocations(self),
+            "local list allocations v1"
+        );
+        if super::wait_trace::with_commands() {
+            self.operations.local_commands(
+                entered, charge_us, tid, leg, slot, words, self.overflow, self.history.len(),
+                (finished - entered).as_nanos() as u64, (end - entered).as_nanos() as u64,
+            );
+        }
+    }
+
     pub(super) fn report(&self, submit: Instant, wall_id: Option<u64>) {
         let Some(finished) = self.finished else { return };
         let w = self.window(submit, finished);
@@ -333,6 +417,38 @@ struct Window {
     cycle_samples: usize,
 }
 
+// Endpoints only. The worker can migrate within a chunk even if the two
+// observations agree. Keep the legacy timeline and its units unchanged.
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+struct Processors<'a>(&'a RecordingTrace);
+
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+impl fmt::Display for Processors<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, c) in self.0.chunks().enumerate() {
+            if i > 0 { f.write_str(",")?; }
+            write!(f, "{}-{}", c.cpus[0], c.cpus[1])?;
+        }
+        Ok(())
+    }
+}
+
+// 0 = no allocations, ? = untracked. Otherwise card, mapped, first, grow,
+// failed, budget_ns, argument_ns. Wall times include failed attempts.
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+struct Allocations<'a>(&'a RecordingTrace);
+
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+impl fmt::Display for Allocations<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, c) in self.0.chunks().enumerate() {
+            if i > 0 { f.write_str(";")?; }
+            write!(f, "{}", c.allocations)?;
+        }
+        Ok(())
+    }
+}
+
 // Signed offsets from submission. Each row describes the *whole* chunk,
 // even when it straddles the start of the window.
 struct Timeline<'a>(&'a RecordingTrace, Instant);
@@ -364,10 +480,49 @@ mod tests {
         Duration::from_micros(n)
     }
 
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn processor_endpoints_preserve_the_chunk_order_across_groups() {
+        assert!(processor() & 0xff < 64);
+        let mut t = RecordingTrace::default();
+        let now = Instant::now();
+        let mut first = sample(now, Duration::from_micros(2), false);
+        first.cpus = [259, 257];
+        t.chunk(first);
+        t.chunk(sample(now + Duration::from_micros(3), Duration::from_micros(1), true));
+        assert_eq!(Processors(&t).to_string(), "259-257,3-5");
+    }
+
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn indirect_costs_follow_retained_timeline_order_even_across_overflow() {
+        let mut t = RecordingTrace::default();
+        let now = Instant::now();
+        for i in 0..=CAPACITY {
+            let mut c = sample(now + us(i as u64), us(1), i == CAPACITY);
+            if i == 0 || i == 2 || i == CAPACITY {
+                c.allocations = indirect_cost::Scope::begin().finish(c.duration);
+            }
+            t.chunk(c);
+        }
+        let encoded = Allocations(&t).to_string();
+        let rows: Vec<_> = encoded.split(';').collect();
+        assert_eq!(t.overflow, 1);
+        assert_eq!(rows.len(), CAPACITY);
+        assert_eq!(rows.len(), Timeline(&t, now).to_string().split(';').count());
+        assert_eq!(&rows[..3], &["?", "0", "?"]);
+        assert_eq!(rows[CAPACITY - 1], "0");
+        assert_eq!(t.chunks().filter(|c| !c.allocations.tracked()).count(), CAPACITY - 2);
+    }
+
     fn sample(start: Instant, duration: Duration, closed: bool) -> Chunk {
         Chunk {
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            allocations: Default::default(),
             #[cfg(feature = "compiler-trials")]
             upload: None,
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            cpus: [3, 5],
             start, duration, calls: 7, closed, worker: true, tid: 23, cycles: Some(50),
         }
     }
@@ -487,6 +642,8 @@ mod tests {
         t.chunk(sample(base, us(8), false));
         assert!(t.finished.is_none());
         t.chunk(Chunk {
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            cpus: [3, 5],
             tid: 42, worker: false, cycles: None, calls: 3,
             ..sample(base + us(10), us(6), true)
         });
@@ -685,6 +842,8 @@ mod upload_chunks {
         use crate::draw::upload_search::Sample;
         fn sample(start: Instant, row: Option<Sample>) -> Chunk {
             Chunk {
+                #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                allocations: Default::default(),
                 start,
                 duration: Duration::from_micros(10),
                 calls: 7,
@@ -692,6 +851,8 @@ mod upload_chunks {
                 worker: true,
                 tid: 23,
                 cycles: None,
+                #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                cpus: [3, 5],
                 upload: row,
             }
         }

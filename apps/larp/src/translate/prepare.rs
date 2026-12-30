@@ -215,6 +215,8 @@ struct WarmedPipelines {
     prior: super::Fingerprints,
     share_completed: bool,
     driver: Mutex<DriverCache>,
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    assisted: Mutex<super::Fingerprints>,
     observed: Mutex<super::Fingerprints>,
 }
 
@@ -236,6 +238,8 @@ impl WarmedPipelines {
             prior,
             share_completed: !evidence && force != Some("1"),
             driver: Mutex::new(DriverCache::Sampling { started: Vec::new(), finished: Vec::new() }),
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            assisted: Mutex::default(),
             observed: Mutex::default(),
         }
     }
@@ -307,6 +311,28 @@ impl WarmedPipelines {
             }
             _ => false,
         };
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let validate = || {
+            // Keep all eight driver probes independent, even when a persisted
+            // PSO is present. Never allow a failed probe to use the new path.
+            let eligible = cache.share_completed && !probe
+                && match &*lock(&cache.driver) {
+                    DriverCache::Sampling { .. } => !known && cache.prior.len() < SAMPLE_SIZE,
+                    DriverCache::Cold => true,
+                    _ => false,
+                };
+            if eligible {
+                let (result, hit) = larp_gpu::pipeline::prepare_blobs::validate(
+                    cache.bucket.as_bytes(), &key, (stage == HwStage::Ms).then_some(dxil), validate,
+                );
+                if hit {
+                    lock(&cache.assisted).insert(key);
+                }
+                result
+            } else {
+                validate()
+            }
+        };
         let (result, elapsed) = validate();
         if probe {
             lock(&cache.driver).complete(result, elapsed);
@@ -318,6 +344,15 @@ impl WarmedPipelines {
     }
 
     fn save(self) {
+        // Explicit hits are valid in this process. Do not infer that the
+        // driver's separate implicit cache was warmed by a cached load.
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        {
+            let assisted = lock(&self.assisted);
+            if !assisted.is_empty() {
+                lock(&self.observed).retain(|key| !assisted.contains(key));
+            }
+        }
         if let Err(error) = super::save_fingerprints(&self.path, self.bucket, &lock(&self.observed)) {
             tracing::warn!(%error, "could not save offline pipeline fingerprints");
             return;
@@ -583,6 +618,8 @@ struct Stats {
     pipeline_time: Duration,
     total: Option<usize>,
     last_reported: Option<usize>,
+    #[cfg(feature = "local-performance")]
+    live_counts: bool,
 }
 
 impl Stats {
@@ -619,7 +656,18 @@ impl Stats {
         if let Some(total) = self.total
             && self.last_reported != Some(self.done)
         {
-            emit(format!("PROGRESS {}/{total}", self.done));
+            let line = format!("PROGRESS {}/{total}", self.done);
+            // Keep counts on the same status line, at the existing cadence. A cache
+            // hit may be ahead of the successful checks while a worker is in the driver.
+            #[cfg(feature = "local-performance")]
+            let line = if self.live_counts {
+                let (hits, _) = d3d12x::shader_cache_stats();
+                format!("{line} cache_hits={hits} reused={} created={}",
+                    self.reused_pipelines, self.pipelines - self.reused_pipelines)
+            } else {
+                line
+            };
+            emit(line);
             self.last_reported = Some(self.done);
         }
     }
@@ -683,8 +731,9 @@ fn scan_with_interval(
     let mut hashing = Duration::ZERO;
     let mut seen = HashSet::new();
     let mut last = Instant::now();
-    for (i, entry) in super::input_files(paths, cache).enumerate() {
-        let files = i + 1;
+    let inputs = super::input_files(paths, cache).map(|entry| entry.into_path());
+    super::discovery::ordered(inputs, |files, input| -> Result<()> {
+        let path = input.path;
         let mut tick = |unique| {
             if last.elapsed() >= report_interval {
                 report(files, unique);
@@ -694,7 +743,7 @@ fn scan_with_interval(
         // Keep skipping unreadable files. A stopped worker queue, however,
         // must interrupt this file and propagate its original error.
         let mut submitted = Ok(());
-        let read = super::discovery::visit(entry.path(), |bytes| {
+        let read = input.visit(|bytes| {
             let before = Instant::now();
             let hash = blake3::hash(&bytes);
             let fresh = seen.insert(hash);
@@ -711,9 +760,10 @@ fn scan_with_interval(
             true
         });
         submitted?;
-        check_read(entry.path(), read)?;
+        check_read(path, read)?;
         tick(seen.len());
-    }
+        Ok(())
+    })?;
     Ok((seen.len(), hashing))
 }
 
@@ -764,7 +814,20 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     };
     larp_hle::settings::prepare_options(&settings);
     let cache_dir = cfg.cache_subdir("shaders")?;
-    d3d12x::use_shader_cache(cache_dir.clone());
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    let offline = mode == PrepareMode::Full && evidence.is_none()
+        && std::env::var_os("LARP_EVIDENCE_TELEMETRY").is_none()
+        && std::env::var_os("LARP_PREPARE_FORCE_PIPELINES").is_none()
+        && std::env::var_os("LARP_WARP").is_none()
+        && cfg.cache_subdir("preparation-094").is_ok_and(larp_gpu::pipeline::prepare_blobs::open);
+    #[cfg(not(all(windows, feature = "local-performance", not(feature = "continuation"))))]
+    let offline = false;
+    if offline {
+        // The private root has already been registered for the offline checks.
+        larp_gpu::shader_cache::use_shader_cache(cache_dir.clone());
+    } else {
+        d3d12x::use_shader_cache(cache_dir.clone());
+    }
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     let crash_log = cache_dir.join("prep-crashes.log");
     if pipelines {
@@ -818,7 +881,11 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let threads = worker_threads(jobs, logical, pipelines, amd, |n| n).min(logical.max(24));
     let slots = || larp_gpu::pipeline::compile_budget(threads);
     let queue = Queue::default();
-    let stats = Mutex::new(Stats::default());
+    let stats = Mutex::new(Stats {
+        #[cfg(feature = "local-performance")]
+        live_counts: pipelines,
+        ..Stats::default()
+    });
     // A failed stub pair does not identify a failing gameplay pipeline.
     // Keep a small sample of actual check errors, even on software devices
     // that bypass the native compiler guard.
@@ -926,7 +993,16 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         Ok((counts, start.elapsed().saturating_sub(blocked + history)))
     })?;
 
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    if offline {
+        larp_gpu::pipeline::prepare_blobs::finish();
+    }
     let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
+    if canaries.is_ok() && let Some((host, _)) = &device {
+        larp_gpu::report_preparation_cache(&host.device);
+        #[cfg(feature = "diagnostics")]
+        larp_gpu::trial_counts::preparation();
+    }
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     if total == 0 {
         canaries?;
@@ -1060,6 +1136,21 @@ mod tests {
         }
         cold.save();
         WarmedPipelines::open(dir, bucket, Some("0"), false)
+    }
+
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn assisted_calls_do_not_create_implicit_warm_fingerprints() {
+        let (dir, bucket) = warm_fixture();
+        let cache = WarmedPipelines::open(&dir, bucket, None, false);
+        lock(&cache.observed).extend([[2; 32], [3; 32]]);
+        lock(&cache.assisted).insert([3; 32]);
+        cache.save();
+        let next = WarmedPipelines::open(&dir, bucket, None, false);
+        assert!(next.prior.contains(&[2; 32]));
+        assert!(!next.prior.contains(&[3; 32]));
+        std::fs::remove_file(&next.path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -1469,6 +1560,34 @@ mod tests {
         }
     }
     use larp_shader::Container;
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn local_progress_splits_successful_checks_and_keeps_progress_order() {
+        let mut stats = Stats { live_counts: true, ..Stats::default() };
+        stats.record(None, PipelineCheck::Attempted(true));
+        stats.record(None, PipelineCheck::Reused);
+        stats.record(None, PipelineCheck::Attempted(false));
+        stats.report(|_| panic!("progress before discovery finished"));
+        stats.total = Some(5);
+        let mut lines = Vec::new();
+        stats.report(|s| lines.push(s));
+        stats.report(|_| panic!("duplicate progress"));
+        stats.record(None, PipelineCheck::Reused);
+        stats.report_completion(|_| panic!("unbatched update"));
+        stats.record(None, PipelineCheck::NotRequested);
+        stats.report_completion(|s| lines.push(s));
+        assert_eq!(lines.len(), 2);
+        for (line, n, r) in [(&lines[0], 3, 1), (&lines[1], 5, 2)] {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            assert_eq!(fields.len(), 5);
+            assert_eq!(fields[0], "PROGRESS");
+            assert_eq!(fields[1], format!("{n}/5"));
+            assert!(fields[2].strip_prefix("cache_hits=").unwrap().parse::<u64>().is_ok());
+            assert_eq!(fields[3], format!("reused={r}"));
+            assert_eq!(fields[4], "created=1");
+        }
+    }
 
     #[test]
     fn completion_reports_batches_and_non_batch_final_without_ticks() {

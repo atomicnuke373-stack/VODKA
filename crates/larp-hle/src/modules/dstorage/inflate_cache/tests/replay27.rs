@@ -21,6 +21,10 @@ const SENTINEL: u8 = 0xa5;
 enum Window {
     BeforeRead,
     BeforeDecode,
+    LateControl,
+    AfterReserve,
+    FailureControl,
+    Recovery,
     ShortRead,
     PastEof,
 }
@@ -34,6 +38,28 @@ thread_local! {
 
 pub(in crate::modules::dstorage) fn armed() -> bool {
     WINDOW.get().is_some()
+}
+
+pub(in crate::modules::dstorage) fn late_policy() -> Option<bool> {
+    WINDOW.get().map(|window| matches!(window, Window::AfterReserve | Window::ShortRead | Window::PastEof | Window::FailureControl | Window::Recovery))
+}
+
+pub(in crate::modules::dstorage) fn recovery_policy() -> bool {
+    WINDOW.get() == Some(Window::Recovery)
+}
+
+pub(in crate::modules::dstorage) fn fail_reservation(request: &Request) -> bool {
+    if matches!(WINDOW.get(), Some(Window::FailureControl | Window::Recovery)) && !STARTED.get() {
+        complete_peer(request);
+        return true;
+    }
+    false
+}
+
+pub(in crate::modules::dstorage) fn after_reserve(request: &Request) {
+    if matches!(WINDOW.get(), Some(Window::LateControl | Window::AfterReserve)) && !STARTED.get() {
+        complete_peer(request);
+    }
 }
 
 pub(in crate::modules::dstorage) fn count_inflate() {
@@ -59,6 +85,10 @@ pub(in crate::modules::dstorage) fn after_archive_read(
     }
     match window {
         Window::BeforeDecode => assert_eq!(*result, Ok(())),
+        Window::LateControl | Window::AfterReserve | Window::FailureControl | Window::Recovery => {
+            assert_eq!(*result, Ok(()));
+            return;
+        }
         Window::ShortRead => assert_eq!(
             *result,
             Err((request.source_size as usize - 1, END_OF_FILE))
@@ -225,15 +255,26 @@ fn check(window: Window) {
     LIMIT.set(old);
     assert!(STARTED.get(), "overlap failed to fire for {window:?}");
     assert_eq!(NOTIFIED.take(), None);
-    // Count both requests. Only the producer inflates, including when the
+    // Count both requests. Except for LateControl only the producer inflates, even when the
     // consumer's read fails. A silent fallback produces the same successful
     // bytes but incurs an extra read or inflate and must fail these assertions.
     let reads = match window {
         Window::BeforeRead => 1,
-        Window::BeforeDecode | Window::ShortRead => 2,
+        Window::BeforeDecode | Window::ShortRead | Window::AfterReserve | Window::LateControl
+            | Window::FailureControl | Window::Recovery => 2,
         Window::PastEof => 0,
     };
-    assert_eq!((READS.get(), INFLATES.get()), (reads, 1), "{window:?}");
+    let control = matches!(window, Window::LateControl | Window::FailureControl);
+    let inflates = if control { 2 } else { 1 };
+    assert_eq!((READS.get(), INFLATES.get()), (reads, inflates), "{window:?}");
+    if matches!(window, Window::FailureControl | Window::Recovery) {
+        // Both requests predate the sweep. Recovery keeps the peer's
+        // bytes and the control decodes again, but neither may refill it.
+        assert!(!shard(&key).lock().unwrap().data.contains_key(&key));
+        assert!(matches!(result, Ok(Served::Decoded)));
+        assert_eq!(bytes, successful_image(&payload()));
+        return;
+    }
     let (data, touched) = shard(&key).lock().unwrap().data[&key].clone();
     assert_eq!(data.as_slice(), payload().as_slice());
     if fails {
@@ -243,7 +284,7 @@ fn check(window: Window) {
             assert!(!touched, "a failed physical read must never probe again");
         }
     } else {
-        assert!(touched, "the consumer never took the published prefix");
+        assert_eq!(touched, !control, "unexpected cache reuse for {window:?}");
         assert!(matches!(result, Ok(Served::Decoded)));
         assert_eq!(bytes, successful_image(&payload()));
     }
@@ -264,6 +305,37 @@ fn prefetch27_forced_overlap_uses_the_peer_and_preserves_read_errors() {
         Window::PastEof,
     ] {
         check(window);
+    }
+}
+
+#[test]
+fn a_peer_published_after_reservation_avoids_only_the_second_decode() {
+    if !alone_with_env(
+        "LARP_TEST_RESERVED_PEER",
+        &[("LARP_DSTORAGE_CACHE_CHECK", "0")],
+    ) {
+        return;
+    }
+    // The same physical read, publication and destination in both
+    // cases. Only the extra post-reservation probe differs.
+    check(Window::LateControl);
+    check(Window::AfterReserve);
+    check(Window::ShortRead);
+    check(Window::PastEof);
+}
+
+#[test]
+fn a_failed_reservation_releases_once_and_can_keep_the_finished_peer() {
+    if !alone_with_env("LARP_TEST_PEER_RECOVERY", &[("LARP_DSTORAGE_CACHE_CHECK", "0")]) {
+        return;
+    }
+    use super::super::{RELEASES, release_decoded};
+    use std::sync::atomic::Ordering::Relaxed;
+    for window in [Window::FailureControl, Window::Recovery] {
+        release_decoded();
+        let initial = RELEASES.load(Relaxed);
+        check(window);
+        assert_eq!(RELEASES.load(Relaxed), initial + 1);
     }
 }
 

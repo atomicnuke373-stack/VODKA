@@ -90,7 +90,7 @@ const TARGETS: &[&str] = &[
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
 fn enabled() -> bool {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return false;
     }
     *ENABLED.get_or_init(|| {
@@ -179,7 +179,7 @@ pub(crate) fn specialization(
     planned: bool,
 ) -> Option<Word> {
     let enabled = if planned {
-        crate::joint::active() && !requested_timing() && !stage.plan.needs_inline_v2
+        crate::joint::rendering() && !requested_timing() && !stage.plan.needs_inline_v2
     } else {
         timing()
     };
@@ -199,7 +199,7 @@ pub(crate) fn specialization(
 }
 
 pub(crate) fn requested_timing() -> bool {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return false;
     }
     static REQUESTED: OnceLock<bool> = OnceLock::new();

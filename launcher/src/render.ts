@@ -13,6 +13,7 @@ import {
   icons,
   isBinarySwitchDef,
   launchFields,
+  performanceProfileInfo,
   pathFields,
   outputSize,
   aspectRatios,
@@ -711,8 +712,14 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
   const val = state.config.launch[field.key]
   const modified = isLaunchModified(field.key)
   const dim = getFieldDimState(field.key)
+  const supported = state.boot?.platform?.nativeExperiments
+  const profile = field.key === 'performanceProfile' ? performanceProfileInfo(state.config.launch,
+    supported === undefined ? undefined : {
+      supported, upscaler: settingValue('upscaler'), scale: settingValue('scaling_mode'),
+      generation: settingValue('frame_generation'), customShaders: !!state.config.paths.shaderReplace,
+    }, t) : undefined
 
-  let desc = dim.disabled && dim.offHint ? dim.offHint : field.description
+  let desc = dim.disabled && dim.offHint ? dim.offHint : profile?.description ?? field.description
 
   if (field.key === 'dsInput' && val === 'native') {
     desc = t('Other controllers pause while a PlayStation controller is connected.')
@@ -769,7 +776,7 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
       : field.choices.map(([v, l]) => [v, launchChoiceLabel(l)])
     controlHtml = `
       <div class="select-wrap">
-        <select id="${id}" class="select-native" data-option="${esc(field.key)}"${dim.disabled ? ' disabled' : ''}>
+        <select id="${id}" class="select-native" data-option="${esc(field.key)}"${profile ? ' aria-describedby="performance-profile-detail"' : ''}${dim.disabled ? ' disabled' : ''}>
           ${options.map(([v, l]) => `<option value="${esc(v)}"${String(val) === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}
         </select>
         <span class="select-chevron">${icons.chevron}</span>
@@ -798,9 +805,10 @@ function renderLaunchFieldRow(field: LaunchFieldMeta, customControl?: string): s
           ${field.control === 'segmented'
             ? `<span class="setting-label">${tx(field.label)}</span>`
             : `<label class="setting-label" for="${id}">${tx(field.label)}</label>`}
+          ${profile?.inactive ? `<small class="fit-badge">${tx('Inactive')}</small>` : ''}
           <span class="mod-dot" title="${esc(t('Modified from default'))}"></span>
         </div>
-        ${desc ? '<p class="setting-desc">' + tx(desc) + '</p>' : ''}
+        ${desc ? `<p class="setting-desc"${profile ? ' id="performance-profile-detail"' : ''}>${tx(desc)}</p>` : ''}
       </div>
       <div class="${cellClass}">
         <button type="button" class="btn sm icon-only ghost revert-btn"

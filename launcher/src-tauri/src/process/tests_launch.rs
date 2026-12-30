@@ -326,6 +326,90 @@ fn auto_ultrawide_leaves_the_native_display_size_to_the_game() {
     }
 }
 
+#[cfg(feature = "local-performance")]
+#[test]
+fn local_native_only_for_exact_experimental_play_and_balanced_without_saved_edits() {
+    use std::ffi::OsStr;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    cfg.launch.prepare_mode = "balanced".into();
+    cfg.launch.disable_native_mods = true;
+    cfg.launch.console = "series-x".into();
+    cfg.launch.resolution = "3440x1440".into();
+    cfg.launch.performance_profile = "experimental".into();
+    cfg.launch.lazy_pipelines = false;
+    cfg.launch.async_compute = true;
+    cfg.launch.dlss_int8 = "m-int8".into();
+    cfg.launch.use_mfg_unlocker = true;
+    cfg.launch.mfg_unlocker = root.join("missing.dll");
+    fs::create_dir(root.join("streamline")).unwrap();
+    fs::write(root.join("streamline/sl.interposer.dll"), b"marker").unwrap();
+    let ini = settings::path(&cfg.paths.data_dir);
+    fs::create_dir_all(ini.parent().unwrap()).unwrap();
+    let launch = cfg.launch.clone();
+    for generator in ["dlss", "xess"] {
+        let saved = if cfg!(feature = "windows-performance") {
+            format!("upscaler=off\nframe_generator={generator}\nframe_generation=off\nraw_reflections=on\n")
+        } else {
+            format!("upscaler=dlss\nframe_generator={generator}\nframe_generation=3x\nraw_reflections=on\n")
+        };
+        fs::write(&ini, &saved).unwrap();
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = prepare_command_for_adapter(&cfg, root, kind, None).unwrap();
+            for (key, value) in [
+                ("LARP_LOCAL_NATIVE", "1"), ("LARP_LOCAL_PERFORMANCE", "1"),
+                ("LARP_RESOLUTION", "3440x1440"), ("LARP_UPSCALER", "off"),
+                ("LARP_NO_MODS", "1"), ("LARP_RT", "hardware"),
+            ] {
+                assert!(is_managed_larp_env(key) || key == NATIVE_MODS_OVERRIDE, "{key}");
+                assert_eq!(child_env(&child, key), Some(OsStr::new(value)), "{kind:?} {key}");
+            }
+            for key in ["LARP_XESS_FG", "LARP_MFG_UNLOCKER", "LARP_DLSS_INT8",
+                        "LARP_DLSS_INT8_DIR", "LARP_DLSS_INT8_FG"] {
+                assert!(child_env(&child, key).is_none(), "{kind:?} {key}");
+            }
+            assert_eq!(cfg.launch, launch);
+            assert_eq!(fs::read_to_string(&ini).unwrap(), saved);
+        }
+    }
+    #[cfg(feature = "windows-performance")]
+    {
+        let saved = "upscaler=dlss\nframe_generator=xess\nframe_generation=3x\nraw_reflections=on\n";
+        fs::write(&ini, saved).unwrap();
+        for kind in [Kind::Play, Kind::Shaders] {
+            let child = prepare_command_for_adapter(&cfg, root, kind, None).unwrap();
+            for key in ["LARP_LOCAL_NATIVE", "LARP_LOCAL_PERFORMANCE", "LARP_ROOT_LOOKUP",
+                "LARP_UPSCALER", "LARP_RT_PACKED_READS", "LARP_SPLIT_COMMANDS"]
+            {
+                assert!(child_env(&child, key).is_none(), "{kind:?} {key}");
+            }
+            assert_eq!(fs::read_to_string(&ini).unwrap(), saved);
+        }
+    }
+    for (mode, warp) in [("full", None), ("fast", None), ("balanced", Some("1"))] {
+        cfg.launch.prepare_mode = mode.into();
+        let child = prepare_command_for_adapter(&cfg, root, Kind::Shaders, warp.map(OsStr::new)).unwrap();
+        assert!(child_env(&child, "LARP_LOCAL_NATIVE").is_none());
+        assert!(child_env(&child, "LARP_UPSCALER").is_none());
+    }
+    for (profile, disabled, console, size) in [
+        ("standard", true, "series-x", "3440x1440"), ("reuse", true, "series-x", "3440x1440"),
+        ("streaming", true, "series-x", "3440x1440"), ("experimental", false, "series-x", "3440x1440"),
+        ("experimental", true, "series-s", "3440x1440"), ("experimental", true, "ps5-pro", "3440x1440"),
+        ("experimental", true, "series-x", "default"), ("experimental", true, "series-x", "2560x1440"),
+    ] {
+        cfg.launch.performance_profile = profile.into();
+        cfg.launch.disable_native_mods = disabled;
+        cfg.launch.console = console.into();
+        cfg.launch.resolution = size.into();
+        let child = build(&LaunchContext, &cfg, root, Kind::Play, None, false, Some((3440, 1440))).unwrap();
+        assert!(child_env(&child, "LARP_LOCAL_NATIVE").is_none());
+        assert!(child_env(&child, "LARP_UPSCALER").is_none());
+        assert_eq!(child_env(&child, "LARP_XESS_FG"), Some(OsStr::new("3")));
+    }
+}
+
 #[test]
 fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
     let temp = tempfile::tempdir().unwrap();

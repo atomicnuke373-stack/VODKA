@@ -1,7 +1,7 @@
 [package]
 name = "larp"
 description = "Command-line front end: inspect, census, convert, run."
-version = "0.9.4"
+version = "0.9.5"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -33,7 +33,11 @@ tracing.workspace = true
 [features]
 replay = ["larp-gpu/replay"]
 compiler-trials = ["larp-gpu/compiler-trials"]
-continuation = ["larp-gpu/continuation", "larp-hle/continuation"]
+continuation = ["native-profile", "larp-gpu/continuation", "larp-hle/continuation"]
+# Retain the verified launch policy in both the normal and the local build.
+native-profile = ["larp-gpu/native-profile", "larp-hle/native-profile"]
+local-performance = ["native-profile", "compiler-trials", "larp-gpu/local-performance", "larp-hle/local-performance"]
+windows-performance = ["local-performance", "larp-gpu/windows-performance"]
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

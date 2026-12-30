@@ -1,11 +1,12 @@
-//! G23. A timing-only replacement of the pixel stage for four exact PSOs.
+//! G23. Signed pixel-stage alternatives for four exact PSOs. A local native
+//! run uses a fixed literal, with no rotating arms or paired timestamps.
 //! No indirect argument copy, content inspection, direct selection or fallback
 //! PSO cache. An indirect sample measures a command, never a known group count.
 use super::{A, B, Binding, Command, HostList, HostPipeline, Key, N, Outcome, PAIRS,
     Profile, Stage, State, Ticket, Words, classify, id, padding, pixel_shift, route, signature};
 use crate::draw::{Quad, This};
 use crate::pipeline::host::{
-    FirstBind, variant_replay::{self, Compiled, selection::ARMS},
+    FirstBind, variant_replay::{self, Compiled, PixelPromotion, selection::ARMS},
 };
 use std::sync::{
     Arc, OnceLock,
@@ -109,7 +110,9 @@ pub(super) struct Trial {
     root: ID3D12RootSignature,
     next: Compiled,
     name: Arc<str>,
-    labels: &'static [String; ARMS],
+    mode: PixelPromotion,
+    count_all: bool,
+    labels: Option<&'static [String; ARMS]>,
     slot: &'static Slot,
     index: usize,
 }
@@ -121,9 +124,9 @@ pub(crate) fn build(
     root: &ID3D12RootSignature, ordinary: bool,
     make: impl FnOnce(&[u8]) -> Option<(ID3D12PipelineState, Arc<str>)>,
 ) -> Option<Profile> {
-    if !variant_replay::promoted_sampling() { return None; }
     let pso = id(name, 32)?;
     let i = KEYS.iter().position(|&k| k == pso)?;
+    let mode = variant_replay::promoted_mode()?;
     let slot = SLOTS[i].get_or_init(Slot::default);
     let ordinal = slot.attempts.fetch_add(1, Relaxed);
     let result = (|| {
@@ -171,10 +174,12 @@ pub(crate) fn build(
         let next = Compiled { pso: sibling, unknown, first: FirstBind::default() };
         profile.trial = Some(Arc::new(Trial {
             base: stock.clone(), root: root.clone(), next, name: description,
-            labels: slot.labels.get_or_init(|| labels(i)), slot, index: i,
+            mode, count_all: mode == PixelPromotion::Sample || native_coverage(),
+            labels: (mode == PixelPromotion::Sample).then(|| slot.labels.get_or_init(|| labels(i))),
+            slot, index: i,
         }));
         if ordinal == 0 {
-            tracing::info!(pair=i, pso=%name, digest=pin.body, cost=pin.cost, "pixel promoted v1 ready");
+            tracing::info!(pair=i, pso=%name, ?mode, digest=pin.body, cost=pin.cost, "pixel promoted v1 ready");
         }
         Some(profile)
     })();
@@ -182,9 +187,11 @@ pub(crate) fn build(
         // A rejected duplicate invalidates future samples for that identity.
         slot.tainted.store(true, Release);
         if ordinal == 0 {
-            tracing::warn!(pair=i, pso=%name, "pixel promoted v1 setup rejected");
+            tracing::warn!(pair=i, pso=%name, ?mode, "pixel promoted v1 setup rejected");
         }
-        crate::cardzones::miss_draws(1, "pixel promoted setup rejected");
+        if mode == PixelPromotion::Sample {
+            crate::cardzones::miss_draws(1, "pixel promoted setup rejected");
+        }
     }
     result
 }
@@ -199,6 +206,35 @@ pub(in crate::draw) fn covered((base, len): (u64, u64), at: u64, bytes: u64) -> 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 enum Decline { Route, Binding, Values, Owners }
+
+fn native_coverage() -> bool {
+    #[cfg(feature = "local-performance")]
+    {
+        crate::local_performance::combined::profiling()
+            && variant_replay::promoted_mode() == Some(PixelPromotion::Native)
+    }
+    #[cfg(not(feature = "local-performance"))]
+    { false }
+}
+
+// For ordinary play, only the first witness writes to the counter.
+fn first_record(counter: &AtomicU64, count_all: bool) -> bool {
+    if count_all {
+        counter.fetch_add(1, Relaxed) == 0
+    } else {
+        counter.load(Relaxed) == 0 && counter.swap(1, Relaxed) == 0
+    }
+}
+
+impl Trial {
+    fn declined(&self, reason: Decline) {
+        if first_record(&self.slot.rejected[reason as usize], self.count_all)
+            && self.mode != PixelPromotion::Sample
+        {
+            tracing::info!(pair=self.index, ?reason, "pixel promoted v1 native kept stock");
+        }
+    }
+}
 
 fn eligible(
     cmd: Command, before: Binding, now: Binding, kept: u64,
@@ -221,6 +257,16 @@ fn epochs_match(sent: (u64, u64, u64, u64), current: (u64, u64, u64, u64)) -> bo
     sent.0 != 0 && sent == current
 }
 
+fn reservation<T>(
+    mode: PixelPromotion, sample: impl FnOnce() -> Option<(bool, T)>,
+) -> Option<(bool, Option<T>)> {
+    match mode {
+        PixelPromotion::Sample => sample().map(|(switch, span)| (switch, Some(span))),
+        #[cfg(feature = "local-performance")]
+        PixelPromotion::Native => Some((true, None)),
+    }
+}
+
 impl Profile {
     pub(in crate::draw) fn measuring_promoted(&self) -> bool {
         self.trial.is_some()
@@ -235,7 +281,7 @@ impl Profile {
             list: list.id(), title: s.pipeline, root: s.host_roots[0], pso: s.host_pipeline,
             sig: signature(s).ok_or(Decline::Binding)?,
         };
-        if !variant_replay::promoted_sampling() || !std::ptr::eq(self.row, t.row)
+        if variant_replay::promoted_mode() != Some(trial.mode) || !std::ptr::eq(self.row, t.row)
             || self.pso != t.binding.pso || self.root != t.binding.root
             || s.pipeline == 0
             || !crate::pipeline::peek_host_pipeline(s.pipeline as This).is_some_and(|x| std::ptr::eq(x, p))
@@ -246,7 +292,7 @@ impl Profile {
             || p.padding.is_some() || p.pso_unk.is_none() || p.root_unk.is_none()
             || p.pso.as_raw() != trial.base.as_raw() || p.root.as_raw() != trial.root.as_raw()
             || p.pso.as_raw() as usize != current.pso || p.root.as_raw() as usize != current.root
-            || !s.kept_ptrs.contains(&current.pso) || !s.kept_ptrs.contains(&current.root)
+            || !s.held_object(current.pso) || !s.held_object(current.root)
             || s.quad_hidden || s.quad_mask.is_some_and(|v| !matches!(State::quad_class_of(v,p), Quad::Whole))
             || s.pending_replay || s.dirty_targets || list.queries().open() || list.twin_watch.watching()
             || !epochs_match(s.sent.epochs[0], (
@@ -267,17 +313,22 @@ impl Profile {
     ) -> Option<Prepared<'a>> {
         let trial = self.trial.as_deref()?;
         if let Err(reason) = self.check_promoted(trial, ticket, s, list, p, cmd) {
-            trial.slot.rejected[reason as usize].fetch_add(1, Relaxed);
+            trial.declined(reason);
             return None;
         }
-        let (i, switch) = variant_replay::pixel_pick(self.row.key.mesh, crate::frame::current());
-        // Failure to reserve BOTH timestamps is counted by cardzones. Zero
-        // marks unavailable group metadata, never MaxCommandCount as work.
-        let span = crate::cardzones::begin_draw_sample(list, trial.labels[i].as_str(), 0)?;
+        let (switch, span) = reservation(trial.mode, || {
+            let (i, switch) = variant_replay::pixel_pick(self.row.key.mesh, crate::frame::current());
+            // Zero marks unavailable group metadata, never MaxCommandCount as work.
+            let span = crate::cardzones::begin_draw_sample(list, trial.labels?[i].as_str(), 0)?;
+            Some((switch, span))
+        })?;
         if switch {
             let id = trial.next.pso.as_raw() as usize;
-            if s.noted_pipelines.insert(id) { list.used_pipeline(&trial.name); }
-            s.keep_unk(list, id, Some(&trial.next.unknown));
+            s.retain_variant(list, id, &trial.name, &trial.next.unknown);
+            if trial.mode != PixelPromotion::Sample && !s.held_object(id) {
+                trial.declined(Decline::Binding);
+                return None;
+            }
         }
         Some(Prepared { row: self.row, trial, list, span, switch })
     }
@@ -288,18 +339,26 @@ pub(in crate::draw) struct Prepared<'a> {
     row: &'static super::Row,
     list: &'a HostList,
     trial: &'a Trial,
-    span: crate::cardzones::DrawSpan<'a>,
+    span: Option<crate::cardzones::DrawSpan<'a>>,
     switch: bool,
+}
+
+fn can_enter(tracked: usize, base: usize, tainted: bool, alias: bool, enabled: bool) -> bool {
+    tracked == base && base != 0 && !tainted && !alias && enabled
 }
 
 impl<'a> Prepared<'a> {
     pub(in crate::draw) fn enter(self, tracked: &'a mut usize) -> Option<Issue<'a>> {
         // Recheck after retention. If another setup rejected this identity
         // meanwhile, leave stock bound and invalidate this timed window.
-        if *tracked != self.trial.base.as_raw() as usize || self.trial.slot.tainted.load(Acquire)
-            || self.row.alias.load(Acquire) || !self.row.routes.enabled()
-        {
-            crate::cardzones::miss_draws(1, "pixel promoted approval changed after reservation");
+        if !can_enter(*tracked, self.trial.base.as_raw() as usize,
+            self.trial.slot.tainted.load(Acquire), self.row.alias.load(Acquire),
+            self.row.routes.enabled()) {
+            if self.span.is_some() {
+                crate::cardzones::miss_draws(1, "pixel promoted approval changed after reservation");
+            } else {
+                self.trial.declined(Decline::Binding);
+            }
             return None;
         }
         let restore = if self.switch {
@@ -309,7 +368,7 @@ impl<'a> Prepared<'a> {
             // and the original MS, signature and arguments remain unchanged.
             next.first.run(id, || unsafe { self.list.list.SetPipelineState(&next.pso) });
             *tracked = id;
-            Some(Restore { tracked, base: &self.trial.base, list: self.list })
+            Some(Restore { tracked, target: RestoreTarget::Stock(&self.trial.base, self.list) })
         } else { None };
         Some(Issue { restore, span: self.span, trial: self.trial })
     }
@@ -322,24 +381,32 @@ fn restore_base(tracked: &mut usize, base: usize, bind: impl FnOnce()) {
 
 struct Restore<'a> {
     tracked: &'a mut usize,
-    base: &'a ID3D12PipelineState,
-    list: &'a HostList,
+    target: RestoreTarget<'a>,
+}
+
+enum RestoreTarget<'a> {
+    Stock(&'a ID3D12PipelineState, &'a HostList),
+    #[cfg(test)]
+    Injected(usize, &'a dyn Fn()),
 }
 
 impl Drop for Restore<'_> {
     fn drop(&mut self) {
-        // SAFETY: the already-bound, retained normal PSO, on the same
-        // open list. The signature contains only DispatchMesh arguments.
-        restore_base(self.tracked, self.base.as_raw() as usize, || unsafe {
-            self.list.list.SetPipelineState(self.base);
-        });
+        match self.target {
+            // SAFETY: the already-bound, retained normal PSO, on the same
+            // open list. The signature contains only DispatchMesh arguments.
+            RestoreTarget::Stock(base, list) => restore_base(self.tracked, base.as_raw() as usize,
+                || unsafe { list.list.SetPipelineState(base) }),
+            #[cfg(test)]
+            RestoreTarget::Injected(base, bind) => restore_base(self.tracked, base, bind),
+        }
     }
 }
 
 pub(in crate::draw) struct Issue<'a> {
     // This order restores stock before closing the timestamp on unwind too.
     restore: Option<Restore<'a>>,
-    span: crate::cardzones::DrawSpan<'a>,
+    span: Option<crate::cardzones::DrawSpan<'a>>,
     trial: &'a Trial,
 }
 
@@ -348,15 +415,20 @@ impl Issue<'_> {
         let changed = self.restore.is_some();
         drop(self.restore);
         drop(self.span);
-        if self.trial.slot.issued[usize::from(changed)].fetch_add(1, Relaxed) == 0 {
-            tracing::info!(pair=self.trial.index, changed, "pixel promoted v1 indirect issued");
+        let mode = self.trial.mode;
+        let issued = &self.trial.slot.issued[usize::from(changed)];
+        if first_record(issued, self.trial.count_all) {
+            tracing::info!(pair=self.trial.index, changed, ?mode, "pixel promoted v1 indirect issued");
         }
     }
 }
 
 // Recording coverage only. Landed timestamps have their own reconciliation.
 pub(crate) fn report(frame: u64) {
-    if !crate::joint::pixel_promoted() { return; }
+    #[cfg(feature = "local-performance")]
+    if !native_coverage() { return; }
+    #[cfg(not(feature = "local-performance"))]
+    if !crate::joint::measuring_pixel_promotion() { return; }
     for (pair, cell) in SLOTS.iter().enumerate() {
         let Some(s) = cell.get() else { continue };
         let issued = s.issued.each_ref().map(|n| n.load(Relaxed));
@@ -463,6 +535,98 @@ mod tests {
         let mut capture = Words::default();
         capture.record(&x, word);
         (capture, x)
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn pixel_promoted_native_uses_only_the_four_signed_pairs_and_never_samples() {
+        for i in 0..PAIRS.len() {
+            let key = original(i);
+            let pin = approved(REVIEWED, i, key).unwrap();
+            assert_eq!(pin.pixel, key.pixel);
+            assert_ne!(key.mesh, variant_replay::mesh_exports::MESH);
+            assert!(approved(REVIEWED, i, Key {
+                mesh: variant_replay::mesh_exports::MESH, ..key
+            }).is_none());
+            for j in 0..PAIRS.len() {
+                assert_eq!(approved(REVIEWED, j, key).is_some(), i == j);
+            }
+        }
+        let fixed = reservation::<()>(PixelPromotion::Native, || panic!("unexpected clock"));
+        assert_eq!(fixed, Some((true, None)));
+        assert_eq!(reservation::<()>(PixelPromotion::Sample, || None), None);
+        for switch in [false, true] {
+            assert_eq!(reservation(PixelPromotion::Sample, || Some((switch, 19))),
+                Some((switch, Some(19))));
+        }
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn pixel_promoted_native_rechecks_after_retention_and_restores_only_changed_draws() {
+        let (before, cmd) = command();
+        let (words, sent) = values(WORD);
+        let base = before.pso;
+        let (mut gpu, mut tracked) = (base, base);
+        let mut binds = Vec::new();
+        for (current, tainted, alias, enabled) in [
+            (base + 1, false, false, true), (base, true, false, true),
+            (base, false, true, true), (base, false, false, false),
+            (base, false, false, true),
+        ] {
+            assert_eq!((gpu, tracked), (base, base));
+            assert!(eligible(cmd, before, before, before.list, &words, Some(&sent), true).is_ok());
+            let (switch, span) = reservation::<()>(PixelPromotion::Native, || unreachable!()).unwrap();
+            if can_enter(current, base, tainted, alias, enabled) && switch {
+                assert!(span.is_none());
+                tracked = base + 5;
+                gpu = tracked;
+                binds.push(gpu);
+                restore_base(&mut tracked, base, || {
+                    gpu = base;
+                    binds.push(gpu);
+                });
+            }
+        }
+        assert_eq!(binds, [base + 5, base]);
+        assert_eq!((gpu, tracked), (base, base));
+        assert!(!can_enter(0, 0, false, false, true));
+    }
+
+    #[test]
+    fn pixel_promoted_actual_guard_restores_once_during_unwind() {
+        use std::cell::Cell;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let calls = Cell::new(0);
+        let gpu = Cell::new(17);
+        let mut tracked = 17;
+        let bind = || {
+            calls.set(calls.get() + 1);
+            gpu.set(3);
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = Restore {
+                tracked: &mut tracked,
+                target: RestoreTarget::Injected(3, &bind),
+            };
+            panic!("injected interruption after changing PSO");
+        }));
+        assert!(result.is_err());
+        assert_eq!((gpu.get(), tracked, calls.get()), (3, 3, 1));
+    }
+
+    #[test]
+    fn pixel_promoted_coverage_counts_each_issue_only_when_recording() {
+        for count_all in [false, true] {
+            let slot = Slot::default();
+            for i in 0..12 {
+                assert_eq!(first_record(&slot.issued[1], count_all), i == 0);
+                assert_eq!(first_record(&slot.rejected[Decline::Binding as usize], count_all), i == 0);
+            }
+            let n = if count_all { 12 } else { 1 };
+            assert_eq!(slot.issued.each_ref().map(|v| v.load(Relaxed)), [0, n]);
+            assert_eq!(slot.rejected.each_ref().map(|v| v.load(Relaxed)), [0, n, 0, 0]);
+        }
     }
 
     #[test]

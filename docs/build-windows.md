@@ -22,6 +22,35 @@ cargo test --locked -p larp-hle --features continuation
 
 The normal Windows release build uses the `continuation` feature. The developer options for measuring alternative renderers are separate and should stay off for a release. Both executables carry the same commit prefix and UTC build stamp. Keep the corresponding replacement shaders and runtime files together. Run the full release gate and independent visual and motion comparisons before promoting a preview to stable.
 
+## Build the 0.9.5 Windows release
+
+The Windows performance package uses a separate, checked build option. Use a clean checkout with VODKA_LOCAL_PREVIEW unset, the release DXC and the x64 NSIS toolchain described below. Set VODKA_LAB_ASD_INCLUDE to the absolute build/native/include directory from [Microsoft.Direct3D.D3D12 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2). The build checks d3d12.h, requires the native shader variants and mesh delivery bridge, and records the header digest. No private cache is required or distributed.
+
+~~~powershell
+.\scripts\build-release.ps1 -WindowsPerformance
+~~~
+
+The portable ZIP and installer share a build ID. Build the standalone updater against that ZIP with the pinned later 0.9.3 ZIP and three directories containing the other verified source pairs. Use the original files named vodka.exe and vodka-launcher.exe. Use a fresh output directory outside the checkout.
+
+~~~powershell
+$inputs = @{
+    Universal = $true
+    OriginalZip = $later093Zip
+    Source092 = $original092
+    Source093Early = $early093
+    Source094 = $original094
+    TargetZip = $releaseZip
+    BuildId = $releaseBuildId
+    Output = $newFolder
+    TargetZipSHA256 = $zipHash
+    EngineSHA256 = $engineHash
+    LauncherSHA256 = $launcherHash
+}
+.\scripts\windows-update\Build-Update.ps1 @inputs
+~~~
+
+Publish the single verified wizard as VODKA-0.9.3-to-0.9.5.exe alongside vodka-win64.zip, VODKA-Setup.exe and SHA256SUMS.txt. This legacy filename lets the earliest 0.9.3 client discover it. Check the hashes against the public GitHub asset digests. Keep all source fixtures, test folders and build logs private.
+
 ## Test the 0.9.4 source preview
 
 See the [pipeline comparison](development/continuation-map.md) for the controlled experiment and [portable build guide](development/local-preview.md) for an isolated package. A local package is unsuitable for the stable update channel. Retain the verified update checks and version policy for any future stable build.

@@ -128,7 +128,12 @@ pub(crate) mod pattern {
         count: Option<Buffer>,
         ordinary: impl FnOnce() -> Decoded,
     ) -> Decoded {
-        if !crate::joint::reuse() {
+        // Reuse the validated immutable plan independently of the streaming
+        // policy. The local profile uses a different decoded-peer strategy.
+        let reuse = crate::joint::reuse();
+        #[cfg(feature = "local-performance")]
+        let reuse = reuse || crate::local_performance::descriptors();
+        if !reuse {
             return ordinary();
         }
         let Some(plan) = plan else {

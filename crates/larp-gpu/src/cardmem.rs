@@ -48,6 +48,10 @@ use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
 
+#[cfg(feature = "compiler-trials")]
+pub mod detail;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) mod rt_view;
 pub(crate) mod placeline;
 mod observed;
 pub use observed::observe_settings;
@@ -327,6 +331,7 @@ pub fn texture_drop() -> u32 {
 /// bands only when it looks at a texture again, which may be seldom.
 /// (LarpCity PR #5691.)
 pub fn band_drop(band: u32) -> u32 {
+    #[cfg(not(feature = "compiler-trials"))]
     BAND_CALLS.fetch_add(1, Relaxed);
     let manual = texture_drop();
     #[cfg(feature = "compiler-trials")]
@@ -336,6 +341,11 @@ pub fn band_drop(band: u32) -> u32 {
     let normal = manual.max(adaptive_drop(PRESSURE_LEVEL.load(ordering) as u32, band));
     #[cfg(feature = "compiler-trials")]
     let normal = budget_trial::choose(manual, normal, band);
+    #[cfg(feature = "compiler-trials")]
+    {
+        detail::record(band, normal);
+        BAND_CALLS.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
     normal
 }
 

@@ -5390,6 +5390,16 @@ impl Upload {
         self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
     }
 
+    /// Only after the last copy has been recorded. The consuming drain
+    /// already owns this reference, including when there are no footprints.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pub(crate) fn into_buffer(self) -> Option<ID3D12Resource> {
+        let (buffer, _, _) = self.from?;
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::UH_MOVE.add(1);
+        Some(buffer)
+    }
+
     /// The upload buffer, and per subresource of the host texture the
     /// footprint of its bytes in it.
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, impl Iterator<Item = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> + '_)> {
@@ -5405,6 +5415,27 @@ impl Upload {
                 (sub, footprint)
             });
         Some((buffer, copies))
+    }
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+impl Upload {
+    pub(crate) fn for_retirement_test(buffer: Option<ID3D12Resource>) -> Self {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let from = buffer.map(|buffer| {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d, width: 16, height: 16, depth: 1,
+                mips: 1, block: 1, samples: 1, element_bytes: 4,
+                swizzle: Swizzle::LINEAR,
+            }).unwrap();
+            let len = layout.size;
+            let shape = Shape {
+                layout, base: 0, held: 0, levels: 1, size: len as usize,
+                runs: vec![(0, len)], len, desc: [0; 14], footprints: OnceLock::new(),
+            };
+            (buffer, 0, Arc::new(shape))
+        });
+        Self { hosted: Hosted::for_compaction_test(0), from }
     }
 }
 

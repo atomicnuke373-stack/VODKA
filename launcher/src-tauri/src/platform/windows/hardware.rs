@@ -7,6 +7,8 @@ pub(super) struct Adapter {
     pub(super) luid: windows::Win32::Foundation::LUID,
     pub gpu: String,
     pub vendor: u32,
+    #[cfg(feature = "windows-performance")]
+    pub device: u32,
     pub vram: usize,
     pub umd: Option<u64>,
 }
@@ -58,12 +60,29 @@ pub(super) fn adapters() -> Vec<Adapter> {
                         .trim_end_matches('\0')
                         .to_owned(),
                     vendor: desc.VendorId,
+                    #[cfg(feature = "windows-performance")]
+                    device: desc.DeviceId,
                     vram: desc.DedicatedVideoMemory,
                     umd,
                 })
             })
             .collect()
     }
+}
+
+// Evaluate the same first hardware adapter as the launcher. A version from a
+// second GPU cannot qualify this one. The core repeats the device check.
+#[cfg(feature = "windows-performance")]
+fn supports_native_experiments(primary: Option<&Adapter>) -> bool {
+    primary.is_some_and(|gpu| {
+        gpu.vendor == 0x10de && gpu.device == 0x2c05
+            && gpu.umd == Some(0x0020_0000_0010_0863) && gpu.vram >= 15 << 30
+    })
+}
+
+#[cfg(feature = "windows-performance")]
+pub(crate) fn native_experiments_available() -> bool {
+    supports_native_experiments(adapters().first())
 }
 
 pub fn detect() -> Hardware {
@@ -146,8 +165,31 @@ mod tests {
             luid: Default::default(),
             gpu: format!("GPU {vendor:x}"),
             vendor,
+            #[cfg(feature = "windows-performance")]
+            device: 0,
             vram: 8 << 30,
             umd,
+        }
+    }
+
+    #[cfg(feature = "windows-performance")]
+    #[test]
+    fn experimental_renderer_needs_the_complete_primary_adapter_match() {
+        let mut first = card(0x10de, Some(0x0020_0000_0010_0863));
+        first.device = 0x2c05;
+        assert!(!supports_native_experiments(None));
+        assert!(!supports_native_experiments(Some(&first)));
+        first.vram = 16 << 30;
+        assert!(supports_native_experiments(Some(&first)));
+        first.vendor = 0x1002;
+        assert!(!supports_native_experiments(Some(&first)));
+        first.vendor = 0x10de;
+        first.device -= 1;
+        assert!(!supports_native_experiments(Some(&first)));
+        first.device += 1;
+        for version in [None, Some(0), Some(0x0020_0000_0010_0864)] {
+            first.umd = version;
+            assert!(!supports_native_experiments(Some(&first)));
         }
     }
 

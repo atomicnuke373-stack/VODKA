@@ -53,6 +53,7 @@ export interface LaunchOptions {
   subrenderWorkers: number
   lazyPipelines: boolean
   prepareMode: 'full' | 'balanced' | 'fast'
+  performanceProfile: 'standard' | 'streaming' | 'reuse' | 'experimental'
   hidePipelineBanner: boolean
   autoMinimize: boolean
   autoRuntimes: boolean
@@ -100,6 +101,8 @@ export interface LinuxOptions {
 }
 
 export interface PlatformFacts {
+  /** Present only on a release with adapter-checked native profiles. */
+  nativeExperiments?: boolean
   updateMode: 'automatic' | 'manual' | 'github'
   archive: string
   profile: boolean

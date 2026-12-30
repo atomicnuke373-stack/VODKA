@@ -52,8 +52,21 @@ pub(crate) mod words;
 pub(crate) mod pixel_shift;
 #[cfg(feature = "compiler-trials")]
 mod mesh_exports;
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+#[path = "draw/ray_masks.rs"]
+mod fixed_writer;
+#[cfg(feature = "local-performance")]
+mod refill;
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod indirect_pixel;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod constant_scan;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod pipeline_holds;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod cbv_reuse;
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+mod pick_stability;
 mod inline_bind;
 mod water;
 
@@ -461,6 +474,13 @@ impl HostViewKey {
     }
 }
 
+/// A cached slot already has a list-owned texture reference. Only a
+/// miss needs a separate reference while making the new descriptor.
+enum TypedView<T = ID3D12Resource> {
+    Found(u32),
+    Make(HostViewKey, T),
+}
+
 /// A slot of a host list's own for a raw view, and what became of the view
 /// ([`State::raw_view`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -830,6 +850,12 @@ fn scene_viewport(views: &[D3D12_VIEWPORT], formats: impl Iterator<Item = u32>) 
 }
 
 pub(crate) fn report_scene_viewport() {
+    // The existing card-time report runs once per reporting interval.
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    {
+        cbv_reuse::coverage::report();
+        pick_stability::report();
+    }
     let sample = SCENE_VIEWPORT.swap(0, Ordering::Relaxed);
     if sample != 0 {
         tracing::info!(width = sample >> 32, height = sample as u32, "card time: geometry viewport");
@@ -973,6 +999,8 @@ pub(crate) struct State {
     /// there last, what describes it, and the list of a transient one
     /// ([`SlotTable`]).
     table_slots: [Vec<SlotTable>; 2],
+    #[cfg(feature = "local-performance")]
+    refills: refill::Index,
     /// The lists of the title's persistent tables, direct-indexed for dense
     /// table indices (`0..PERSISTENT_FAST`), with a hash-map fallback for any
     /// higher index: avoids per-draw hash lookups in `stage_lists`.
@@ -1024,6 +1052,8 @@ pub(crate) struct State {
     upload_blocks: Vec<UploadBlock>,
     #[cfg(feature = "compiler-trials")]
     upload_search: upload_search::Search,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    cbv_window: cbv_reuse::Window,
     /// The host lists the recording was continued on (cuts at waits).
     part: u64,
     /// Vectors a bind fills and empties again ([`Scratch`]).
@@ -1057,6 +1087,8 @@ pub(crate) struct State {
     kept_ptrs: crate::host::FastSet<usize>,
     /// PSO raw pointers whose name has already been recorded on `kept_list`.
     noted_pipelines: crate::host::FastSet<usize>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pipeline_holds: pipeline_holds::Recent,
     /// Buffered free-threaded `IUnknown` holds flushed via `HostList::keep_batch`.
     kept_unk: Vec<KeptUnk>,
     /// Recording, title refresh epoch and buffer sequence.
@@ -1141,6 +1173,8 @@ struct DrawFlags {
     transient_mode: TransientMode,
     unified: bool,
     cbv_scratch_reuse: bool,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    cbv_policy: cbv_reuse::Mode,
     /// [`host_view_cache_enabled`].
     host_view_cache: bool,
 }
@@ -1171,6 +1205,8 @@ impl Default for DrawFlags {
             transient_mode: transient_mode(),
             unified: bind_unified(),
             cbv_scratch_reuse: State::cbv_scratch_reuse_enabled(),
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            cbv_policy: cbv_reuse::draw_mode(),
             host_view_cache: host_view_cache_enabled(),
         }
     }
@@ -2249,25 +2285,58 @@ struct FedTableSrvEntry {
     bias: u32,
     epoch: u16,
     shadow: bool,
+    // The same value is also in spill. Otherwise publish before eviction.
+    #[cfg(feature = "local-performance")]
+    backed: bool,
 }
 const _: () = assert!(std::mem::size_of::<FedTableSrvEntry>() == 32);
+
+#[cfg(not(feature = "local-performance"))]
+type FedSpillKey = (usize, u64, u32);
+
+// The lookup always compares every field. Use a different mix from the
+// two-way index so conflicts there do not also collapse into one map bucket.
+// Select the policy once per epoch, never while the map contains keys.
+#[cfg(feature = "local-performance")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FedSpillKey {
+    heap: usize,
+    at: u64,
+    len: u32,
+    compact: bool,
+}
+#[cfg(feature = "local-performance")]
+impl std::hash::Hash for FedSpillKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        let Self { heap, at, len, compact } = *self;
+        if !compact {
+            return std::hash::Hash::hash(&(heap, at, len), h);
+        }
+        let base = at ^ (heap as u64).rotate_left(17);
+        h.write_u64(base.wrapping_add(u64::from(len).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+    }
+}
 
 /// 2-way set-associative cache (256 sets x 2 ways = 512 entries; each set is one
 /// 64-byte cache line) for fed-heap raw buffer SRVs, avoiding direct-mapped
 /// conflict evictions and redundant `CreateShaderResourceView` UMD calls.
 ///
-/// Behind the ways, `spill` keeps every range the list gave a slot since the
-/// last clear. A way miss alone must not take another slot: each one is held
+/// Together the ways and the spill map keep every range the list gave
+/// a slot since the last clear. The ways always have the newest binding.
+/// A way miss alone must not take another slot: each one is held
 /// until the list's submission has run, so a busy list (thousands of distinct
 /// ranges, more than the ways hold) would take a new slot at every bind of an
 /// evicted range and run the dynamic slots out (#3971). The map keeps
-/// v0.7.6's one slot per range and list.
+/// v0.7.6's retention rule for evicted ranges.
 struct FedTableSrvCache {
     entries: Box<[[FedTableSrvEntry; 2]; 256]>,
     mru: [u8; 256],
     epoch: u16,
+    #[cfg(feature = "local-performance")]
+    defer_spill: bool,
     /// `(heap, at, len)` -> `(slot, bias, shadow)`, cleared with the ways.
-    spill: crate::host::FastMap<(usize, u64, u32), (u32, u32, bool)>,
+    spill: crate::host::FastMap<FedSpillKey, (u32, u32, bool)>,
 }
 
 impl Default for FedTableSrvCache {
@@ -2276,12 +2345,31 @@ impl Default for FedTableSrvCache {
             entries: Box::new([[FedTableSrvEntry::default(); 2]; 256]),
             mru: [0; 256],
             epoch: 1,
+            #[cfg(feature = "local-performance")]
+            defer_spill: false,
             spill: Default::default(),
         }
     }
 }
 
 impl FedTableSrvCache {
+    #[cfg(not(feature = "local-performance"))]
+    #[inline]
+    fn spill_key(&self, key: (usize, u64, u32)) -> FedSpillKey {
+        key
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[inline]
+    fn spill_key(&self, (heap, at, len): (usize, u64, u32)) -> FedSpillKey {
+        FedSpillKey {
+            heap,
+            at,
+            len,
+            compact: self.defer_spill,
+        }
+    }
+
     #[inline]
     fn index((heap, at, len): (usize, u64, u32)) -> usize {
         let key = at ^ (heap as u64).rotate_left(23) ^ u64::from(len).rotate_left(41);
@@ -2290,6 +2378,10 @@ impl FedTableSrvCache {
 
     #[inline]
     fn get(&mut self, key: (usize, u64, u32), in_bundle: bool) -> Option<(u32, u32)> {
+        #[cfg(feature = "local-performance")]
+        if self.defer_spill {
+            return self.get_deferred(key, in_bundle);
+        }
         let idx = Self::index(key);
         let ways = &self.entries[idx];
         for (i, e) in ways.iter().enumerate() {
@@ -2301,7 +2393,7 @@ impl FedTableSrvCache {
                 return Some((e.slot, e.bias));
             }
         }
-        let &(slot, bias, shadow) = self.spill.get(&key)?;
+        let &(slot, bias, shadow) = self.spill.get(&self.spill_key(key))?;
         if in_bundle && !shadow {
             return None;
         }
@@ -2311,8 +2403,22 @@ impl FedTableSrvCache {
 
     #[inline]
     fn insert(&mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool) {
+        #[cfg(feature = "local-performance")]
+        if self.defer_spill {
+            // Once many ranges have spilled, resume write-through for new
+            // entries. Older unmirrored entries still publish when displaced.
+            const MIRROR_AFTER: usize = 48;
+            let save = self.spill.len() >= MIRROR_AFTER;
+            self.front_deferred::<false>(key, slot, bias, shadow, save);
+            if !save {
+                return;
+            }
+        } else {
+            self.front(key, slot, bias, shadow);
+        }
+        #[cfg(not(feature = "local-performance"))]
         self.front(key, slot, bias, shadow);
-        self.spill.insert(key, (slot, bias, shadow));
+        self.spill.insert(self.spill_key(key), (slot, bias, shadow));
     }
 
     #[inline]
@@ -2331,12 +2437,103 @@ impl FedTableSrvCache {
         } else {
             usize::from(self.mru[idx] ^ 1)
         };
-        ways[way] = FedTableSrvEntry { heap, at, len, slot, bias, shadow, epoch: self.epoch };
+        ways[way] = FedTableSrvEntry {
+            heap, at, len, slot, bias, shadow, epoch: self.epoch,
+            #[cfg(feature = "local-performance")]
+            backed: true,
+        };
+        self.mru[idx] = way as u8;
+    }
+
+    // Keep the two-way hit in the caller. Map insertions remain separate.
+    #[cfg(feature = "local-performance")]
+    #[inline(always)]
+    fn get_deferred(&mut self, key: (usize, u64, u32), in_bundle: bool) -> Option<(u32, u32)> {
+        let idx = Self::index(key);
+        let ways = &self.entries[idx];
+        for (i, e) in ways.iter().enumerate() {
+            if e.epoch == self.epoch && (e.heap, e.at, e.len) == key {
+                // A direct-only update can hide an older map entry. Never
+                // consult that entry for a bundle after a matching way.
+                if in_bundle & !e.shadow {
+                    return None;
+                }
+                self.mru[idx] = i as u8;
+                return Some((e.slot, e.bias));
+            }
+        }
+        // A key can leave a set only after its two ways have filled.
+        // Neither way can be emptied until the map is cleared too.
+        if ways[1].epoch != self.epoch {
+            return None;
+        }
+        let &(slot, bias, shadow) = self.spill.get(&self.spill_key(key))?;
+        if in_bundle & !shadow {
+            return None;
+        }
+        self.front_deferred::<true>(key, slot, bias, shadow, true);
+        Some((slot, bias))
+    }
+
+    // A refill follows an exact miss in both ways and a hit in spill.
+    // In that case both ways are live and the victim is always the LRU.
+    #[cfg(feature = "local-performance")]
+    #[inline]
+    fn front_deferred<const REFILL: bool>(
+        &mut self, key: (usize, u64, u32), slot: u32, bias: u32, shadow: bool, saved: bool,
+    ) {
+        let (heap, at, len) = key;
+        let idx = Self::index(key);
+        let ways = &mut self.entries[idx];
+        let way = if !REFILL && (ways[0].epoch != self.epoch
+            || (ways[0].heap, ways[0].at, ways[0].len) == key)
+        {
+            0
+        } else if !REFILL && (ways[1].epoch != self.epoch
+            || (ways[1].heap, ways[1].at, ways[1].len) == key)
+        {
+            1
+        } else {
+            let way = usize::from(self.mru[idx] ^ 1);
+            let evicted = ways[way];
+            if !evicted.backed {
+                debug_assert_eq!(evicted.epoch, self.epoch);
+                let previous = FedSpillKey {
+                    heap: evicted.heap,
+                    at: evicted.at,
+                    len: evicted.len,
+                    compact: self.defer_spill,
+                };
+                self.spill.insert(previous, (evicted.slot, evicted.bias, evicted.shadow));
+            }
+            way
+        };
+        ways[way] = FedTableSrvEntry {
+            heap,
+            at,
+            len,
+            slot,
+            bias,
+            shadow,
+            epoch: self.epoch,
+            backed: saved,
+        };
         self.mru[idx] = way as u8;
     }
 
     fn clear(&mut self) {
+        #[cfg(feature = "local-performance")]
+        self.reset(crate::local_performance::descriptors());
+        #[cfg(not(feature = "local-performance"))]
+        self.reset(false);
+    }
+
+    fn reset(&mut self, _defer_spill: bool) {
         self.spill.clear();
+        #[cfg(feature = "local-performance")]
+        {
+            self.defer_spill = _defer_spill;
+        }
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.entries.fill([FedTableSrvEntry::default(); 2]);
@@ -2747,8 +2944,27 @@ struct PromotedStageEntry {
 impl PromotedStageEntry {
     #[inline]
     fn matches_tables(&self, roots: &[Root], table_slots: &[SlotTable], transient_fill_gen: u64) -> bool {
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        let approved = crate::local_performance::descriptors;
+        #[cfg(not(all(feature = "local-performance", not(feature = "continuation"))))]
+        let approved = || false;
+        self.matches_tables_with(transient_fill_gen, approved, |slot| {
+            snapshot_table_slot(roots, table_slots, slot, transient_fill_gen)
+        })
+    }
+
+    #[inline(always)]
+    fn matches_tables_with(
+        &self, transient_fill_gen: u64, mut approved: impl FnMut() -> bool,
+        mut read: impl FnMut(u8) -> Option<PromotedTableSnapshot>,
+    ) -> bool {
         for snap in &self.tables[..usize::from(self.table_count)] {
-            let Some(now) = snapshot_table_slot(roots, table_slots, snap.slot, transient_fill_gen) else {
+            // A transient slot now has the current ring generation. A persistent
+            // replacement cannot match this snapshot even if its write count does.
+            if !snap.persistent && snap.version != transient_fill_gen && approved() {
+                return false;
+            }
+            let Some(now) = read(snap.slot) else {
                 return false;
             };
             if now != *snap {
@@ -3773,10 +3989,10 @@ pub(crate) mod upload_search {
 
     pub(super) fn mode() -> Mode {
         *MODE.get_or_init(|| {
-            if crate::joint::active() {
+            if crate::joint::rendering() {
                 return if crate::joint::auditing() { Mode::Audit } else { Mode::Fast };
             }
-            if cfg!(feature = "continuation") {
+            if cfg!(feature = "native-profile") {
                 return Mode::Off;
             }
             let Ok(asked) = std::env::var(FLAG) else {
@@ -3801,7 +4017,7 @@ pub(crate) mod upload_search {
     impl ListRole {
         #[inline]
         fn current() -> Mode {
-            if !crate::joint::active() {
+            if !crate::joint::rendering() {
                 Mode::Off
             } else if crate::joint::auditing() {
                 Mode::Audit
@@ -4329,7 +4545,7 @@ pub(crate) mod upload_search {
 
     fn report_consumers() {
         if !crate::joint::auditing() {
-            if crate::joint::active() && SINGLE_USED.load(Relaxed) {
+            if crate::joint::rendering() && SINGLE_USED.load(Relaxed) {
                 static ANNOUNCED: std::sync::Once = std::sync::Once::new();
                 ANNOUNCED
                     .call_once(|| tracing::info!("upload consumers v1 single shortcut executed"));
@@ -4965,6 +5181,10 @@ impl State {
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
         self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse);
+        // All published slot lists were just returned. Keep the recording's
+        // trial choice, but let new ranges start at the bottom of the ring.
+        #[cfg(feature = "local-performance")]
+        { self.refills = refill::Index::new(self.refills.active); }
         self.built_pool.recycle_fast(&mut self.persistent_fast, &mut self.persistent_used);
         for (_, built) in self.persistent.drain() {
             self.built_pool.recycle(built);
@@ -5310,6 +5530,9 @@ impl Demand {
 #[derive(Default)]
 struct SlotTable {
     table: u64,
+    /// Exclusive end at last transient publication. Never a validity proof.
+    #[cfg(feature = "local-performance")]
+    published_end: u64,
     described: Described,
     used: bool,
     built: Box<Built>,
@@ -5320,6 +5543,8 @@ impl SlotTable {
     /// used since it was last emptied.
     fn reuse(&mut self) {
         if std::mem::take(&mut self.used) {
+            #[cfg(feature = "local-performance")]
+            { self.published_end = 0; }
             self.built.reuse();
         }
     }
@@ -7350,13 +7575,15 @@ struct Picked<T = crate::shadow::Shadow> {
 
 impl<T> Picked<T> {
     fn same(&self, other: &Self) -> bool {
-        self.entry == other.entry
-            && self.watch == other.watch
-            && match (&self.copy, &other.copy) {
-                (None, None) => true,
-                (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
-                _ => false,
-            }
+        self.entry == other.entry && self.watch == other.watch && self.same_copy(other)
+    }
+
+    fn same_copy(&self, other: &Self) -> bool {
+        match (&self.copy, &other.copy) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1 && a.2 == b.2,
+            _ => false,
+        }
     }
 }
 
@@ -7472,6 +7699,8 @@ impl WatchSlots {
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
 struct Picks<T = crate::shadow::Shadow> {
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    stability: pick_stability::Pass,
     passes: u64,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
@@ -7506,6 +7735,8 @@ struct Picks<T = crate::shadow::Shadow> {
 impl<T> Default for Picks<T> {
     fn default() -> Self {
         Self {
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            stability: Default::default(),
             passes: 0,
             seq: 0,
             ended: 0,
@@ -7695,13 +7926,18 @@ impl<T> Picks<T> {
                 self.views -= 1;
             }
         }
-        if let HashEntry::Occupied(mut watch) = self.by_watch.entry(was.watch)
+        self.remove_watch(slot, was.watch);
+        Some(was)
+    }
+
+    #[inline]
+    fn remove_watch(&mut self, slot: u32, range: (u64, u64)) {
+        if let HashEntry::Occupied(mut watch) = self.by_watch.entry(range)
             && watch.get_mut().remove(slot)
         {
             watch.remove();
-            self.unindex_watch(was.watch);
+            self.unindex_watch(range);
         }
-        Some(was)
     }
 
     fn put(&mut self, slot: u32, picked: Picked<T>) {
@@ -7734,14 +7970,19 @@ impl<T> Picks<T> {
             }
             self.views += 1;
         }
-        match self.by_watch.entry(picked.watch) {
+        self.add_watch(slot, picked.watch);
+        self.slots.insert(slot, picked);
+    }
+
+    #[inline]
+    fn add_watch(&mut self, slot: u32, range: (u64, u64)) {
+        match self.by_watch.entry(range) {
             HashEntry::Occupied(mut watch) => watch.get_mut().insert(slot),
             HashEntry::Vacant(watch) => {
                 watch.insert(WatchSlots::new(slot));
-                self.index_watch(picked.watch);
+                self.index_watch(range);
             }
         }
-        self.slots.insert(slot, picked);
     }
 
     /// A held descriptor still reads its old span. Skip the sweep check
@@ -7764,9 +8005,19 @@ impl<T> Picks<T> {
     /// Updates `slot` to `now`, skipping all index/span mutations when nothing
     /// changed.
     fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
-        match (self.slots.get(&slot), now.as_ref()) {
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        let prior = self.slots.get_mut(&slot);
+        #[cfg(not(all(feature = "local-performance", not(feature = "continuation"))))]
+        let prior = self.slots.get(&slot);
+        match (prior, now.as_ref()) {
             (None, None) => return,
             (Some(was), Some(next)) if was.same(next) => return,
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            (Some(was), Some(next)) if self.stability.enabled && was.copy.is_some() && was.same_copy(next) => {
+                let entry = std::mem::replace(&mut was.entry, next.entry);
+                let watch = std::mem::replace(&mut was.watch, next.watch);
+                return self.reindex_metadata(slot, entry, watch, next);
+            }
             _ => {}
         }
         self.take(slot);
@@ -7979,6 +8230,8 @@ const HAD_INLINE_WORDS: usize = 32;
 struct SentSlot {
     value: u64,
     kind: Option<Arg>,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    constant_index: u8,
 }
 
 /// Stored words for a root-constants parameter (typically 1-2 per pipeline),
@@ -8022,6 +8275,24 @@ impl ConstWords {
     }
 }
 
+/// First and last differing words in two equal-length copies of a parameter.
+#[inline]
+fn scalar_span(prev: &[u32], values: &[u32]) -> Option<(usize, usize)> {
+    debug_assert_eq!(prev.len(), values.len());
+    let mut lo = 0;
+    while lo < values.len() && prev[lo] == values[lo] {
+        lo += 1;
+    }
+    if lo == values.len() {
+        return None;
+    }
+    let mut hi = values.len() - 1;
+    while hi > lo && prev[hi] == values[hi] {
+        hi -= 1;
+    }
+    Some((lo, hi))
+}
+
 /// The root arguments the host list has, by bind point (graphics, compute)
 /// and root parameter, as the binds sent them under the root signature set
 /// there ([`State::host_roots`]): a bind sends an argument only if it is
@@ -8051,6 +8322,8 @@ struct Sent {
     visited: u64,
     /// Constant word buffers only for root params bound as `Arg::Constants`.
     const_params: [Vec<(u32, ConstWords)>; 2],
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    constant_scan: constant_scan::Mode,
 }
 
 impl Default for Sent {
@@ -8062,6 +8335,8 @@ impl Default for Sent {
             epochs: [(0, 0, 0, 0); 2],
             visited: 0,
             const_params: [Vec::new(), Vec::new()],
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            constant_scan: constant_scan::Mode::configured(),
         }
     }
 }
@@ -8164,7 +8439,7 @@ impl Sent {
     }
 
     #[cfg(feature = "compiler-trials")]
-    fn confirmed_shift_zero(&self, list: u64, param: u32, index: u32, dwords: u32) -> bool {
+    fn confirmed_shift_image(&self, list: u64, param: u32, index: u32, dwords: u32) -> Option<&[u32]> {
         if self.epochs[1].0 != list
             || param >= 64
             || index >= dwords
@@ -8174,14 +8449,18 @@ impl Sent {
             || self.dirty[1] & (1u64 << param) != 0
             || self.slots[1][param as usize].kind != Some(Arg::Constants)
         {
-            return false;
+            return None;
         }
         let mut matches = self.const_params[1].iter().filter(|(p, _)| *p == param);
-        let Some((_, words)) = matches.next() else {
-            return false;
-        };
+        let (_, words) = matches.next()?;
         let words = words.words();
-        words.len() == dwords as usize && words[index as usize] == 0 && matches.next().is_none()
+        (words.len() == dwords as usize && words[index as usize] == 0 && matches.next().is_none())
+            .then_some(words)
+    }
+
+    #[cfg(feature = "compiler-trials")]
+    fn confirmed_shift_zero(&self, list: u64, param: u32, index: u32, dwords: u32) -> bool {
+        self.confirmed_shift_image(list, param, index, dwords).is_some()
     }
 
     #[inline]
@@ -8204,6 +8483,12 @@ impl Sent {
     #[inline]
     fn const_words_mut(&mut self, bp: usize, param: u32) -> &mut ConstWords {
         let list = &mut self.const_params[bp];
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if list.len() > 1 && self.constant_scan.indexed()
+            && let Some(slot) = self.slots[bp].get_mut(param as usize)
+        {
+            return constant_scan::words_at(list, param, &mut slot.constant_index);
+        }
         if let Some(pos) = list.iter().position(|(p, _)| *p == param) {
             return &mut list[pos].1;
         }
@@ -8260,21 +8545,19 @@ impl Sent {
             let bit = 1u64 << param;
             let was_const = self.valid[bp] & bit != 0 && self.slots[bp][param as usize].kind == Some(Arg::Constants);
             if was_const {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let scan = self.constant_scan;
                 let cw = self.const_words_mut(bp, param);
                 let prev = cw.words();
                 if prev.len() == values.len() {
-                    let mut lo = 0usize;
-                    while lo < values.len() && prev[lo] == values[lo] {
-                        lo += 1;
-                    }
-                    if lo == values.len() {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    let changed = scan.span(prev, values);
+                    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                    let changed = scalar_span(prev, values);
+                    let Some((lo, hi)) = changed else {
                         add(N::RootConstantsSame, 1);
                         return;
-                    }
-                    let mut hi = values.len() - 1;
-                    while hi > lo && prev[hi] == values[hi] {
-                        hi -= 1;
-                    }
+                    };
                     let span = (hi - lo + 1) as u32;
                     cw.words_mut()[lo..=hi].copy_from_slice(&values[lo..=hi]);
                     add(N::RootConstants, 1);
@@ -8371,6 +8654,8 @@ struct DrawSample {
     padding: Option<(padding::Case, usize)>,
     pixel: Option<pixel_shift::Ticket>,
     exports: Option<mesh_exports::Ticket>,
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    mesh_capture: crate::local_performance::coverage::MeshCapture,
     indirect_pixel: Option<indirect_pixel::Ticket>,
     indirect: bool,
     selected: Option<(&'static str, u64, usize)>,
@@ -8615,6 +8900,8 @@ impl State {
             transient_tables,
             root_uav_slots,
             table_slots,
+            #[cfg(feature = "local-performance")]
+            refills,
             persistent_fast,
             persistent_used,
             persistent,
@@ -8635,6 +8922,8 @@ impl State {
             upload_blocks,
             #[cfg(feature = "compiler-trials")]
             upload_search,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            cbv_window,
             part,
             scratch,
             memo,
@@ -8648,6 +8937,8 @@ impl State {
             kept_list,
             kept_ptrs,
             noted_pipelines,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            pipeline_holds,
             kept_unk,
             cbv_cache_key,
             cbv_epoch,
@@ -8735,6 +9026,8 @@ impl State {
         transient_tables.invalidate();
         root_uav_slots.reuse();
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        #[cfg(feature = "local-performance")]
+        { *refills = refill::Index::default(); }
         built_pool.recycle_fast(persistent_fast, persistent_used);
         for (_, built) in persistent.drain() {
             built_pool.recycle(built);
@@ -8757,6 +9050,10 @@ impl State {
         *mesh_drained = (0, 0);
         *tables_gone = false;
         upload_blocks.reuse();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        {
+            *cbv_window = Default::default();
+        }
         #[cfg(feature = "compiler-trials")]
         {
             *upload_search = Default::default();
@@ -8774,6 +9071,8 @@ impl State {
         *kept_list = 0;
         kept_ptrs.clear();
         noted_pipelines.clear();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        pipeline_holds.clear();
         kept_unk.reuse();
         *cbv_cache_key = Default::default();
         *cbv_epoch = 0;
@@ -8901,6 +9200,8 @@ impl State {
             transient_tables: _,
             root_uav_slots: _,
             table_slots,
+            #[cfg(feature = "local-performance")]
+            refills,
             persistent_fast: _,
             persistent_used: _,
             persistent: _,
@@ -8921,6 +9222,8 @@ impl State {
             upload_blocks: _,
             #[cfg(feature = "compiler-trials")]
             upload_search: _,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            cbv_window: _,
             part: _,
             scratch: _,
             memo: _,
@@ -8934,6 +9237,8 @@ impl State {
             kept_list: _,
             kept_ptrs: _,
             noted_pipelines: _,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            pipeline_holds: _,
             kept_unk: _,
             cbv_cache_key: _,
             cbv_epoch: _,
@@ -9023,6 +9328,8 @@ impl State {
         views.reuse();
         // The tables the title bound: a new list has none bound.
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        #[cfg(feature = "local-performance")]
+        { *refills = refill::Index::default(); }
         // Only adjacent indirect executions of one recording share a clamp.
         *clamp_run = None;
     }
@@ -9036,16 +9343,75 @@ impl State {
     }
 
     #[inline]
+    fn select_kept_list(&mut self, list_id: u64) {
+        if self.kept_list != list_id {
+            self.kept_list = list_id;
+            self.kept_ptrs.clear();
+            self.noted_pipelines.clear();
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            self.pipeline_holds.clear();
+            self.kept_unk.clear();
+        }
+    }
+
+    #[inline]
     fn keep_unk(&mut self, list: &HostList, id: usize, unk: Option<&windows::core::IUnknown>) {
         if self.kept_ptrs.insert(id)
             && let Some(unk) = unk
         {
-            if self.kept_list == list.id() {
-                self.kept_unk.push(KeptUnk(id, unk.clone()));
-            } else {
-                list.keep(unk);
-            }
+            self.queue_unk(list, id, unk);
         }
+    }
+
+    #[inline]
+    fn queue_unk(&mut self, list: &HostList, id: usize, unk: &windows::core::IUnknown) {
+        if self.kept_list == list.id() {
+            self.kept_unk.push(KeptUnk(id, unk.clone()));
+        } else {
+            list.keep(unk);
+        }
+    }
+
+    #[inline]
+    fn fused_records(&self) -> bool {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        { self.pipeline_holds.fused() }
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        { false }
+    }
+
+    #[inline]
+    fn held_object(&self, id: usize) -> bool {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.pipeline_holds.fused() {
+            return self.recorded_hold(id);
+        }
+        self.kept_ptrs.contains(&id)
+    }
+
+    #[inline]
+    fn named_pipeline(&self, id: usize) -> bool {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.pipeline_holds.fused() {
+            return self.recorded_name(id);
+        }
+        self.noted_pipelines.contains(&id)
+    }
+
+    #[cfg(feature = "compiler-trials")]
+    #[inline]
+    fn retain_variant(
+        &mut self, list: &HostList, id: usize, name: &Arc<str>, unk: &windows::core::IUnknown,
+    ) {
+        #[cfg(not(feature = "continuation"))]
+        if self.pipeline_holds.fused() {
+            self.record_pipeline(list, id, name, Some(unk));
+            return;
+        }
+        if self.noted_pipelines.insert(id) {
+            list.used_pipeline(name);
+        }
+        self.keep_unk(list, id, Some(unk));
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -9053,6 +9419,10 @@ impl State {
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
             self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if self.flags.cbv_policy.has_window() {
+                self.cbv_window.append(self.upload_blocks.len(), at, len);
+            }
             #[cfg(feature = "compiler-trials")]
             {
                 self.upload_search
@@ -9417,31 +9787,103 @@ impl State {
     /// [`Self::set_table`] with the fill noted taken already
     /// (`crate::tablefill::noted`, on the thread that filled it: a list
     /// written down is translated on another, `crate::list::thin`).
+    #[inline(always)]
     pub(crate) fn set_table_noted(&mut self, compute: bool, slot: u32, handle: u64, noted: Option<u64>) {
+        let Some(layout) = noted else {
+            return self.bind_no_fill(compute, slot, handle);
+        };
+        #[cfg(feature = "local-performance")]
+        if self.refills.active {
+            return self.bind_table::<true>(compute, slot, handle, layout);
+        }
+        self.bind_table::<false>(compute, slot, handle, layout);
+    }
+
+    #[inline(always)]
+    fn bind_no_fill(&mut self, compute: bool, slot: u32, handle: u64) {
         let s = slot as usize;
-        if self.flags.unified && let Some(layout) = noted {
+        let slots = &mut self.table_slots[usize::from(compute)];
+        if slots.len() <= s {
+            slots.resize_with(s + 1, SlotTable::default);
+        }
+        let at = &mut slots[s];
+        at.used = true;
+        if at.table != handle || at.described == Described::None {
+            at.built.prior |= at.built.made;
+            (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+        }
+        set(self.roots(compute), slot, Root::Table(handle));
+    }
+
+    #[inline(always)]
+    fn bind_table<const INDEXED: bool>(&mut self, compute: bool, slot: u32, handle: u64, layout: u64) {
+        let s = slot as usize;
+        #[cfg(feature = "local-performance")]
+        let scan = !INDEXED || !self.refills.beyond(handle);
+        #[cfg(not(feature = "local-performance"))]
+        let scan = true;
+        if self.flags.unified && scan {
             // A refill through another root (even the other bind point)
             // can replace just part of a standing table. Keep its carry
             // candidate, but require a new striped snapshot on next use.
             let mut end = None;
-            for (bp, slots) in self.table_slots.iter_mut().enumerate() {
-                for (index, old) in slots.iter_mut().enumerate() {
-                    if (bp, index) == (usize::from(compute), s)
-                        || !matches!(old.described, Described::Transient(_))
-                        // Both transient counts are u16. Reject distant tables
-                        // from the inline fields before following the Built box.
-                        || old.table.abs_diff(handle) >= u64::from(u16::MAX) * 32
-                        || end.is_some_and(|end| old.table >= end)
-                        || !old.built.made
-                        || handle >= old.table.saturating_add(u64::from(old.built.count) * 32)
-                    {
-                        continue;
+            #[inline(always)]
+            fn check<const INDEXED: bool>(old: &mut SlotTable, handle: u64, layout: u64, end: &mut Option<u64>) {
+                #[cfg(feature = "local-performance")]
+                let exhausted = INDEXED && handle >= old.published_end;
+                #[cfg(not(feature = "local-performance"))]
+                let exhausted = false;
+                if !matches!(old.described, Described::Transient(_))
+                    // Both transient counts are u16. Reject distant tables
+                    // from the inline fields before following the Built box.
+                    || old.table.abs_diff(handle) >= u64::from(u16::MAX) * 32
+                    || end.is_some_and(|end| old.table >= end)
+                    || exhausted
+                    || !old.built.made
+                    || handle >= old.table.saturating_add(u64::from(old.built.count) * 32)
+                {
+                    return;
+                }
+                let end = *end.get_or_insert_with(|| crate::tablefill::transient_slots(layout)
+                    .map_or(u64::MAX, |n| handle.saturating_add(u64::from(n) * 32)));
+                if old.table < end {
+                    old.built.prior = true;
+                    old.built.made = false;
+                    #[cfg(feature = "local-performance")]
+                    { old.published_end = 0; }
+                }
+            }
+            if !INDEXED {
+                for (bp, slots) in self.table_slots.iter_mut().enumerate() {
+                    for (index, old) in slots.iter_mut().enumerate() {
+                        if (bp, index) != (usize::from(compute), s) {
+                            check::<false>(old, handle, layout, &mut end);
+                        }
                     }
-                    let end = *end.get_or_insert_with(|| crate::tablefill::transient_slots(layout)
-                        .map_or(u64::MAX, |n| handle.saturating_add(u64::from(n) * 32)));
-                    if old.table < end {
-                        old.built.prior = true;
-                        old.built.made = false;
+                }
+            }
+            #[cfg(feature = "local-performance")]
+            if INDEXED {
+                let target = (usize::from(compute), s);
+                if s == 0 && self.table_slots[0].len() <= 1 && self.table_slots[1].len() <= 1 {
+                    if let Some(old) = self.table_slots[usize::from(!compute)].first_mut() {
+                        check::<INDEXED>(old, handle, layout, &mut end);
+                    }
+                } else {
+                    for (bp, slots) in self.table_slots.iter_mut().enumerate() {
+                        if let Some(mut bits) = self.refills.candidates(bp, slots.len(), handle, target) {
+                            while bits != 0 {
+                                let index = bits.trailing_zeros() as usize;
+                                check::<INDEXED>(&mut slots[index], handle, layout, &mut end);
+                                bits &= bits - 1;
+                            }
+                            continue;
+                        }
+                        for (index, old) in slots.iter_mut().enumerate() {
+                            if handle < old.published_end && (bp, index) != target {
+                                check::<false>(old, handle, layout, &mut end);
+                            }
+                        }
                     }
                 }
             }
@@ -9452,25 +9894,20 @@ impl State {
         }
         let at = &mut slots[s];
         at.used = true;
-        if let Some(layout) = noted {
-            // Preserve an existing standing/prior transient list across
-            // redundant set_table calls without an intervening draw or after
-            // an intervening persistent/unfilled bind at the same root slot.
-            at.built.prior |= at.built.made;
-            // A ring refill can overwrite a table still bound through any
-            // other slot, including the other graphics/compute root set.
-            // StagedMemo is keyed by record and carried words within its
-            // scope, so its answers are independent of the ring address.
-            let cache = &mut self.promoted_stage_cache;
-            cache.transient_fill_gen = cache.transient_fill_gen.wrapping_add(1);
-            if cache.transient_fill_gen == 0 {
-                cache.bump_generation();
-            }
-            (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
-        } else if at.table != handle || at.described == Described::None {
-            at.built.prior |= at.built.made;
-            (at.table, at.described, at.built.made) = (handle, crate::tablefill::unfilled(handle), false);
+        // Preserve an existing standing/prior transient list across
+        // redundant set_table calls without an intervening draw or after
+        // an intervening persistent/unfilled bind at the same root slot.
+        at.built.prior |= at.built.made;
+        // A ring refill can overwrite a table still bound through any
+        // other slot, including the other graphics/compute root set.
+        // StagedMemo is keyed by record and carried words within its
+        // scope, so its answers are independent of the ring address.
+        let cache = &mut self.promoted_stage_cache;
+        cache.transient_fill_gen = cache.transient_fill_gen.wrapping_add(1);
+        if cache.transient_fill_gen == 0 {
+            cache.bump_generation();
         }
+        (at.table, at.described, at.built.made) = (handle, Described::Transient(layout), false);
         set(self.roots(compute), slot, Root::Table(handle));
     }
 
@@ -10084,6 +10521,8 @@ impl State {
             // Its geometry stage or zero-GS expansion assumes rectangle lists.
             once!("rectangle pipeline: drawn with another topology");
         }
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        let before_quad = p;
         let (p, hidden) = self.quad_pipeline(p);
         #[cfg(feature = "compiler-trials")]
         let selected = if let Some(trial) = p.draw_trial.as_ref()
@@ -10213,9 +10652,11 @@ impl State {
                 || selected.is_some() || padding.is_some() || pixel.is_some()
                 || p.trial.is_some() || p.draw_trial.is_some() || p.pixel_trial.is_some()
                 || p.raw.is_some() || p.padding.is_some() || p.bias.is_some()
-                || p.bind_trace.is_some() || crate::rrraw::configured() || crate::rrraw::armed()
+                || p.bind_trace.is_some()
             {
                 Some(End::Variant)
+            } else if let Some(reason) = crate::host::twins27::draw_stop(p) {
+                Some(reason)
             } else if p.stages.is_empty() || p.stages.len() > 2 || p.stages.iter().any(|stage| {
                 let t = stage.translated();
                 !matches!(stage.shader.stage, "vertex" | "pixel" | "mesh") || t.replaced || t.stores || t.stores_images
@@ -10252,6 +10693,14 @@ impl State {
             }
             if p.mesh_exports.is_some() && (sample.direct || sample.indirect) {
                 sample.exports = mesh_exports::Ticket::capture(self, list, p, sample, hidden);
+            }
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            if sample.indirect && before_quad.mesh_exports.is_some() && crate::local_performance::combined::profiling() {
+                // Only quad_pipeline can substitute a pipeline here. Record
+                // the actual choice, not a prediction from the mask or cache.
+                sample.mesh_capture = crate::local_performance::coverage::MeshCapture::after_bind(
+                    !std::ptr::eq(before_quad, p), p.mesh_exports.is_some(), sample.exports.is_some(),
+                );
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -10608,14 +11057,34 @@ impl State {
             }
             self.host_roots[usize::from(compute)] = root;
             self.sent.begin(compute, sent_epochs);
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
+            self.select_kept_list(list_id);
             // Root signatures shared by consecutive PSOs are already held.
-            self.keep_unk(list, root, p.root_unk.as_ref());
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let known_root = p.root_unk.is_some() && self.pipeline_holds.has_root(root);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let known_root = false;
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            let known_root = known_root && self.confirm_record_hint(root, false);
+            if known_root {
+                #[cfg(feature = "diagnostics")]
+                crate::trial_counts::PSO_ROOT.add(1);
+                debug_assert!(self.held_object(root));
+            } else {
+                if self.fused_records() {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    if let Some(unk) = p.root_unk.as_ref() {
+                        self.record_root(list, root, unk);
+                    } else {
+                        list.keep(&p.root);
+                    }
+                } else {
+                    self.keep_unk(list, root, p.root_unk.as_ref());
+                }
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                if p.root_unk.is_some() {
+                    self.pipeline_holds.recorded_root(root);
+                }
+            }
         } else {
             self.sent.sync_epochs(compute, sent_epochs, p.write_sensitive_params, p.rtas_params);
         }
@@ -10628,25 +11097,32 @@ impl State {
             .map_or((pso, first), |alt| (&alt.pso, &alt.first));
         if self.host_pipeline != pso.as_raw() as usize {
             let list_id = list.id();
-            if self.kept_list != list_id {
-                self.kept_list = list_id;
-                self.kept_ptrs.clear();
-                self.noted_pipelines.clear();
-                self.kept_unk.clear();
-            }
+            self.select_kept_list(list_id);
             // SAFETY: an open list and a live pipeline. A PSO's first bind is
             // not run on two threads at once (`FirstBind`, #2624).
             let set_pipeline = || unsafe { l.SetPipelineState(pso) };
-            if let Some(trace) = &p.bind_trace {
+            if let Some(trace) = p.bind_trace.as_deref() {
                 // Keep the outer timer for contention. Time the API inside
                 // the first-bind guard so waiting cannot train a warm-up.
+                #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                let mut window = crate::trial_counts::bind_windows::Window::default();
                 let mut api_us = 0;
+                let mut wait = crate::pipeline::host::BindWait::default();
                 let timed = || {
-                    api_us = first.run(pso.as_raw() as usize, || {
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    window.begin();
+                    api_us = first.run_traced(pso.as_raw() as usize, &mut wait, || {
+                        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                        window.enter();
                         let start = std::time::Instant::now();
                         set_pipeline();
-                        start.elapsed().as_micros() as u64
+                        let elapsed = start.elapsed().as_micros() as u64;
+                        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                        window.leave();
+                        elapsed
                     });
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    window.end();
                 };
                 let (bind, elapsed_us) = if compute {
                     trace.measure(timed)
@@ -10657,12 +11133,18 @@ impl State {
                     // The trace name and first-use classification belong to
                     // the base description. Do not train it from a variant.
                     let variant = !std::ptr::eq(pso, &p.pso);
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    window.publish(elapsed_us, compute, bind, variant, trace.prewarmed && !variant, wait.state);
                     tracing::info!(
                         elapsed_us,
                         api_us,
+                        guard = wait.state,
+                        guard_us = wait.us,
+                        guard_slots = wait.stripes,
                         bind,
                         variant,
                         kind = if compute { "compute" } else { "graphics" },
+                        command_list = if list.compute { "compute" } else { "direct" },
                         prewarmed = trace.prewarmed && !variant,
                         list = list_id,
                         pso = format_args!("{:p}", if compute { p.pso.as_raw() } else { pso.as_raw() }),
@@ -10675,21 +11157,71 @@ impl State {
                 first.run(pso.as_raw() as usize, set_pipeline);
             }
             self.host_pipeline = pso.as_raw() as usize;
-            if self.noted_pipelines.insert(self.host_pipeline) {
-                list.used_pipeline(&p.name);
-            }
-            // The title may release the pipeline before it submits the list.
-            if std::ptr::eq(pso, &p.pso) {
-                self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+            let base = std::ptr::eq(pso, &p.pso);
+            // The actual switch and first-bind guard always ran above.
+            // A hit only proves membership in both sets on this host list.
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let remembered = base && p.pso_unk.is_some() && self.pipeline_holds.contains(self.host_pipeline);
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let remembered = false;
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            let remembered = remembered && self.confirm_record_hint(self.host_pipeline, true);
+            if remembered {
+                #[cfg(feature = "diagnostics")]
+                crate::trial_counts::PSO_REMEMBERED.add(1);
+                debug_assert!(self.named_pipeline(self.host_pipeline));
+                debug_assert!(self.held_object(self.host_pipeline));
+            } else if self.fused_records() {
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                {
+                    let unknown = if base {
+                        p.pso_unk.as_ref()
+                    } else {
+                        arm.and_then(|a| a.alternative.as_deref()).map(|alt| &alt.unknown)
+                    };
+                    let first_name = self.record_pipeline(list, self.host_pipeline, &p.name, unknown);
+                    if unknown.is_none() {
+                        list.keep(pso);
+                    } else if base {
+                        self.pipeline_holds.recorded(self.host_pipeline, first_name);
+                    }
+                }
             } else {
-                #[cfg(feature = "compiler-trials")]
-                if let Some(alt) = arm.and_then(|a| a.alternative.as_deref()) {
-                    self.keep_unk(list, self.host_pipeline, Some(&alt.unknown));
+                let first_name = self.noted_pipelines.insert(self.host_pipeline);
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                if first_name && (!base || p.pso_unk.is_none()) {
+                    self.pipeline_holds.separate(self.host_pipeline);
+                }
+                if first_name {
+                    list.used_pipeline(&p.name);
+                }
+                // The title may release the pipeline before it submits the list.
+                if base {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    let paired = p.pso_unk.is_some() && self.pipeline_holds.paired(self.host_pipeline, first_name);
+                    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                    let paired = false;
+                    if paired {
+                        #[cfg(feature = "diagnostics")]
+                        crate::trial_counts::PSO_PAIRED.add(1);
+                        debug_assert!(self.held_object(self.host_pipeline));
+                    } else {
+                        self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
+                    }
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    if p.pso_unk.is_some() {
+                        self.pipeline_holds.recorded(self.host_pipeline, first_name);
+                    }
                 } else {
+                    #[cfg(feature = "compiler-trials")]
+                    if let Some(alt) = arm.and_then(|a| a.alternative.as_deref()) {
+                        self.keep_unk(list, self.host_pipeline, Some(&alt.unknown));
+                    } else {
+                        list.keep(pso);
+                    }
+                    #[cfg(not(feature = "compiler-trials"))]
                     list.keep(pso);
                 }
-                #[cfg(not(feature = "compiler-trials"))]
-                list.keep(pso);
             }
         }
         // The builder collected these requirements after the last fallback.
@@ -11291,6 +11823,18 @@ impl State {
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
                 }
+                // Inspect only a completed scalar pass. There is no alternate
+                // source for binding, and no state to maintain between draws.
+                #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+                crate::local_performance::coverage::record(|lane| {
+                    if crate::joint::rendering() {
+                        let roots = self.roots_ref(compute);
+                        lane.root_inputs(&t.host.user_data, |slot| match roots.get(usize::from(slot)) {
+                            Some(Root::Constants(words)) => words.len(),
+                            _ => 0,
+                        });
+                    }
+                });
                 if let Some(inline) = &plan.inline {
                     let complete = if inline.v2 {
                         tokens.write(inline, values)
@@ -11881,6 +12425,8 @@ impl State {
             .get_or_insert_with(Default::default)
             .entry(std::ptr::from_ref(host) as usize)
             .or_default();
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        { picks.stability = pick_stability::Pass::begin(); }
         // The counts before anything is resolved: what this pass finds
         // shows every change and release up to them, and a later one names
         // its slots at the next pass.
@@ -12049,6 +12595,8 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        let profile = picks.stability.finish(picks.published.is_some());
         let spans = picks.published_spans();
         drop(kept);
         // The pass itself is gated to once per frame above, so every copy's
@@ -12083,6 +12631,10 @@ impl State {
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        if let Some(profile) = profile {
+            profile.record(slots.len(), spans.len());
+        }
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -12373,7 +12925,7 @@ impl State {
             let allowed = self.kept_list == list.id() && p.bind_trace.is_none()
                 && crate::vendor::policy().compute_run_limit==0 && !crate::rrraw::configured()
                 && !crate::rrraw::armed() && if joint {
-                    !threads && p.raw.is_none() && p.bias.is_none() && crate::joint::active()
+                    !threads && p.raw.is_none() && p.bias.is_none() && crate::joint::rendering()
                 } else {
                     bias::timing() && crate::cardzones::times()
                 };
@@ -12430,10 +12982,7 @@ impl State {
                 // signature on an open list protected for the first bind.
                 alternative.first.run(id, || unsafe { list.list.SetPipelineState(&alternative.pso) });
                 self.host_pipeline=id;
-                if self.noted_pipelines.insert(id) {
-                    list.used_pipeline(&p.name);
-                }
-                self.keep_unk(list,id,Some(&alternative.unknown));
+                self.retain_variant(list, id, &p.name, &alternative.unknown);
             }
             Some((span, arm, groups))
         });
@@ -14057,14 +14606,24 @@ impl State {
     /// cache off it is asked only for the count of repeats, where the
     /// card's time is asked for: the lookup is one more than before.
     #[inline]
-    fn typed_view_key(&self, heap_key: usize, view: &View) -> Option<(HostViewKey, ID3D12Resource)> {
+    fn typed_view_key(&self, heap_key: usize, view: &View) -> Option<TypedView> {
         if !(self.flags.host_view_cache || crate::cardzones::times()) {
             return None;
         }
         let View::Shader(resource, desc) = view else { return None };
         let copy = crate::resource::host_copy(*resource as This)?;
         let key = HostViewKey::View { heap: heap_key, resource: copy.texture.as_raw() as usize, desc: *desc };
-        Some((key, copy.texture.clone()))
+        // Keep the host copy local. Only its COM reference can leave this
+        // scope, and only if the list did not already hold the view.
+        Some(self.typed_view_lookup(key, &copy.texture))
+    }
+
+    #[inline]
+    fn typed_view_lookup<T: Clone>(&self, key: HostViewKey, texture: &T) -> TypedView<T> {
+        match self.reused_view(&key) {
+            Some(slot) => TypedView::Found(slot),
+            None => TypedView::Make(key, texture.clone()),
+        }
     }
 
     /// `slot` was made for a view whose key was `key` before it was made
@@ -14074,8 +14633,8 @@ impl State {
     /// the list beside the one the view was made of: the address in the key
     /// is then that texture's for as long as the entry stands.
     #[inline]
-    fn made_typed_view(&mut self, key: Option<(HostViewKey, ID3D12Resource)>, kind: HeldViewKind, slot: u32) {
-        if let Some((key, texture)) = key
+    fn made_typed_view(&mut self, view: Option<TypedView>, kind: HeldViewKind, slot: u32) {
+        if let Some(TypedView::Make(key, texture)) = view
             && kind == HeldViewKind::Made
         {
             // (Counted alone, nothing is found by the key: nothing to hold.)
@@ -14167,8 +14726,11 @@ impl State {
             .any(|b| b.start < end && address < b.start.saturating_add(b.len));
         #[cfg(feature = "compiler-trials")]
         upload_search::Site::FillOverlap.result(self.upload_blocks.len(), overlap, false);
-        !overlap
-            && !crate::regions::touches_owned(address as usize, size as usize)
+        !overlap && Self::cbv_region_clear((address, size))
+    }
+
+    fn cbv_region_clear((address, size): (u64, u32)) -> bool {
+        !crate::regions::touches_owned(address as usize, size as usize)
             && !crate::regions::in_execute_read(address as usize, size as usize)
     }
 
@@ -14177,7 +14739,10 @@ impl State {
     fn cbv_scratch_reuse_enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("LARP_CBV_SCRATCH_REUSE").is_ok_and(|v| v.trim() == "1");
+            let on = crate::trial_env::var("LARP_CBV_SCRATCH_REUSE").is_ok_and(|v| v.trim() == "1");
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            cbv_reuse::log_policy(on);
+            #[cfg(not(all(feature = "local-performance", not(feature = "continuation"))))]
             tracing::info!(on, "perf: revalidate deferred CBV scratch across indirect epochs (LARP_CBV_SCRATCH_REUSE)");
             on
         })
@@ -14200,6 +14765,10 @@ impl State {
         }
         if allow_revalidate && cached.fill == Some(expected) && self.cbv_fill_range(range) && still_cpu() {
             self.cbv_gpu_cache.get_mut(&range).unwrap().epoch = self.cbv_epoch;
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            if expected == CbvFill::Title {
+                crate::trial_counts::CBV_LEGACY.add(1);
+            }
             return Some(cached.gpu);
         }
         self.cbv_gpu_cache.remove(&range);
@@ -14359,20 +14928,46 @@ impl State {
         // Fast path 2: per-list cache for upload blocks, unwritten pieces, aligned
         // on-card buffers (scoped by prepare_cbv_cache),
         // and deferred CPU scratch fills.
-        if let Some(gpu) = self.cached_cbv(range, CbvFill::Title, || {
+        let current_cpu = || {
             !crate::heapfeed::holds(address, len)
                 && !crate::pieces::holds(address, len)
                 && promoted_mirror_source(list, address, len) == PromotedSource::Cpu
-        }) {
+        };
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let searched = if self.flags.cbv_policy != cbv_reuse::Mode::Original {
+            let result = cbv_reuse::lookup(
+                self.flags.cbv_policy, &mut self.cbv_gpu_cache, self.cbv_epoch,
+                &self.upload_blocks, &mut self.cbv_window, range,
+                || Self::cbv_region_clear(range) && current_cpu(),
+            );
+            match result {
+                cbv_reuse::Decision::Hit(gpu) => return Ok(gpu),
+                cbv_reuse::Decision::Miss(index, clear) => Some((index, clear)),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let searched: Option<(Option<usize>, bool)> = None;
+        if searched.is_none()
+            && let Some(gpu) = self.cached_cbv(range, CbvFill::Title, current_cpu)
+        {
             return Ok(gpu);
         }
+        // The same exclusive borrow of State covers this search and the
+        // eventual fill. No block is appended, removed or resized here.
+        let block = if let Some((index, _)) = searched {
+            match index { Some(i) => Some(&mut self.upload_blocks[i]), None => None }
+        } else {
+            self.upload_for_site(
+                address,
+                #[cfg(feature = "compiler-trials")]
+                upload_search::Site::PromotedCbv,
+            )
+        };
         // A short block cannot supply the entire aligned root view. Limit
         // the CPU read to the block as well as padding the destination.
-        if let Some(block) = self.upload_for_site(
-            address,
-            #[cfg(feature = "compiler-trials")]
-            upload_search::Site::PromotedCbv,
-        ) {
+        if let Some(block) = block {
             let Some((_, gpu, block_left)) = Self::upload_view_left(block, list, address) else {
                 PromotedNull::Missed.mark(steady_out);
                 return Ok(crate::shadow::zeros().unwrap_or(0));
@@ -14416,8 +15011,22 @@ impl State {
         }
         if let Some((sg, to)) = cbv_scratch(list, len, len) {
             let disposition = list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
-            let cpu = source == PromotedSource::Cpu && !crate::heapfeed::holds(address, len) && self.cbv_fill_range(range);
-            self.cache_cbv(range, sg, CbvFill::Title.deferred(disposition, cpu));
+            let original = || {
+                let cpu = source == PromotedSource::Cpu
+                    && !crate::heapfeed::holds(address, len) && self.cbv_fill_range(range);
+                CbvFill::Title.deferred(disposition, cpu)
+            };
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let fill = if let Some((_, clear)) = searched {
+                cbv_reuse::admit(clear, source, disposition, || {
+                    !crate::heapfeed::holds(address, len) && Self::cbv_region_clear(range)
+                })
+            } else {
+                original()
+            };
+            #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+            let fill = original();
+            self.cache_cbv(range, sg, fill);
             return Ok(sg);
         }
         PromotedNull::Missed.mark(steady_out);
@@ -15261,7 +15870,10 @@ impl State {
                 return self.promoted_null(heap_key, host, encoded_shape, kind, PromotedNull::Described, steady_out);
             }
             let fed_key = (heap_key, at, len);
-            if let Some((slot, bias)) = self.fed_table_srv_cache.get(fed_key, in_bundle) {
+            let cached = self.fed_table_srv_cache.get(fed_key, in_bundle);
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            crate::local_performance::coverage::record(|c| c.fed(cached.is_some()));
+            if let Some((slot, bias)) = cached {
                 inc_promoted_table_srv(0);
                 return Some((slot, bias));
             }
@@ -15618,9 +16230,9 @@ impl State {
         // (A raw view of an unordered-access buffer is not what the
         // title's description alone says: never found by it.)
         let typed = if is_raw_uav { None } else { self.typed_view_key(heap_key, &view) };
-        let (slot, made) = match typed.as_ref().and_then(|(key, _)| self.reused_view(key)) {
-            Some(slot) => (slot, HeldViewKind::Made),
-            None => {
+        let (slot, made) = match typed {
+            Some(TypedView::Found(slot)) => (slot, HeldViewKind::Made),
+            typed => {
                 let slot = self.single(heap_key, host)?;
                 let made = if is_raw_uav {
                     host.make_held_raw_uav(slot, &view)
@@ -16044,7 +16656,7 @@ impl State {
                 None
             };
             if let Some(built) = rebuilt {
-                self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+                self.return_built(compute, at, built);
             }
             stood?;
             if plan.inline.as_ref().is_some_and(|i| i.v2) && crate::cardzones::times() {
@@ -16848,6 +17460,28 @@ impl State {
         })
     }
 
+    /// Return the list borrowed during staging. Both a rebuilt transient
+    /// and a restored one pass here, before any later refill can see it.
+    #[inline(always)]
+    fn return_built(&mut self, compute: bool, at: At, built: Box<Built>) {
+        #[cfg(feature = "local-performance")]
+        if let At::Slot(i) = at && self.refills.active {
+            let bp = usize::from(compute);
+            let index = usize::from(i);
+            let slot = &mut self.table_slots[bp][index];
+            slot.used = true;
+            if built.made {
+                slot.published_end = slot.table.saturating_add(u64::from(built.count) * 32);
+                self.refills.placed(bp, index, slot.published_end);
+            } else {
+                slot.published_end = 0;
+            }
+            self.lent = Some(std::mem::replace(&mut slot.built, built));
+            return;
+        }
+        self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
+    }
+
     /// The list at `at` (a root slot's of graphics or of compute, or a
     /// persistent table's), made empty where there is none yet.
     #[inline]
@@ -17473,7 +18107,7 @@ impl State {
     /// ([`State::typed_view_key`]).
     fn held_view(&mut self, heap_key: usize, host: &crate::descriptor::host::HostHeap, view: &View) -> Lookup<u32> {
         let typed = self.typed_view_key(heap_key, view);
-        if let Some(index) = typed.as_ref().and_then(|(key, _)| self.reused_view(key)) {
+        if let Some(TypedView::Found(index)) = typed {
             return Ok(Some(index));
         }
         let Some(index) = self.single(heap_key, host) else { return Ok(None) };
@@ -18324,6 +18958,14 @@ impl State {
         if p.indirect.needs_window_mask_wait(window_fence_enabled) {
             crate::barriers::wait(list, crate::barriers::Wait::WindowMask);
         }
+        let raw_route = || (kind == DISPATCH && (crate::rrraw::armed() || crate::rrraw::state::watching()))
+            .then(|| p.raw_program()).flatten();
+        // A raw gate consumes tightly packed 12-byte records. Resolve it
+        // once before considering another layout for this command.
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let early_raw = (parts.is_some() && !hoist && crate::indirect::packed::requested()).then(raw_route);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut packed = None;
         let mut run = self.clamp_run.take();
         let (clamped, at, exec_kind, exec_stride) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
@@ -18389,8 +19031,23 @@ impl State {
                 Some((Some(buffer), at, kind, stride))
             } else if parts.is_some() {
                 ran_compute = true;
-                crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags)
-                    .map(|(b, o)| (Some(b), o, kind, stride))
+                let ordinary = || crate::indirect::bound_split(list, (&args.buffer, offset), p.indirect.split_flags);
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let result = if let Some(early) = early_raw && !hoist && water.is_none()
+                    && attempt.is_none() && decal.is_none() && cell_ticket.is_none()
+                    && stride == crate::indirect::PART_BYTES as u32
+                    && let Some((buffer, start, batch)) = crate::indirect::packed::bound(
+                        list, p, (&args.buffer, offset), active_parts, p.indirect.split_flags, early,
+                    )
+                {
+                    packed = Some(batch);
+                    Some((buffer, start))
+                } else {
+                    ordinary()
+                };
+                #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+                let result = ordinary();
+                result.map(|(b, o)| (Some(b), o, kind, stride))
             } else if guard {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
@@ -18435,8 +19092,10 @@ impl State {
         }
         // Whether the card will find anything to do in it, from what it runs. A pipeline of its
         // own, so ahead of the title's.
-        let raw_program = (kind == DISPATCH && (crate::rrraw::armed() || crate::rrraw::state::watching()))
-            .then(|| p.raw_program()).flatten();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let raw_program = crate::indirect::packed::predicate_program(packed.is_some(), early_raw, raw_route);
+        #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+        let raw_program = raw_route();
         let raw_gate = raw_program.and_then(|program| {
             let (stride, records) = match parts {
                 Some(_) => (crate::indirect::PART_BYTES as u32, active_parts),
@@ -18567,6 +19226,8 @@ impl State {
         if kind == DISPATCH {
             crate::barriers::before_dispatch(list);
         }
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        let mut pending_writer = None;
         #[cfg(feature = "compiler-trials")]
         let indirect_dispatch = p.trial.as_deref().and_then(|trial| {
             use crate::pipeline::host::variant_replay::issued::IndirectRoute;
@@ -18608,6 +19269,19 @@ impl State {
                 Some(w)
             } else { None };
             let arm = trial.select_indirect(measured)?;
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            if trial.fixed_writer() {
+                // The frozen writer must never enter the generic early bind.
+                // A failed reservation leaves the single stock call intact.
+                if !measured && witness.is_none() && attempt.is_none() && !expand_rects
+                    && !hoist && parts.is_none() && !guard && self.last_sig.0 == DISPATCH
+                    && self.last_sig.1 == stride && self.last_sig.2.as_ref()
+                        .is_some_and(|s| !s.0.as_raw().is_null())
+                {
+                    pending_writer = fixed_writer::prepare(self, list, p, trial, arm);
+                }
+                return None;
+            }
             let span = match witness {
                 Some(w) => Some(crate::cardzones::begin_indirect_dispatch(list,arm.label,w)?),
                 None => None,
@@ -18619,10 +19293,7 @@ impl State {
                 // owner. The list retains it before the first execution.
                 alternative.first.run(id, || unsafe { list.list.SetPipelineState(&alternative.pso) });
                 self.host_pipeline=id;
-                if self.noted_pipelines.insert(id) {
-                    list.used_pipeline(&p.name);
-                }
-                self.keep_unk(list,id,Some(&alternative.unknown));
+                self.retain_variant(list, id, &p.name, &alternative.unknown);
             }
             Some((trial,arm,span))
         });
@@ -18634,15 +19305,37 @@ impl State {
             // dispatches and cannot change any root argument. Restoring
             // the one modified word makes the original Sent image exact.
             let known_zero = hoist && self.sent.known_zero(param, dword);
-            unsafe {
-                for part in 0..active_parts {
-                    if part != 0 || !known_zero {
-                        list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let handled = if let Some(batch) = packed {
+                let live = self.kept_list == list.id()
+                    && self.host_pipeline == p.pso.as_raw() as usize
+                    && self.host_roots[1] == p.root.as_raw() as usize;
+                let words = if live {
+                    self.sent.confirmed_shift_image(list.id(), param, dword, batch.width())
+                } else {
+                    None
+                };
+                // SAFETY: bound() used this pipeline's own group base.
+                // Its private range and layout stay paired. With no live
+                // image, issue uses the original dispatch-only signature.
+                unsafe { batch.issue(&list.list, signature, bounded, at, words) };
+                true
+            } else {
+                false
+            };
+            #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+            let handled = false;
+            if !handled {
+                unsafe {
+                    for part in 0..active_parts {
+                        if part != 0 || !known_zero {
+                            list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                        }
+                        let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                        list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
                     }
-                    let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
                 }
-                list.list.SetComputeRoot32BitConstant(param, 0, dword);
             }
             #[cfg(feature = "compiler-trials")]
             if let Some(t) = decal {
@@ -18654,8 +19347,8 @@ impl State {
                         && self.host_pipeline != 0 && self.host_pipeline == p.pso.as_raw() as usize
                         && self.host_roots[1] != 0 && self.host_roots[1] == p.root.as_raw() as usize
                         && p.pso_unk.is_some() && p.root_unk.is_some()
-                        && self.kept_ptrs.contains(&self.host_pipeline)
-                        && self.kept_ptrs.contains(&self.host_roots[1]),
+                        && self.held_object(self.host_pipeline)
+                        && self.held_object(self.host_roots[1]),
                     ordinary: p.compute && !p.mesh && !p.quad_stage && p.bind_trace.is_none()
                         && p.trial.is_none() && p.bias.is_none() && p.raw.is_none()
                         && indirect_dispatch.is_none() && p.rtas_params == 0
@@ -18683,6 +19376,8 @@ impl State {
             };
             #[cfg(feature = "compiler-trials")]
             let exports = draw_sample.exports.take();
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            let mesh_capture = draw_sample.mesh_capture;
             #[cfg(feature = "compiler-trials")]
             // begin consumes DrawSample. This command alone owns the capture.
             let indirect_audit = p.indirect_pixel.as_ref().map(|profile| {
@@ -18718,6 +19413,8 @@ impl State {
                 };
                 ticket.indirect(self, list, cmd, bounded)
             });
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            let mesh_prepared = prepared.is_some();
             #[cfg(feature = "compiler-trials")]
             let promoted = if let Some((profile, ticket, neutral)) = indirect_audit.as_ref()
                 && profile.measuring_promoted()
@@ -18744,10 +19441,18 @@ impl State {
                 None
             };
             let signature = &self.last_sig.2.as_ref().unwrap().0;
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            let mut writer_issue = None;
             #[cfg(feature = "compiler-trials")]
             let (issue, pixel_issue) = match (prepared, promoted) {
                 (Some(start), None) => (Some(start.enter(&mut self.host_pipeline, list)), None),
                 (None, Some(start)) => (None, start.enter(&mut self.host_pipeline)),
+                #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+                (None, None) if pending_writer.is_some() && span.is_none() && count.is_none()
+                    && indirect_audit.is_none() && indirect_dispatch.is_none() => {
+                    writer_issue = pending_writer.and_then(|r| r.enter(&mut self.host_pipeline));
+                    (None, None)
+                }
                 _ => (None, None),
             };
             // SAFETY: use the same cached signature and retained buffers on both arms.
@@ -18756,12 +19461,24 @@ impl State {
                     signature, max, bounded, at, count.map(|(buffer, _)| buffer), count.map_or(0, |(_, at)| at),
                 )
             }
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            writer_issue.into_iter().for_each(fixed_writer::Issue::finish);
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            let exports_issued = issue.is_some();
             #[cfg(feature = "compiler-trials")]
             issue.into_iter().for_each(mesh_exports::Issue::finish);
             #[cfg(feature = "compiler-trials")]
             pixel_issue.into_iter().for_each(indirect_pixel::promoted::Issue::finish);
             #[cfg(feature = "compiler-trials")]
             drop(span);
+            // Only an issued indirect mesh command with the fixed sibling
+            // attached is a candidate. Its prepared issue always switches.
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            if kind == MESH && let Some(trial) = p.mesh_exports.as_ref().filter(|t| t.fixed()) {
+                crate::local_performance::coverage::record(|c| {
+                    c.mesh(exports_issued, trial.grouped_road, mesh_capture, mesh_prepared);
+                });
+            }
             #[cfg(feature = "compiler-trials")]
             if let Some(t) = decal {
                 t.unsplit();
@@ -20296,10 +21013,12 @@ mod tests {
         let note = Some(layout.as_ptr() as u64);
         for (compute, addr) in [(false, 0x1000), (true, 0x1080)] {
             state.set_table_noted(compute, 0, addr, note);
-            let b = &mut state.table_slots[usize::from(compute)][0].built;
+            let at = At::Slot(0);
+            let mut b = std::mem::take(state.built_mut(compute, at));
             b.made = true;
             b.count = 3;
             b.words = vec![7, 8, 9];
+            state.return_built(compute, at, b);
         }
         state.set_table_noted(false, 1, 0x10e0, note);
         assert!(state.table_slots.iter().all(|slots| slots[0].built.made));
@@ -20430,6 +21149,7 @@ mod tests {
         sent.const_words_mut(1, 4)
             .set_words(&[1, 2, 3, 4, 5, 6, 0, 8]);
         assert!(sent.confirmed_shift_zero(7, 4, 6, 8));
+        assert_eq!(sent.confirmed_shift_image(7, 4, 6, 8), Some(&[1, 2, 3, 4, 5, 6, 0, 8][..]));
         for args in [
             (8, 4, 6, 8),
             (7, 5, 6, 8),
@@ -21395,6 +22115,45 @@ mod tests {
     }
 
     #[test]
+    fn typed_view_hits_skip_reference_traffic_and_misses_hold_until_released() {
+        use std::cell::Cell;
+
+        struct Texture<'a>(&'a Cell<u32>, &'a Cell<u32>);
+        impl Clone for Texture<'_> {
+            fn clone(&self) -> Self {
+                self.0.set(self.0.get() + 1);
+                Self(self.0, self.1)
+            }
+        }
+        impl Drop for Texture<'_> {
+            fn drop(&mut self) { self.1.set(self.1.get() + 1); }
+        }
+
+        let mut state = State::default();
+        state.flags.host_view_cache = true;
+        let (clones, drops) = (Cell::new(0), Cell::new(0));
+        let texture = Texture(&clones, &drops);
+        let key = HostViewKey::View { heap: 7, resource: 0x2000, desc: Some([3; 10]) };
+        // A failed creation leaves the next attempt a miss.
+        drop(state.typed_view_lookup(key, &texture));
+        assert_eq!((clones.get(), drops.get()), (1, 1));
+        let TypedView::Make(actual, held) = state.typed_view_lookup(key, &texture) else {
+            panic!("an unmade view cannot be reused");
+        };
+        assert_eq!(actual, key);
+        state.made_view(actual, 12);
+        for _ in 0..64 {
+            assert!(matches!(state.typed_view_lookup(key, &texture), TypedView::Found(12)));
+        }
+        assert_eq!((clones.get(), drops.get()), (2, 1));
+        state.flags.host_view_cache = false;
+        assert!(matches!(state.typed_view_lookup(key, &texture), TypedView::Make(k, _) if k == key));
+        assert_eq!((clones.get(), drops.get()), (3, 2));
+        drop(held);
+        assert_eq!((clones.get(), drops.get()), (3, 3));
+    }
+
+    #[test]
     fn host_keyed_views_outlive_the_titles_epochs_and_go_with_the_lists_slots() {
         let mut state = State::default();
         state.flags.host_view_cache = true;
@@ -21630,8 +22389,14 @@ mod tests {
         let first = state.promoted_cbv_gpu(&list, false, 0, 0).unwrap();
         assert_ne!(first, 0);
         assert_eq!(state.cbv_gpu_cache[&(address, 16)].gpu, first);
-        assert_eq!(state.cbv_gpu_cache[&(address, 16)].fill, Some(CbvFill::Title));
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let classify_first = matches!(state.flags.cbv_policy.policy(), cbv_reuse::Mode::Original | cbv_reuse::Mode::Checked);
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let classify_first = true;
+        assert_eq!(state.cbv_gpu_cache[&(address, 16)].fill, classify_first.then_some(CbvFill::Title));
         let reuse = State::cbv_scratch_reuse_enabled();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let reuse = reuse || state.flags.cbv_policy.policy() == cbv_reuse::Mode::Checked;
         list.bump_indirect_epoch();
         state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
         let second = state.promoted_cbv_gpu(&list, false, 0, 0).unwrap();
@@ -21639,6 +22404,16 @@ mod tests {
             assert_eq!(second, first);
         } else {
             assert_ne!(second, first);
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if state.flags.cbv_policy.policy() == cbv_reuse::Mode::Repeat {
+            // Epoch one was unclassified. Epoch two admits a fresh CPU
+            // fill. Only a third clean epoch can demonstrate actual reuse.
+            assert_eq!(state.cbv_gpu_cache[&(address, 16)].fill, Some(CbvFill::Title));
+            list.bump_indirect_epoch();
+            state.prepare_cbv_cache(list.refresh_key(), list.indirect_epoch(), crate::descriptor::stage::buffer_seq());
+            assert_eq!(state.promoted_cbv_gpu(&list, false, 0, 0).unwrap(), second);
+            assert_eq!(state.cbv_gpu_cache[&(address, 16)].epoch, list.indirect_epoch());
         }
         state.set_table(true, 0, handle);
         assert_eq!(state.promoted_cbv_gpu(&list, true, 0, 0).unwrap(), second);
@@ -23735,6 +24510,150 @@ mod tests {
         assert_eq!(&backing[word_off..word_off + 6], &[1, 2, 3, 4, 5, 6]);
     }
 
+    #[cfg(feature = "local-performance")]
+    fn publish_fixture(state: &mut State, compute: bool, slot: u8, count: u32) {
+        let at = At::Slot(slot);
+        let loan = state.lent.take().unwrap_or_default();
+        let mut built = std::mem::replace(state.built_mut(compute, at), loan);
+        built.made = true;
+        built.count = count;
+        built.prior = false;
+        built.words = vec![1, 3, 5];
+        state.return_built(compute, at, built);
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn trial_refill_reaches_both_roots_across_wrap_and_exact_boundaries() {
+        // Keep a real layout alive. Its first word at +8 is the number
+        // of descriptors that this new transient fill may overwrite.
+        let layout = [0u16, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0];
+        let note = Some(layout.as_ptr() as u64);
+        for index in [0, 3, 7, 8, 17, 62, 63, 64, 90] {
+            for active in [false, true] {
+                let mut state = State::default();
+                state.refills = refill::Index::new(active);
+                state.flags.unified = true;
+                for (compute, addr) in [(false, 0x1000), (true, 0x1080)] {
+                    state.set_table_noted(compute, index, addr, note);
+                    publish_fixture(&mut state, compute, index as u8, 3);
+                }
+                // At the exclusive end of the second table. No overlap.
+                state.set_table_noted(true, index + 2, 0x10e0, note);
+                assert!(state.table_slots.iter().all(|slots| slots[index as usize].built.made));
+                state.set_table_noted(true, index + 2, 0x1040, note);
+                for slots in &state.table_slots {
+                    let b = &slots[index as usize].built;
+                    assert!(b.prior && !b.made);
+                    assert_eq!(b.words, [1, 3, 5]);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn trial_refill_tracks_rebuilt_sizes_and_clears_with_the_recording() {
+        let layout = [0u16, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
+        let note = Some(layout.as_ptr() as u64);
+        let mut state = State::default();
+        state.flags.unified = true;
+        state.refills = refill::Index::new(true);
+        state.set_table_noted(false, 13, 0x1000, note);
+        publish_fixture(&mut state, false, 13, 1);
+        assert!(state.refills.beyond(0x1020));
+        state.set_table_noted(false, 13, 0x1000, note);
+        publish_fixture(&mut state, false, 13, 12);
+        assert!(!state.refills.beyond(0x1160));
+        state.set_table_noted(true, 0, 0x1160, note);
+        assert!(!state.table_slots[0][13].built.made);
+        state.begin_segment_state(std::ptr::null());
+        assert!(state.refills.beyond(0));
+        assert!(state.table_slots.iter().flatten().all(|s| !s.built.made && s.published_end == 0));
+        state.refills = refill::Index::new(true);
+        state.set_table_noted(false, 63, u64::MAX - 63, note);
+        publish_fixture(&mut state, false, 63, 3);
+        assert!(!state.refills.beyond(u64::MAX - 1));
+        state.set_table_noted(true, 0, u64::MAX - 31, note);
+        assert!(!state.table_slots[0][63].built.made);
+        state.clear();
+        assert!(state.refills.beyond(0));
+        assert!(state.table_slots.iter().flatten().all(|s| s.published_end == 0));
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn trial_refill_dense_and_sparse_publications_agree_with_full_scan() {
+        let layouts = [0u16, 1, 3, 6, 15, 80, u16::MAX].map(|n| [0u16, 0, 0, 0, n, 0, 0, 0]);
+        let mut pair = [State::default(), State::default()];
+        for (i, state) in pair.iter_mut().enumerate() {
+            state.flags.unified = true;
+            state.refills = refill::Index::new(i == 1);
+        }
+        let mut seed = 17u64;
+        for n in 0..2048 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let compute = seed >> 63 != 0;
+            let limit = match n { 0..128 => 1, 128..512 => 8, 512..1024 => 32, _ => 64 };
+            let slot = ((seed >> 32) % limit) as u8;
+            let table = 0x1000 + 32 * ((seed >> 8) % 64);
+            let layout = &layouts[(seed >> 21) as usize % layouts.len()];
+            for state in &mut pair {
+                state.set_table_noted(compute, u32::from(slot), table, Some(layout.as_ptr() as u64));
+                if n % 5 != 0 {
+                    publish_fixture(state, compute, slot, u32::from(layout[4]));
+                }
+            }
+            for (x, y) in pair[0].table_slots.iter().flatten().zip(pair[1].table_slots.iter().flatten()) {
+                assert_eq!((x.table, x.built.made, x.built.prior), (y.table, y.built.made, y.built.prior));
+            }
+        }
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn trial_refill_failed_staging_and_resubmission_keep_no_fresh_proof() {
+        let layout = [0u16, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0];
+        let note = Some(layout.as_ptr() as u64);
+        for slot in [4u8, 11, 63, 64] {
+            let mut state = State::default();
+            state.flags.unified = true;
+            state.refills = refill::Index::new(true);
+            let at = At::Slot(slot);
+            let index = usize::from(slot);
+            state.set_table_noted(false, u32::from(slot), 0x1000, note);
+            publish_fixture(&mut state, false, slot, 2);
+            state.tables_done();
+            assert!(!state.table_slots[0][index].built.made);
+            assert!(state.refills.beyond(0));
+            assert_eq!(state.table_slots[0][index].published_end, 0);
+            assert_eq!(state.table_slots[0][index].described, Described::Transient(note.unwrap()));
+            // Rebind a described slot after tables_done without a new set_table.
+            publish_fixture(&mut state, false, slot, 6);
+            state.set_table_noted(true, 1, 0x10a0, note);
+            let old = &state.table_slots[0][index].built;
+            assert!(!old.made && old.prior);
+
+            // Simulate a partially changed list rejected by try_stand.
+            let loan = state.lent.take().unwrap_or_default();
+            let mut built = std::mem::replace(state.built_mut(false, at), loan);
+            assert!(state.try_stand(&mut built, |_, b| {
+                b.made = true;
+                b.count = 99;
+                None
+            }).is_none());
+            state.return_built(false, at, built);
+            state.set_table_noted(true, 1, 0x1000, note);
+            let old = &state.table_slots[0][index];
+            assert!(!old.built.made && !old.built.prior && old.published_end == 0);
+            // Recovery must publish the full new size, including an extension.
+            publish_fixture(&mut state, false, slot, 9);
+            state.set_table_noted(true, 1, 0x1100, note);
+            let old = &state.table_slots[0][index];
+            assert!(!old.built.made && old.built.prior);
+        }
+    }
+
     #[test]
     fn set_table_noted_preserves_prior_and_resets_clears_slab_and_views() {
         let mut s = State::default();
@@ -24891,6 +25810,134 @@ mod promoted_stage_cache_tests {
         }
     }
 
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn fed_table_srv_cache_defers_only_mirrored_entries_in_the_trial() {
+        let mut c = FedTableSrvCache::default();
+        let key = (7, 0x1004, 64);
+        c.insert(key, 1, 2, true);
+        assert_eq!(c.spill.len(), 1);
+        c.reset(true);
+        let mut hits = (0..).map(|i| (7, key.1 + i * 16, 64))
+            .filter(|&k| FedTableSrvCache::index(k) == FedTableSrvCache::index(key));
+        let (a, b, d) = (hits.next().unwrap(), hits.next().unwrap(), hits.next().unwrap());
+        c.insert(a, 1, 2, true);
+        c.insert(b, 2, 3, true);
+        assert!(c.spill.is_empty());
+        c.insert(d, 3, 4, false);
+        assert_eq!(c.spill.len(), 1);
+        assert_eq!(c.get(a, true), Some((1, 2)));
+        // A newer direct-only binding must hide a previous shadow copy,
+        // including when the older value is still in the backing map.
+        c.insert(a, 4, 5, false);
+        assert_eq!(c.get(a, true), None);
+        assert_eq!(c.get(a, false), Some((4, 5)));
+        assert_eq!(c.get(b, true), Some((2, 3)));
+        assert_eq!(c.get(d, false), Some((3, 4)));
+        assert_eq!(c.get(a, true), None);
+        assert_eq!(c.get(a, false), Some((4, 5)));
+        c.insert(a, 5, 6, true);
+        assert_eq!(c.get(b, true), Some((2, 3)));
+        assert_eq!(c.get(d, false), Some((3, 4)));
+        assert_eq!(c.get(a, true), Some((5, 6)));
+        c.reset(false);
+        assert_eq!(c.get(a, true), None);
+        c.insert(a, 9, 3, true);
+        assert_eq!(c.spill.len(), 1);
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn fed_table_srv_cache_same_set_never_aliases_or_loses_ranges() {
+        let mut c = FedTableSrvCache::default();
+        c.reset(true);
+        let key = |i: u32| {
+            let heap = (i as usize + 1) << 6;
+            let len = 64 + i * 16;
+            let at = (heap as u64).rotate_left(23) ^ u64::from(len).rotate_left(41);
+            (heap, at, len)
+        };
+        for i in 0..160 {
+            assert_eq!(FedTableSrvCache::index(key(i)), 0);
+            c.insert(key(i), i + 400, i % 16, i % 3 == 0);
+        }
+        for i in (0..160).rev().chain(0..160) {
+            let expected = (i + 400, i % 16);
+            assert_eq!(c.get(key(i), true), (i % 3 == 0).then_some(expected));
+            assert_eq!(c.get(key(i), false), Some(expected));
+        }
+        c.epoch = u16::MAX;
+        c.reset(true);
+        assert!(c.spill.is_empty());
+        assert!((0..160).all(|i| c.get(key(i), false).is_none()));
+        c.insert(key(0), 2, 7, false);
+        assert_eq!(c.get(key(0), false), Some((2, 7)));
+        assert_eq!(c.get(key(0), true), None);
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn fed_table_srv_cache_distinguishes_equal_spill_hashes_after_eviction() {
+        use std::hash::BuildHasher;
+        let mut c = FedTableSrvCache::default();
+        c.reset(true);
+        // Choose distinct ranges with the same map hash. Displace each from
+        // both ways using two different ranges with the same front index.
+        let key = |i: u32| {
+            let heap = (i as usize + 1) << 6;
+            let len = 64 + i * 16;
+            let base = u64::from(len).wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_neg();
+            (heap, base ^ (heap as u64).rotate_left(17), len)
+        };
+        let hash = c.spill.hasher().hash_one(c.spill_key(key(0)));
+        for i in 0..40 {
+            let k = key(i);
+            assert_eq!(c.spill.hasher().hash_one(c.spill_key(k)), hash);
+            c.insert(k, i, i % 16, i % 2 == 0);
+            for n in [1, 2] {
+                let other = (k.0 ^ n, k.1 ^ (n as u64).rotate_left(23), k.2);
+                assert_eq!(FedTableSrvCache::index(k), FedTableSrvCache::index(other));
+                c.insert(other, u32::MAX, 0, false);
+            }
+            assert!(c.spill.contains_key(&c.spill_key(k)));
+        }
+        for i in (0..40).rev() {
+            let value = (i, i % 16);
+            assert_eq!(c.get(key(i), true), (i % 2 == 0).then_some(value));
+            assert_eq!(c.get(key(i), false), Some(value));
+        }
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn fed_table_srv_cache_preserves_direct_and_shadow_in_mixed_lists() {
+        let mut c = FedTableSrvCache::default();
+        let mut seed = 20261228u64;
+        for enabled in [true, false, true] {
+            c.reset(enabled);
+            let mut expected = std::collections::BTreeMap::new();
+            for i in 1..=12_000u32 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let j = (seed >> 20) % 1800;
+                let k = (1 + (j % 2) as usize, j * 64, (j as u32 % 35) * 32);
+                let bundle = seed & 8 == 0;
+                let previous = expected.get(&k).and_then(|&(slot, bias, shadow)| {
+                    (!bundle || shadow).then_some((slot, bias))
+                });
+                assert_eq!(c.get(k, bundle), previous);
+                if previous.is_none() || i % 19 == 0 {
+                    let value = (i, (seed as u32) & 15, bundle);
+                    expected.insert(k, value);
+                    c.insert(k, value.0, value.1, value.2);
+                }
+            }
+            for (k, (slot, bias, shadow)) in expected {
+                assert_eq!(c.get(k, false), Some((slot, bias)));
+                assert_eq!(c.get(k, true), shadow.then_some((slot, bias)));
+            }
+        }
+    }
+
     #[test]
     fn staged_memo_has_carried_flag_and_bias_mask_are_exact() {
         let mut memo = StagedMemo { enabled: true, ..Default::default() };
@@ -24955,6 +26002,79 @@ mod promoted_stage_cache_tests {
         state.promoted_stage_cache.transient_fill_gen = u64::MAX;
         state.set_table_noted(false, 1, 0x2000, Some(2));
         assert!(!hit(&mut state));
+    }
+
+    // Compare the two paths using the live slot decoder, without changing process flags.
+    fn check_stage_reads(state: &State, entry: &PromotedStageEntry, hit: bool, before: usize, after: usize) {
+        let gen_now = state.promoted_stage_cache.transient_fill_gen;
+        let slots = &state.table_slots[0];
+        for (enabled, expected) in [(false, before), (true, after)] {
+            let (mut approvals, mut reads) = (0, 0);
+            let found = entry.matches_tables_with(
+                gen_now,
+                || { approvals += 1; enabled },
+                |slot| {
+                    reads += 1;
+                    snapshot_table_slot(&state.graphics, slots, slot, gen_now)
+                },
+            );
+            assert_eq!((found, reads, approvals), (hit, expected, usize::from(before != after)));
+        }
+        assert_eq!(entry.matches_tables(&state.graphics, slots, gen_now), hit);
+    }
+
+    #[test]
+    fn promoted_stage_cache_stale_ways_skip_reads_and_preserve_replacement() {
+        let mut state = State::default();
+        let set = promoted_stage_set(0x5000);
+        let lookup = |s: &mut State| s.promoted_stage_cache.lookup(0x5000, 0x9000, false, &s.graphics, &s.table_slots[0]);
+        state.promoted_stage_cache.sync_epoch(make_epoch());
+        state.set_table_noted(false, 0, 0x2000, Some(1));
+        insert_entry(&mut state, 0x5000, 0x9000, false, 0, 0, 11, 12);
+        state.set_table_noted(true, 3, 0x2000, Some(1));
+        insert_entry(&mut state, 0x5000, 0x9000, false, 0, 0, 21, 22);
+        check_stage_reads(&state, state.promoted_stage_cache.entry(set, 0), false, 1, 0);
+        check_stage_reads(&state, state.promoted_stage_cache.entry(set, 1), true, 1, 1);
+        let found = lookup(&mut state).unwrap();
+        assert_eq!(found, (set, 1));
+        assert_eq!(state.promoted_stage_cache.replay(PromotedHit::Address(found)).args[0].value, 21);
+
+        // Refill the same address through the other bind point. Neither way
+        // needs a slot read, and a miss must leave way 1 most recently used.
+        state.set_table_noted(true, 3, 0x2000, Some(1));
+        for way in 0..2 {
+            check_stage_reads(&state, state.promoted_stage_cache.entry(set, way), false, 1, 0);
+        }
+        assert_eq!(lookup(&mut state), None);
+        insert_entry(&mut state, 0x5000, 0x9000, false, 0, 0, 31, 32);
+        assert_eq!(lookup(&mut state), Some((set, 0)));
+        assert_eq!(state.promoted_stage_cache.entry(set, 1).args[0].value, 21);
+    }
+
+    #[test]
+    fn promoted_stage_cache_stale_check_preserves_mixed_table_validation() {
+        let mut state = State::default();
+        state.set_table_noted(false, 0, 0x1000, Some(1));
+        state.table_slots[0][0].described = Described::Persistent(u32::MAX);
+        // Start just before wrap so the transient version equals the write
+        // count of a persistent slot that later replaces it at the same address.
+        state.promoted_stage_cache.transient_fill_gen = u64::MAX;
+        state.set_table_noted(false, 1, 0x2000, Some(2));
+        let (tables, table_count) = snapshot_promoted_slots(
+            &[0, 1], &state.graphics, &state.table_slots[0], state.promoted_stage_cache.transient_fill_gen,
+        ).unwrap();
+        let mut entry = PromotedStageEntry { tables, table_count, ..Default::default() };
+        assert_eq!(entry.tables[1].version, entry.tables[0].version);
+        check_stage_reads(&state, &entry, true, 2, 2);
+        state.set_table_noted(true, 3, 0x2000, Some(2));
+        check_stage_reads(&state, &entry, false, 2, 1);
+        state.table_slots[0][1].described = Described::Persistent(u32::MAX);
+        check_stage_reads(&state, &entry, false, 2, 1);
+        entry.tables[1].version = state.promoted_stage_cache.transient_fill_gen;
+        check_stage_reads(&state, &entry, false, 2, 2);
+        entry.tables[1].version = 0;
+        entry.tables[0].version ^= 1;
+        check_stage_reads(&state, &entry, false, 1, 1);
     }
 
     #[test]

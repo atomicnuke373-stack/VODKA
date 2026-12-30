@@ -52,6 +52,8 @@ use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing
 use crate::{HleModule, hle_export};
 
 pub(super) fn report_overlap_at_exit() {
+    #[cfg(feature = "diagnostics")]
+    inflate_cache::records::report();
     if larp_gpu::joint::auditing() {
         static REPORTED: AtomicBool = AtomicBool::new(false);
         if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -2193,7 +2195,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // Probe the store before reading the archive or allocating decode space.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || {
+        match miss.as_ref().and_then(inflate_cache::records::Plan::for_miss) {
+            Some(plan) => w.get_planned(Some(plan)),
+            None => w.get(),
+        }
+    }));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -2211,7 +2218,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
             })
         })?;
         if let Some(miss) = miss {
-            miss.remember_stored(bytes);
+            miss.remember_read(stored);
         }
         return Ok(Served::Stored);
     }
@@ -2238,11 +2245,29 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         return result;
     }
     if let Some(miss) = miss {
-        let entry = miss.serve(request, source)?;
+        // Search the exact same admitted key again only for watched
+        // file-to-buffer requests. A peer hit has already been stored.
+        // It must not be counted or enqueued as another new decode.
+        let mut borrowed = None;
+        let entry = if let Some(watch) = overlap.as_mut() {
+            miss.serve_checked(request, source, |point| {
+                let peer = watch.at_reservation(point)?;
+                borrowed = Some(point);
+                Some(peer)
+            })?
+        } else {
+            miss.serve(request, source)?
+        };
         if let inflate_cache::Entry::Decoded(bytes) = &entry {
-            // The RAM cache already owns the verified prefix. Give the
-            // disk writer a share only after the destination succeeded.
-            let result = write_decoded(request, into, None, |out| entry.fill(request, out))?;
+            let result = write_decoded(request, into, None, |out| entry.fill(request, out));
+            if let Some(point) = borrowed {
+                if let Some(watch) = &overlap {
+                    watch.finished_late(bytes.len(), result.is_ok(), point);
+                }
+                return result;
+            }
+            // Share a fresh decode with the disk writer only after a successful write.
+            let result = result?;
             score::unpacked(request, bytes.len());
             if let Some(store) = wanted
                 && let Some(kept) = stats::timed(Phase::Store, || store.keep_shared(bytes))
@@ -2327,11 +2352,10 @@ impl std::ops::Deref for SourceBytes<'_> {
 fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes<'_>, HRESULT> {
     let source = read_source(request)?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = inflate_cache::required_scratch(|| Scratch::intermediate(request.intermediate_size as usize))
-            .map_err(|_| fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"))?;
-        let n = inflate(&source, &mut packed)
-            .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
-        packed.truncate(n);
+        let packed = Scratch::decoded(&source, request.intermediate_size as usize).map_err(|error| match error {
+            scratch::DecodeError::Storage => fail(request, E_OUTOFMEMORY, "allocating zlib intermediate"),
+            scratch::DecodeError::Stream(hr) => fail_with_read(request, hr, "zlib before BCPack", Some(source.len())),
+        })?;
         return Ok(SourceBytes::Buffered(packed));
     }
     Ok(source)

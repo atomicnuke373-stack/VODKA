@@ -690,6 +690,12 @@ pub(crate) fn behind(queue: usize, what: u8) {
     }
 }
 
+/// Sample without consuming the tags used by the next sending report.
+#[cfg(feature = "local-performance")]
+pub(crate) fn only_other_pending(queue: usize) -> bool {
+    WAITS[queue].load(Ordering::Relaxed) == WAIT_OTHER
+}
+
 /// What a submission stood behind, for the report: the waits `behind`
 /// (`WAIT_` bits) put on its queue ahead of it.
 fn behind_name(behind: u8) -> &'static str {
@@ -1152,7 +1158,7 @@ fn between(queue: usize, late: u64) -> Gaps {
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let gaps = Gaps {
         #[cfg(feature = "compiler-trials")]
-        preflip: (queue == crate::queues::GRAPHICS && preflip::enabled())
+        preflip: preflip::watching(queue)
             .then(|| Box::new(preflip::Window::begin(&spans))),
         ..Gaps::default()
     };
@@ -1485,7 +1491,7 @@ pub(crate) fn report() {
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
         #[cfg(feature = "compiler-trials")]
         if let Some(w) = &gaps.preflip {
-            w.publish(&gaps, hz, presented);
+            w.publish(&gaps, hz, presented, queue);
         }
         let Some(window) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
@@ -1740,7 +1746,7 @@ pub(crate) fn report() {
             }
             // A rounded per-frame rate of 0.0 may hide a nonzero loss.
             #[cfg(feature = "compiler-trials")]
-            if missed != 0 && crate::joint::active() {
+            if missed != 0 && crate::joint::rendering() {
                 tracing::warn!(missed, "joint trial missed commands");
             }
             #[cfg(feature = "compiler-trials")]
@@ -1748,7 +1754,7 @@ pub(crate) fn report() {
                 *count = Some(missed);
             }
             #[cfg(feature = "compiler-trials")]
-            if missed != 0 && preflip::enabled() {
+            if missed != 0 && preflip::watching(crate::queues::GRAPHICS) {
                 tracing::warn!(missed, "preflip gap incomplete markers");
             }
             #[cfg(feature = "compiler-trials")]
@@ -1900,6 +1906,36 @@ mod preflip {
                 .into_iter()
                 .all(|(k, v)| variable(k).is_some_and(|s| s == v))
             && EXCLUDE.iter().all(|k| variable(k).is_none())
+    }
+
+    // The local diagnostic is a separate, explicitly requested observation.
+    // It cannot arm the renderer or alter the stock preflip trial policy.
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    fn local_trace(
+        profiling: bool, rendering: bool, clean: bool,
+        variable: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> bool {
+        profiling && rendering && clean
+            && variable("LARP_LOCAL_QUEUE_TRACE").is_some_and(|s| s == "1")
+            && REQUIRED[2..].iter().all(|&(k, v)| variable(k).is_some_and(|s| s == v))
+            && EXCLUDE.iter().all(|k| variable(k).is_none())
+            && ["LARP_LOG_HITCH_DETAIL", "LARP_HITCH_MS", "LARP_LOG_TRIAL_COUNTS"]
+                .iter().all(|k| variable(k).is_none())
+    }
+
+    pub(super) fn watching(queue: usize) -> bool {
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        if crate::local_performance::combined::profiling() {
+            static LOCAL: OnceLock<bool> = OnceLock::new();
+            return *LOCAL.get_or_init(|| {
+                let clean = !cfg!(feature = "diagnostics") && !larp_tracy::ON
+                    && crate::vendor::selected() && !crate::gamedisplay::memory_enabled()
+                    && !crate::rrraw::configured() && !crate::rrraw::armed()
+                    && !std::env::vars_os().any(|(key, _)| key.to_string_lossy().to_ascii_uppercase().starts_with("VODKA_TEST_"));
+                local_trace(true, crate::joint::rendering(), clean, |k| std::env::var_os(k))
+            }) && matches!(queue, crate::queues::GRAPHICS | crate::queues::COMPUTE);
+        }
+        queue == crate::queues::GRAPHICS && enabled()
     }
 
     pub(super) fn enabled() -> bool {
@@ -2094,15 +2130,25 @@ mod preflip {
                 == Some(self.end)
         }
 
-        pub(super) fn publish(&self, g: &Gaps, hz: Option<u64>, frames: u64) {
+        pub(super) fn publish(&self, g: &Gaps, hz: Option<u64>, frames: u64, queue: usize) {
             let hz = hz.unwrap_or(0);
-            let good = self.agrees(g)
+            let complete = self.agrees(g)
                 && hz > 0
                 && frames > 0
                 && self.spans != 0
-                && self.presents != 0
                 && self.clock_after == 0
                 && g.unknown.ticks == 0;
+            if queue != crate::queues::GRAPHICS {
+                #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+                if queue == crate::queues::COMPUTE {
+                    self.edges.publish_compute(
+                        self.begin, self.end, hz, frames, complete && self.presents == 0,
+                        (g.all.ticks, g.unsent.ticks), self.covered,
+                    );
+                }
+                return;
+            }
+            let good = complete && self.presents != 0;
             let [other, before, after, both] = self.rows;
             let late = g.sent_late[usize::from(WAIT_COPY)].ticks;
             let raw = Row {
@@ -2180,6 +2226,29 @@ mod preflip {
                 ..Gaps::default()
             };
             between_locked(s, 10, g)
+        }
+
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        #[test]
+        fn preflip_local_trace_requires_private_unscored_native_profile() {
+            let values = |key: &str| {
+                if key == "LARP_LOCAL_QUEUE_TRACE" {
+                    return Some("1".into());
+                }
+                REQUIRED[2..].iter().find(|&&(k, _)| k == key)
+                    .map(|&(_, v)| std::ffi::OsString::from(v))
+            };
+            assert!(local_trace(true, true, true, values));
+            for (p, r, c) in [(false, true, true), (true, false, true), (true, true, false)] {
+                assert!(!local_trace(p, r, c, values));
+            }
+            for key in REQUIRED[2..].iter().map(|v| v.0).chain(["LARP_LOCAL_QUEUE_TRACE"]) {
+                assert!(!local_trace(true, true, true, |k| if k == key { None } else { values(k) }));
+                assert!(!local_trace(true, true, true, |k| if k == key { Some("bad".into()) } else { values(k) }));
+            }
+            for &key in EXCLUDE.iter().chain(&["LARP_LOG_HITCH_DETAIL", "LARP_HITCH_MS", "LARP_LOG_TRIAL_COUNTS"]) {
+                assert!(!local_trace(true, true, true, |k| if k == key { Some("0".into()) } else { values(k) }));
+            }
         }
 
         #[test]

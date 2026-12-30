@@ -1,5 +1,5 @@
-//! Private last-recording probe. No payloads, PSO handles, pointers or logging
-//! in the interpreter. Only the existing slow-submission reporter emits rows.
+//! Private recording probe. No payloads, PSO handles, pointers or logging
+//! in the interpreter. Only existing slow-submission reporters emit rows.
 use super::{Chunk, thread_cycles};
 use crate::list::thin::{self, OperationClock, plain_op as p};
 use std::cell::Cell;
@@ -323,6 +323,35 @@ impl Record {
         (self.eligible - kept.count(), self.slow - shown)
     }
 
+    // Local totals span the entire recording. Include even sub-floor chunks
+    // in the omitted count. Only the rows have individual time coordinates.
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    fn local_omitted(&self) -> (usize, usize, u64) {
+        let (omitted, slow) = self.omitted();
+        let below = self.chunks - self.eligible;
+        (below, below + omitted, slow)
+    }
+
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_commands(
+        &self, entered: Instant, charge_us: u64, tid: u32, leg: &'static str, slot: u64, words: u64,
+        dropped: usize, retained: usize, window_ns: u64, elapsed_ns: u64,
+    ) {
+        let (position, run, attached) = self.placement.unwrap_or_default();
+        let (below_floor, omitted_chunks, omitted_slow) = self.local_omitted();
+        // Absolute chunk i corresponds to retained timeline[i - dropped].
+        // Offsets are signed from batch entry, including earlier chunks.
+        tracing::info!(
+            charge_us, tid, leg, slot, words, position, run, attached, dropped, window_ns, elapsed_ns,
+            retained, floor_ns = FLOOR_NS, measured_chunks = self.chunks, measured_calls = self.calls,
+            chunk_ns = self.wall_ns, operation_ns = self.op_ns, extra_queries = self.queries,
+            invalid_chunks = self.invalid, eligible = self.eligible, below_floor, omitted_chunks,
+            slow_ops = self.slow, omitted_slow, rows = %Rows(self, entered),
+            "local list commands v1"
+        );
+    }
+
     pub(super) fn report(&self, submit: Instant, overflow: usize, wall_id: Option<u64>) {
         if self.chunks == 0 { return }
         let Some(mode) = mode() else { return };
@@ -410,9 +439,51 @@ mod tests {
 
     fn sample(now: Instant, ns: u64, calls: u64) -> Chunk {
         Chunk {
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            allocations: Default::default(),
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            cpus: [1, 2],
             start: now, duration: Duration::from_nanos(ns), worker: true,
             upload: None, calls, closed: false, tid: 0, cycles: None,
         }
+    }
+
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn local_command_time_tracks_signed_offsets_nested_sections_and_unshown_chunks() {
+        let base = Instant::now();
+        let entered = base + Duration::from_micros(600);
+        let mut record = Record::default();
+        let parts = Parts { calls: [1, 2, 3, 4], ns: [100, 200, 300, 400] };
+        for i in 0..18 {
+            let start = base + Duration::from_millis(i);
+            let ns = match i {
+                0 => 900_000,
+                8 => 800_000,
+                16 => 700_000,
+                17 => 500_000,
+                _ => 200_000,
+            };
+            let mut detail = Detail::default();
+            detail.add(Kind::Indirect, start + Duration::from_nanos(100), ns - 90_000, None, parts);
+            for j in 0..86 {
+                let at = start + Duration::from_nanos(ns - 89_000 + j * 1_000);
+                detail.add(Kind::View, at, 1_000, None, Parts::default());
+            }
+            record.record(sample(start, ns, 87), detail);
+        }
+        assert_eq!((record.chunks, record.calls, record.invalid, record.queries), (18, 18 * 87, 0, 0));
+        assert_eq!(record.wall_ns - record.op_ns, 18 * 4_000);
+        assert_eq!((record.eligible, record.slow), (4, 4));
+        assert_eq!(record.local_omitted(), (14, 15, 1));
+        let rows = Rows(&record, entered).to_string();
+        assert!(rows.starts_with(concat!(
+            "[0,-600000,900000,87,1,896000,1,-,1,100,2,200,3,300,4,400|",
+            "Indirect,1,810000;View,86,86000;|0,Indirect,100,810000,-,1,100,2,200,3,300,4,400;]"
+        )));
+        assert!(rows.contains("[8,7400000,"));
+        assert!(rows.contains("[16,15400000,"));
+        assert_eq!(rows.matches('[').count(), 3);
     }
 
     #[test]

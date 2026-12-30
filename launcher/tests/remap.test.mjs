@@ -10,7 +10,7 @@ import { launcherScript, modules } from './launcher-source.mjs'
 const page = modules.find(file => file.fileName.endsWith('pages/remap.ts'))
 const own = page.statements.filter(node => !ts.isImportDeclaration(node) && !ts.isExportDeclaration(node))
 const script = new Script(launcherScript(own.map(node => node.getText().replace(/^export /, '')).join('\n') +
-  '\nObject.assign(globalThis, { buttons, remapTargets, pressing, remapActionMoved, remapDefaultName, renderRemapNote, renderRemapControl,' +
+  '\nObject.assign(globalThis, { buttons, remapTargets, pressing, remapActionMoved, remapDefaultName, remapChangedName, renderRemapNote, renderRemapControl,' +
   ' renderRemapRow, padIcon, padLook, resetRemap, resetRemapAction, heldButtons, startRemapCapture, cancelRemapCapture, ownSet, arrow })'))
 const read = path => readFileSync(new URL(path, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
 const runtime = read('../../crates/larp-game/src/settings.rs')
@@ -37,6 +37,14 @@ const saved = (s, set = 'foot') => Object.fromEntries(remapFieldsOf(set).flatMap
 // The rows of the actions used here.
 const SPRINT = 'pad:0', JUMP = 'pad:1', CROUCH = 'pad:2', ENTER = 'pad:4', RELOAD = 'pad:9', HANDBRAKE = 'pad:14', BOAT_JUMP = 'pad:32'
 const SWIM = 'pad:37', PHONE = 'pad:38'
+
+test('Show changed includes a shared action that only moved in a vehicle', () => {
+  const app = run({ controller_remap_drive_up: 'd-pad down', controller_remap_drive_down: 'd-pad up' })
+  assert.equal(app.remapActionMoved(PHONE), true)
+  assert.equal(app.remapDefaultName(PHONE), 'D-pad up')
+  assert.equal(app.remapChangedName(PHONE), 'D-pad down')
+  assert.deepEqual(app.flushed, [])
+})
 
 test('the launcher knows the same buttons as the game, and F10\'s actions in its groups and order', () => {
   const choices = [...runtime.match(/const ANY_BUTTON[\s\S]*?\];/)[0].matchAll(/c\("([^"]+)"/g)].map(match => match[1])

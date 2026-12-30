@@ -46,6 +46,8 @@ pub mod pieces;
 /// Streamed mip levels on the card, under handles (in the title's memory's place).
 pub mod mips;
 mod detile_gpu;
+#[cfg(test)]
+mod device_test;
 mod bufobj;
 /// The title's freed view slots, held back from its pool while lists in flight can name them.
 pub mod slotfree;
@@ -103,8 +105,16 @@ mod host;
 mod indirect;
 // A release uses the immutable gameplay policy. The other entry point
 // only exists for private comparisons and has no release activator.
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 pub mod continuation;
+#[cfg(feature = "local-performance")]
+mod local_performance;
+// Only the public Windows build restricts individual trial selectors to
+// the frozen values admitted for this gameplay device.
+#[cfg(feature = "windows-performance")]
+use local_performance::combined::trial_env;
+#[cfg(not(feature = "windows-performance"))]
+use std::env as trial_env;
 #[cfg(feature = "compiler-trials")]
 pub mod joint;
 #[cfg(feature = "compiler-trials")]
@@ -114,6 +124,8 @@ pub mod joint {
     #[inline]
     pub const fn active() -> bool { false }
     #[inline]
+    pub(crate) const fn rendering() -> bool { false }
+    #[inline]
     pub const fn reuse() -> bool { false }
     #[inline]
     pub const fn auditing() -> bool { false }
@@ -122,6 +134,8 @@ pub mod joint {
 pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
+#[cfg(feature = "diagnostics")]
+pub mod trial_counts;
 pub mod object;
 mod gamedisplay;
 mod outputrate;
@@ -185,6 +199,7 @@ mod writers;
 
 pub use draw::world_drawn_for;
 pub use heaps::on_ram_pressure;
+pub use host::cache_statistics::report_preparation_cache;
 pub use host::{
     alt_enter, ask_display_mode, card_wait_standing, closes_game_window, display_mode_status, mesh_shader_support, on_background_thread,
     on_every_report, on_failure, on_frame_thread, on_report, on_window_gone, on_window_input,
@@ -264,3 +279,12 @@ fn enabled_by_default(name: &str) -> bool {
         value == "0" || value.eq_ignore_ascii_case("off")
     })
 }
+
+// A release performance profile must not silently ship a partial renderer.
+#[cfg(all(
+    windows,
+    feature = "windows-performance",
+    not(any(feature = "continuation", feature = "diagnostics")),
+    not(all(vodka_ground_rows, vodka_probe_offsets, vodka_local_mesh_db)),
+))]
+compile_error!("windows-performance requires the release DXC and Agility SDK 1.620.2 headers");

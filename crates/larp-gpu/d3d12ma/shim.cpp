@@ -113,10 +113,36 @@ static InfoKey key_of(const D3D12_RESOURCE_DESC* d) {
 // The most descriptions kept; past it the cache starts again.
 static const size_t INFO_KEPT = 16384;
 
+#ifdef LARP_TEXTURE_INFO_TRIALS
+#include "texture_info.h"
+#include <memory>
+#include <chrono>
+#include <thread>
+static constexpr UINT32 LARP_BUDGET_TOTALS = 32;
+static constexpr UINT32 LARP_BUDGET_PAGES = 64;
+static constexpr UINT32 LARP_BUDGET_TRACK = 128;
+static constexpr UINT32 LARP_MASK = 256;
+static constexpr UINT32 LARP_MASK_CAPACITY = 512;
+static constexpr UINT32 LARP_MASK_AUDIT = 1024;
+
+static void configure_reads(D3D12MA::Allocator* allocator, UINT32 flags) {
+    allocator->LarpConfigureReads((flags & LARP_BUDGET_TOTALS) != 0,
+        (flags & LARP_BUDGET_PAGES) != 0, (flags & LARP_BUDGET_TRACK) != 0,
+        (flags & LARP_MASK) != 0, (flags & LARP_MASK_CAPACITY) != 0,
+        (flags & LARP_MASK_AUDIT) != 0);
+}
+#endif
+
 struct Heaps {
     bool cache = false;
     std::shared_mutex infoLock;
     std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    texture_info::Trial trial;
+    bool localTotals = false;
+    bool fixture = false;
+    std::atomic<UINT32> pendingPieces{0};
+#endif
     D3D12MA::Allocator* allocator;
     // Size-segregated pools to bound external fragmentation:
     // [0] medium non-RT (<= 1 MiB, 64 KiB aligned)       -> block / 2 (16 MiB on 8 GB, 32 MiB on 12+ GB)
@@ -197,6 +223,11 @@ struct Piece final : IUnknown {
             held.pool = pool;
             ++heaps->revision[pool];
         }
+#ifdef LARP_TEXTURE_INFO_TRIALS
+        // Only a private fixture can retire its allocator. Increment
+        // after the final throwing operation, before publishing the Piece.
+        if (heaps->fixture) heaps->pendingPieces.fetch_add(1, std::memory_order_relaxed);
+#endif
     }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
         if (IsEqualIID(riid, IID_IUnknown)) {
@@ -221,6 +252,11 @@ struct Piece final : IUnknown {
                 }
             }
             allocation->Release();
+#ifdef LARP_TEXTURE_INFO_TRIALS
+            // A zero byte count precedes the allocator's final block work.
+            // This is the last access to the fixture, including on workers.
+            if (heaps->fixture) heaps->pendingPieces.fetch_sub(1, std::memory_order_acq_rel);
+#endif
             delete this;
         }
         return left;
@@ -260,9 +296,18 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
     for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
     made->block = block;
     made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    if (made->cache) made->trial.init(device, flags);
+#endif
     D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
     for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    if (SUCCEEDED(hr)) {
+        made->localTotals = (flags & (LARP_BUDGET_TOTALS | LARP_BUDGET_TRACK)) != 0;
+        configure_reads(made->allocator, flags);
+    }
+#endif
     for (int i = 0; SUCCEEDED(hr) && i < 5; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
@@ -307,6 +352,15 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(Heaps* heaps, ID3D12Device
                                                       const D3D12_RESOURCE_DESC* desc) {
     if (!heaps->cache) return ask_device(device, desc);
     const InfoKey key = key_of(desc);
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    if (heaps->trial.active()) {
+        if (heaps->trial.device != device) {
+            heaps->trial.stats.note(texture_info::fallback);
+            return ask_device(device, desc);
+        }
+        return heaps->trial.lookup(heaps->infos, heaps->infoLock, key, [&] { return ask_device(device, desc); });
+    }
+#endif
     {
         std::shared_lock<std::shared_mutex> read(heaps->infoLock);
         auto found = heaps->infos.find(key);
@@ -325,6 +379,34 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(Heaps* heaps, ID3D12Device
 }
 
 // The cache's answer for `desc` against the device's: for the layer's tests.
+#ifdef LARP_TEXTURE_INFO_TRIALS
+// Rust supplies an output of exactly the reported length. Individual
+// process totals are cumulative. A snapshot does not lock the cache.
+extern "C" UINT32 larp_texture_info_counts(Heaps* heaps, UINT64* out, UINT32 length) noexcept {
+    if (!heaps || !out || length != texture_info::count || !heaps->trial.stats.enabled) return 0;
+    for (UINT32 i = 0; i < length; ++i)
+        out[i] = heaps->trial.stats.values[i].load(std::memory_order_relaxed);
+    return length;
+}
+
+// A test-only call with a fresh, isolated metadata cache. No allocator
+// or texture is constructed. The device stays owned by the caller.
+extern "C" UINT32 larp_texture_info_replay(ID3D12Device* device, UINT32 flags,
+        const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* results, UINT32 n,
+        UINT64* out, UINT32 length) noexcept {
+    if (!device || !desc || !results || !out || n == 0 || n > 1024) return 0;
+    try {
+        Heaps heaps{};
+        heaps.cache = true;
+        heaps.trial.init(device, flags | texture_info::track_bit);
+        for (UINT32 i = 0; i < n; ++i) results[i] = allocation_info(&heaps, device, &desc[i]);
+        return larp_texture_info_counts(&heaps, out, length);
+    } catch (...) {
+        return 0;
+    }
+}
+#endif
+
 extern "C" int larp_d3d12ma_info_key_equal(const D3D12_RESOURCE_DESC* a, const D3D12_RESOURCE_DESC* b) {
     return key_of(a) == key_of(b) ? 1 : 0;
 }
@@ -774,10 +856,135 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
 // allocator's own counts; no pass over its heaps).
 extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
     D3D12MA::Budget own = {};
-    heaps->allocator->GetBudget(&own, nullptr);
+#ifdef LARP_TEXTURE_INFO_TRIALS
+    if (heaps->localTotals) heaps->allocator->LarpLocalTotals(own.Stats);
+    else
+#endif
+        heaps->allocator->GetBudget(&own, nullptr);
     *all = own.Stats.BlockBytes;
     *taken = own.Stats.AllocationBytes;
 }
+
+#ifdef LARP_TEXTURE_INFO_TRIALS
+extern "C" UINT32 larp_texture_budget_counts(Heaps* heaps, UINT64* out, UINT32 length) noexcept {
+    return heaps ? heaps->allocator->LarpReadCounts(out, length) : 0;
+}
+
+// Exercise the same fixed-size texture pool with one preallocated heap
+// and no GPU commands. A miss may not hide a later coalesced range.
+extern "C" UINT32 larp_texture_mask_replay(ID3D12Device* device, IDXGIAdapter* adapter,
+        UINT32 flags, UINT64* out, UINT32 length) noexcept {
+    if (!device || !adapter || !out || length != 11) return 0;
+    try {
+        struct Release {
+            void operator()(D3D12MA::Allocator* p) const { p->Release(); }
+            void operator()(D3D12MA::Pool* p) const { p->Release(); }
+            void operator()(D3D12MA::Allocation* p) const { p->Release(); }
+        };
+        D3D12MA::ALLOCATOR_DESC setup = {};
+        setup.pDevice = device;
+        setup.pAdapter = adapter;
+        D3D12MA::Allocator* created = nullptr;
+        if (FAILED(D3D12MA::CreateAllocator(&setup, &created)) || !created) return 0;
+        std::unique_ptr<D3D12MA::Allocator, Release> owner(created);
+        configure_reads(created, flags | LARP_BUDGET_TRACK);
+        D3D12MA::POOL_DESC desc = {};
+        desc.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
+        desc.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        desc.HeapFlags = holds(false) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+        constexpr UINT64 mb = 1ULL << 20;
+        desc.BlockSize = 8 * mb;
+        desc.MinBlockCount = desc.MaxBlockCount = 1;
+        D3D12MA::Pool* pool = nullptr;
+        if (FAILED(created->CreatePool(&desc, &pool)) || !pool) return 0;
+        std::unique_ptr<D3D12MA::Pool, Release> live(pool);
+        std::unique_ptr<D3D12MA::Allocation, Release> held[9];
+        auto take = [&](unsigned slot, UINT64 bytes, bool fits) {
+            D3D12MA::ALLOCATION_DESC request = {};
+            request.CustomPool = pool;
+            request.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
+                            D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+            D3D12_RESOURCE_ALLOCATION_INFO info = {};
+            info.SizeInBytes = bytes;
+            info.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+            D3D12MA::Allocation* next = nullptr;
+            const HRESULT hr = created->AllocateMemory(&request, &info, &next);
+            held[slot].reset(next);
+            if (!fits) return hr == E_OUTOFMEMORY && !next;
+            return hr == S_OK && next && next->GetHeap() && next->GetSize() == bytes;
+        };
+        for (unsigned i = 0; i < 8; ++i)
+            if (!take(i, mb, true) || held[i]->GetOffset() != i * mb) return 0;
+        if (!take(8, mb, false) || !take(8, mb, false)) return 0;
+        for (unsigned i = 0; i < 8; i += 2) held[i].reset();
+        if (!take(8, 2 * mb, false) || !take(8, 2 * mb, false)) return 0;
+        held[1].reset();
+        if (!take(8, 2 * mb, true) || held[8]->GetOffset() > mb ||
+            held[8]->GetHeap() != held[3]->GetHeap()) return 0;
+        return created->LarpReadCounts(out, length);
+    } catch (...) {
+        return 0;
+    }
+}
+
+// The isolated WARP fixture never submits work. Finish releasing all
+// private-data references before destroying the test pools and allocator.
+extern "C" UINT32 larp_texture_budget_replay(ID3D12Device* device, IDXGIAdapter* adapter,
+        UINT32 flags, UINT64* out, UINT32 length) noexcept {
+    if (!device || !adapter || !out || length != 6) return 0;
+    try {
+        Heaps* raw = nullptr;
+        if (FAILED(create(device, adapter, 32ULL << 20, flags | LARP_BUDGET_TRACK, &raw)) || !raw) return 0;
+        raw->fixture = true;
+        auto dispose = [](Heaps* h) {
+            // A driver that retains a test resource also retains its Piece.
+            // On that failed run keep its owner alive until process exit.
+            if (h->pendingPieces.load(std::memory_order_acquire) != 0) return;
+            for (auto* pool : h->pools) pool->Release();
+            h->allocator->Release();
+            delete h;
+        };
+        std::unique_ptr<Heaps, decltype(dispose)> fixture(raw, dispose);
+        D3D12_RESOURCE_DESC desc = {};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        desc.Height = 256;
+        desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        auto agrees = [&](bool live) {
+            UINT64 blockBytes = 0, allocationBytes = 0;
+            larp_d3d12ma_bytes(raw, &blockBytes, &allocationBytes);
+            D3D12MA::Budget ref{};
+            raw->allocator->GetBudget(&ref, nullptr);
+            return blockBytes == ref.Stats.BlockBytes && allocationBytes == ref.Stats.AllocationBytes &&
+                   (allocationBytes != 0) == live && allocationBytes <= blockBytes;
+        };
+        for (UINT i = 0; i < 96; ++i) {
+            desc.Width = 256u + (i % 7) * 4;
+            ID3D12Resource* texture = nullptr;
+            UINT64 bytes = 0, saved = 0;
+            UINT32 how = 0;
+            const HRESULT hr = larp_d3d12ma_texture(raw, device, &desc, D3D12_RESOURCE_STATE_COMMON,
+                i % 2 == 0, &texture, &bytes, &how, &saved);
+            auto release = [](ID3D12Resource* r) { r->Release(); };
+            std::unique_ptr<ID3D12Resource, decltype(release)> held(texture, release);
+            if (FAILED(hr) || !held || !bytes || !agrees(true)) return 0;
+            if (raw->pendingPieces.load(std::memory_order_acquire) != 1) return 0;
+            held.reset();
+            // A driver thread may still be returning the allocation.
+            // Never treat a cleared map or a zero byte count as a fence.
+            for (unsigned check = 0; raw->pendingPieces.load(std::memory_order_acquire) != 0; ++check) {
+                if (check == 200) return 0;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!agrees(false)) return 0;
+        }
+        return larp_texture_budget_counts(raw, out, length);
+    } catch (...) {
+        return 0;
+    }
+}
+#endif
 
 // Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
 // placed here), the bytes taken in that heap, and the heap's size. (LarpCity PR #5691.)

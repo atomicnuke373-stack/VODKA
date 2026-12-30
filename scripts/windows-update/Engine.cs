@@ -4,6 +4,10 @@ using System.IO;
 using System.Linq;
 using System.Diagnostics;
 using System.Collections.Generic;
+#if UNIVERSAL
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+#endif
 
 namespace VodkaPatch
 {
@@ -11,7 +15,13 @@ namespace VodkaPatch
 
     internal sealed class Engine
     {
+#if UNIVERSAL
+        internal const string Backup = "VODKA rollback before 0.9.5";
+        private const string Expected = "VODKA 0.9.2, 0.9.3 or 0.9.4";
+#else
         internal const string Backup = "VODKA rollback 0.9.3";
+        private const string Expected = "VODKA 0.9.3";
+#endif
         private readonly string root;
         private readonly Pair pair;
         private readonly string backup;
@@ -29,7 +39,7 @@ namespace VodkaPatch
             lease = Path.Combine(root, ".vodka-install.lock");
         }
 
-        private static bool Present(string path, bool directory)
+        internal static bool Present(string path, bool directory)
         {
             FileAttributes a;
             try { a = File.GetAttributes(path); }
@@ -44,7 +54,7 @@ namespace VodkaPatch
         {
             for (var dir = new DirectoryInfo(root); dir != null; dir = dir.Parent)
                 if (!Present(dir.FullName, true))
-                    throw new DirectoryNotFoundException("Select an existing VODKA 0.9.3 folder.");
+                    throw new DirectoryNotFoundException("Select an existing " + Expected + " folder.");
             Present(backup, true);
             Present(lease, false);
         }
@@ -55,7 +65,7 @@ namespace VodkaPatch
             using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
             {
                 if (f.Length != item.OldLength && f.Length != item.NewLength)
-                    throw new InvalidDataException("Unexpected file size for " + item.Name + ". Keep the original VODKA 0.9.3 pair together.");
+                    throw new InvalidDataException("Unexpected file size for " + item.Name + ". Keep the original " + Expected + " pair together.");
                 using (var reader = new BinaryReader(f))
                 {
                     byte[] bytes = reader.ReadBytes(checked((int)f.Length));
@@ -87,6 +97,9 @@ namespace VodkaPatch
             try
             {
                 CheckFolder();
+#if UNIVERSAL
+                if (!SourceRecorded()) return false;
+#endif
                 foreach (var item in pair.Members) ReadOld(item);
                 return true;
             }
@@ -126,23 +139,70 @@ namespace VodkaPatch
             if (Pending(item)) Cleanup(Marker(item));
         }
 
+#if UNIVERSAL
+        internal void CheckInstallation(bool install)
+        {
+            CheckFolder();
+            CheckProcesses();
+            // A damaged or customized shader pack must never prevent restoring
+            // a verified earlier pair, including after an interruption.
+            if (install) Pair.CheckShaders(root);
+        }
+
+        // Tie the whole rollback pair to this exact wizard and source, even
+        // after the temporary per-file recovery records have been removed.
+        private bool SourceRecorded(bool create = false)
+        {
+            string path = Path.Combine(backup, "source.txt");
+            byte[] receipt = pair.Members.SelectMany(Receipt).ToArray();
+            if (!Present(path, false))
+            {
+                if (!create) return false;
+                string temp = WriteNew(backup, receipt);
+                try { File.Move(temp, path); }
+                finally { Cleanup(temp); }
+            }
+            if (new FileInfo(path).Length != receipt.Length || !File.ReadAllBytes(path).SequenceEqual(receipt))
+                throw new InvalidDataException("This rollback belongs to another update.");
+            return true;
+        }
+#endif
         internal State Inspect()
         {
             CheckFolder();
+#if UNIVERSAL
+            bool recorded = SourceRecorded();
+            int receipts = 0;
+#endif
             int missing = 0;
             var changed = new List<Member>();
             foreach (var item in pair.Members)
             {
                 bool pending = Pending(item);
+#if UNIVERSAL
+                if (pending) ++receipts;
+#endif
                 if (!Present(Target(item), false) && pending) { ++missing; continue; }
                 if (Updated(item, Read(Target(item), item))) changed.Add(item);
             }
+#if UNIVERSAL
+            // A manually mixed pair is never an update candidate. Repair is
+            // possible only for a transaction with BOTH verified originals.
+            if (missing != 0 || (changed.Count != 0 && changed.Count != pair.Members.Length))
+            {
+                if (!recorded || receipts != pair.Members.Length || missing > 1)
+                    throw new InvalidDataException("No verified interrupted update.");
+                foreach (var item in pair.Members) ReadOld(item);
+                return missing == 0 ? State.Incomplete : State.Recovery;
+            }
+#else
             if (missing != 0)
             {
                 if (missing != 1) throw new InvalidDataException("A verified existing VODKA file is required.");
                 foreach (var item in pair.Members) ReadOld(item);
                 return State.Recovery;
             }
+#endif
             if (changed.Count == pair.Members.Length) return State.Updated;
             // Refuse a partial or cross-edition rollback before saving even
             // one new original. Run repeats this check under the file lock.
@@ -166,11 +226,79 @@ namespace VodkaPatch
                     CheckProcesses();
                     File.Move(tmp, Target(item));
                     if (Updated(item, Read(Target(item), item))) throw new IOException("Restore verification failed.");
+#if !UNIVERSAL
                     End(item);
+#endif
                 }
                 finally { Cleanup(tmp); }
             }
         }
+#if UNIVERSAL
+        // FILE_ID_INFO covers directory aliases and executable hard links.
+        // Use the same checks for side-by-side installations and test fixtures.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct FileId
+        {
+            public ulong Volume, Low, High;
+            internal bool Same(FileId other)
+            {
+                return Volume == other.Volume && Low == other.Low && High == other.High;
+            }
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(string path, uint access, FileShare share,
+            IntPtr security, FileMode mode, uint flags, IntPtr template);
+
+        [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+        private static extern bool GetFileInformationByHandleEx(SafeFileHandle handle, int infoClass,
+            out FileId id, uint size);
+
+        private static FileId Identify(string path)
+        {
+            const uint BackupSemantics = 0x02000000; // Also open directory handles.
+            const int FileIdInfo = 18;
+            using (var h = CreateFileW(path, 0, FileShare.ReadWrite | FileShare.Delete,
+                IntPtr.Zero, FileMode.Open, BackupSemantics, IntPtr.Zero))
+            {
+                FileId id;
+                if (h.IsInvalid || !GetFileInformationByHandleEx(h, FileIdInfo, out id, (uint)Marshal.SizeOf(typeof(FileId))) ||
+                    id.Volume == 0 || (id.Low | id.High) == 0)
+                    throw new IOException("Could not verify a Windows file identity.");
+                return id;
+            }
+        }
+
+        internal bool UsesInstallation(string executable)
+        {
+            if (String.IsNullOrEmpty(executable) || !Path.IsPathRooted(executable) ||
+                Identify(root).Same(Identify(Path.GetDirectoryName(executable)))) return true;
+            var image = Identify(executable);
+            foreach (var member in pair.Members)
+            {
+                string path = Target(member);
+                if (Present(path, false) && image.Same(Identify(path))) return true;
+            }
+            return false;
+        }
+
+        private void CheckProcesses()
+        {
+            foreach (string name in new[] { "vodka", "vodka-launcher" })
+            {
+                var open = Process.GetProcessesByName(name);
+                try
+                {
+                    foreach (var process in open)
+                        if (UsesInstallation(process.MainModule.FileName))
+                            throw new IOException("Close VODKA and its launcher first.");
+                }
+                catch (System.ComponentModel.Win32Exception e) { throw new IOException("Cannot verify an active process.", e); }
+                catch (InvalidOperationException e) { throw new IOException("Cannot verify an active process.", e); }
+                finally { foreach (var process in open) process.Dispose(); }
+            }
+        }
+#else
         // Never stop the game, the launcher or another instance of the updater.
         private static void CheckProcesses()
         {
@@ -182,6 +310,7 @@ namespace VodkaPatch
                     throw new IOException("Close VODKA and its launcher, then run this update again.");
             }
         }
+#endif
 
         private static string WriteNew(string directory, byte[] bytes)
         {
@@ -275,7 +404,9 @@ namespace VodkaPatch
                     Backup + " under " + Path.GetFileName(displaced) + ".", ex);
             }
             Cleanup(displaced);
+#if !UNIVERSAL
             End(item);
+#endif
         }
         internal void Run(State expected, bool install, Action<int> progress)
         {
@@ -284,6 +415,11 @@ namespace VodkaPatch
             using (var gate = new FileStream(lease, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
             {
                 gate.Lock(0, 1);
+#if UNIVERSAL
+                CheckInstallation(install);
+                if (install ? expected != State.Original : !HasVerifiedRollback())
+                    throw new InvalidDataException("No matching source or rollback pair.");
+#endif
                 if (Inspect() != expected)
                     throw new IOException("The installed version has changed. Reopen the updater.");
                 if (expected == State.Recovery)
@@ -316,6 +452,13 @@ namespace VodkaPatch
                         Prepare(entry, install);
                         progress(10 + 25 * plan.Count);
                     }
+#if UNIVERSAL
+                    // Keep both receipts until the pair is committed or both
+                    // files are back. A power loss must not authorize a guess.
+                    SourceRecorded(install);
+                    if (!HasVerifiedRollback()) throw new IOException("Could not verify both original files.");
+                    foreach (var item in pair.Members) Begin(item);
+#endif
                     foreach (var entry in plan)
                     {
                         done.Push(entry);
@@ -324,6 +467,10 @@ namespace VodkaPatch
                     }
                     if (Inspect() != (install ? State.Updated : State.Original))
                         throw new IOException("The installed file pair failed verification.");
+#if UNIVERSAL
+                    CheckInstallation(install);
+                    if (!HasVerifiedRollback()) throw new IOException("The rollback files changed.");
+#endif
                     foreach (var item in pair.Members) End(item);
                     progress(100);
                     resolved = true;
@@ -336,9 +483,25 @@ namespace VodkaPatch
                         var entry = done.Pop();
                         try
                         {
+#if UNIVERSAL
+                            // ReplaceFile may move the destination and then
+                            // fail. Only restore a still-missing target from
+                            // this transaction's pre-verified undo copy.
+                            if (!Present(Target(entry.Item), false))
+                            {
+                                CheckFolder();
+                                CheckProcesses();
+                                if (!Pending(entry.Item) || !SourceRecorded() ||
+                                    Updated(entry.Item, Read(entry.Undo, entry.Item)) != entry.WasNew)
+                                    throw new IOException("Unverified interrupted file.");
+                                File.Move(entry.Undo, Target(entry.Item));
+                            }
+#endif
                             if (Updated(entry.Item, Read(Target(entry.Item), entry.Item)) != entry.WasNew)
                                 Exchange(entry, true);
+#if !UNIVERSAL
                             else End(entry.Item);
+#endif
                         }
                         catch { failed.Add(entry.Item.Name); }
                     }
@@ -347,6 +510,10 @@ namespace VodkaPatch
                             String.Join(", ", failed.ToArray()) + ".", cause);
                     if (Inspect() != expected)
                         throw new IOException("VODKA changed unexpectedly. Keep the rollback folder and rerun the updater.", cause);
+#if UNIVERSAL
+                    if (expected == State.Original || expected == State.Updated)
+                        foreach (var item in pair.Members) End(item);
+#endif
                     resolved = true;
                     throw new IOException("Your previous files are still in place. " + cause.Message, cause);
                 }

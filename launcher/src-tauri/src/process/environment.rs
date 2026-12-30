@@ -68,6 +68,10 @@ pub(super) fn overlay_theme_env(theme: &config::Theme) -> String {
 #[cfg(windows)]
 pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_LOG",
+    #[cfg(feature = "local-performance")]
+    "LARP_LOCAL_PERFORMANCE",
+    #[cfg(feature = "local-performance")]
+    "LARP_DESCRIPTOR_REUSE",
     "LARP_GAME_DIR",
     "LARP_CACHE_DIR",
     "LARP_SHADER_REPLACE",
@@ -114,6 +118,10 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
 /// Any other `LARP_*` variable is a user's diagnostic or tuning override and passes through.
 #[cfg(windows)]
 pub(crate) fn is_managed_larp_env(upper_name: &str) -> bool {
+    #[cfg(feature = "local-performance")]
+    if performance::managed(upper_name) {
+        return true;
+    }
     MANAGED_LARP_ENV_KEYS.contains(&upper_name)
         || SETTINGS
             .iter()
@@ -154,6 +162,8 @@ pub(super) fn prepare_command_for_gpu(
         LaunchAdapter {
             warp,
             display: None,
+            #[cfg(feature = "windows-performance")]
+            native_experiments: || true,
             nvidia_arch,
         },
     )
@@ -195,6 +205,8 @@ pub(super) fn build(
         LaunchAdapter {
             warp,
             display,
+            #[cfg(all(windows, feature = "windows-performance"))]
+            native_experiments: crate::platform::native_experiments_available,
             nvidia_arch: || {
                 let hw = crate::hardware::detect();
                 (hw.vendor_id == Some(0x10de)).then_some(hw.arch)
@@ -207,6 +219,8 @@ struct LaunchAdapter<'a> {
     warp: Option<&'a std::ffi::OsStr>,
     display: Option<(u32, u32)>,
     nvidia_arch: fn() -> Option<String>,
+    #[cfg(all(windows, feature = "windows-performance"))]
+    native_experiments: fn() -> bool,
 }
 
 // Windows normally inherits unmanaged variables without copying them
@@ -251,6 +265,8 @@ fn build_for_adapter(
         warp,
         display,
         nvidia_arch,
+        #[cfg(all(windows, feature = "windows-performance"))]
+        native_experiments,
     } = adapter;
     let paths = &config.paths;
     config::validate_runner_target(&paths.larp_exe)?;
@@ -406,13 +422,30 @@ fn build_for_adapter(
     } else {
         Values::new()
     };
+    #[cfg(all(windows, feature = "windows-performance"))]
+    let profile = performance::release_profile(
+        launch, &saved_settings,
+        paths.shader_replace.as_os_str().is_empty() || paths.shader_replace == root.join("shader-replace"),
+        warp.is_none() && LAUNCH_RT == "hardware",
+        native_experiments,
+    );
+    #[cfg(all(windows, feature = "local-performance", not(feature = "windows-performance")))]
+    let profile = launch.performance_profile.as_str();
+    #[cfg(all(windows, feature = "local-performance"))]
+    let local_native = profile == "experimental" && performance::apply_native(&mut child, launch);
+    #[cfg(not(all(windows, feature = "local-performance")))]
+    let local_native = false;
     let choice = FrameGenChoice::resolve(|key| ctx.inherited(key), &saved_settings);
-    if kind == Kind::Play
+    if !local_native && kind == Kind::Play
         && let Some(rate) = choice.xess
     {
         child.env("LARP_XESS_FG", rate.to_string());
     }
-    let runtime = dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch);
+    let runtime = if local_native {
+        DlssFg::NoPlugin
+    } else {
+        dlss_fg_runtime(launch, streamline_dir.is_some(), choice, nvidia_arch)
+    };
     let mfg = match resolve_mfg_unlocker(root, &paths.game_dir, launch, runtime) {
         Ok(path) => path,
         // A stale optional DLL path must not block offline preparation.
@@ -444,7 +477,7 @@ fn build_for_adapter(
     }
     // The INT8 proxy and Unlocker both hook NGX. Never load them together,
     // including when the user selected INT8 upscaling with Ada 3x/4x.
-    if launch.dlss_int8 != "off" && mfg.is_none() {
+    if !local_native && launch.dlss_int8 != "off" && mfg.is_none() {
         let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
             .unwrap_or_else(|| root.join("dlss-int8"));
         child
@@ -462,6 +495,12 @@ fn build_for_adapter(
         } else if let Ok(Some(dir)) = crate::mods::extra_dir(config) {
             child.env("LARP_MODS_DIR", dir);
         }
+    }
+    // Balanced hashes the Play environment. Full and Fast return earlier
+    // and retain their regular shader preparation path.
+    #[cfg(all(windows, feature = "local-performance"))]
+    if matches!(kind, Kind::Play | Kind::Shaders) {
+        performance::apply(&mut child, profile, launch.disable_native_mods);
     }
     if let Some(bias) = launch.mip_bias {
         child.env("LARP_MIP_BIAS", bias.to_string());

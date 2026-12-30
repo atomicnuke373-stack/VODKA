@@ -144,6 +144,41 @@ fn frame_pacing_is_recorded_only_when_it_is_set() {
     assert_eq!(overrides("frame_pacing=on", Some("0")), r#"["frame_pacing=off"]"#);
 }
 
+#[cfg(all(windows, feature = "local-performance"))]
+#[test]
+fn local_native_evidence_uses_the_effective_scene_and_retains_quality() {
+    let ini = "upscaler=dlss\nupscaler_mode=performance\nframe_generation=3x\nscaling_mode=2/3\n\
+               neural_rendering=on\nframe_warp=on\nray_reconstruction=on\nraw_reflections=on\n\
+               full_reflections=on\nreflection_quality=ultra\nlocal_shadow_quality=high\n";
+    let resolve = |native: &str| Settings::resolve(ini, Console::SeriesX, |key| {
+        Some(match key {
+            "LARP_LOCAL_NATIVE" => native,
+            "LARP_LOCAL_PERFORMANCE" | "LARP_NO_MODS" | "LARP_RR" | "LARP_RR_RAW" => "1",
+            "LARP_RESOLUTION" => "3440x1440",
+            "LARP_RT" => "hardware",
+            "LARP_UPSCALER_SCALE" => "0.5",
+            "LARP_UPSCALER" => "dlss",
+            "LARP_FRAME_GENERATION" => "3x",
+            _ => return None,
+        }.to_owned())
+    }).unwrap();
+    let standard = resolve("0");
+    assert_eq!(standard.requested, Some(dlss::DLSS));
+    assert_eq!(standard.fields["internalScale"], "50");
+    assert_eq!(standard.fields["fg"], "true");
+    let native = resolve("1");
+    assert_eq!(native.requested, Some(dlss::OWN));
+    assert_eq!(native.size, Some((3440, 1440)));
+    assert_eq!(native.fields["quality"], quote("native"));
+    assert_eq!(native.fields["internalScale"], "100");
+    assert_eq!(native.fields["fg"], "false");
+    assert_eq!(native.fields["rr"], "false");
+    for value in ["scaling_mode=1/1", "frame_warp=off", "neural_rendering=off", "raw_reflections=off",
+                  "full_reflections=on", "reflection_quality=ultra", "local_shadow_quality=high"] {
+        assert!(native.fields["overrides"].contains(&quote(value)), "{value}");
+    }
+}
+
 fn weather(track: Option<&str>, fix: Option<&str>) -> Result<&'static str> {
     let fix = fix.map(|value| value.trim().to_ascii_lowercase());
     match (track.map(str::trim), fix.as_deref()) {
@@ -186,6 +221,8 @@ impl Settings {
         }
         let mut values = BTreeMap::new();
         let mut overrides = BTreeMap::new();
+        #[cfg(all(windows, feature = "local-performance"))]
+        let native = larp_hle::settings::LocalNative::resolve(console, &env);
         for s in SETTINGS {
             if matches!(
                 s.target,
@@ -200,6 +237,8 @@ impl Settings {
                 continue;
             }
             let from_env = s.env.and_then(&env).and_then(|v| override_value(s, &v));
+            #[cfg(all(windows, feature = "local-performance"))]
+            let from_env = native.choice(s).map(|(_, value)| value).or(from_env);
             let value = if let Some(v) = from_env {
                 v
             } else if let Some(&t) = file.get(s.key).filter(|t| !s.is_default_value(t)) {

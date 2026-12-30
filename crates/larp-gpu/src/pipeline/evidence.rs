@@ -53,6 +53,20 @@ pub(crate) fn session() -> Option<&'static Session> {
     SESSION.get()
 }
 
+// Use the same two-fence baseline as the cumulative late_work sample. A
+// completion number belongs to one job even if other workers log first.
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+pub(super) fn profile_job(finished: u64) -> Option<u64> {
+    let baseline = *session()?.ready_at.get()?;
+    late_job_number(finished, baseline, crate::local_performance::combined::profiling())
+}
+
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+fn late_job_number(finished: u64, baseline: u64, profiling: bool) -> Option<u64> {
+    let number = finished.checked_sub(baseline)?;
+    (profiling && (1..=8).contains(&number)).then_some(number)
+}
+
 /// Only inspect the device selected by the real launch.
 pub fn evidence_device(requested: Option<u32>) -> Option<(String, String, u64, u32)> {
     host::evidence_device(requested)
@@ -278,6 +292,19 @@ impl Session {
 mod tests {
     use super::*;
     use std::{env, process::Command};
+
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn late_job_numbers_use_the_exact_completion_order_only_in_profiles() {
+        let baseline = 32_701;
+        for finished in [0, baseline - 1, baseline, baseline + 9, u64::MAX] {
+            assert_eq!(late_job_number(finished, baseline, true), None);
+        }
+        for n in [8, 1, 3, 7, 2, 6, 4, 5] {
+            assert_eq!(late_job_number(baseline + n, baseline, false), None);
+            assert_eq!(late_job_number(baseline + n, baseline, true), Some(n));
+        }
+    }
 
     // Synthetic 1x1x1 compute program containing just an end instruction.
     // One compressed FSSM record inside XBCH, XDAT and DXBC headers.

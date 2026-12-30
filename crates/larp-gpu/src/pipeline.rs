@@ -188,6 +188,7 @@ pub(crate) fn shed_dxil() {
     if !shed_dxil_enabled() {
         return;
     }
+    let began = std::time::Instant::now();
     let snapshot: Vec<Arc<Shader>> = {
         let guard = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
@@ -207,7 +208,11 @@ pub(crate) fn shed_dxil() {
         }
     }
     if count > 0 {
-        tracing::info!(count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)), "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)");
+        tracing::info!(
+            count, freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)),
+            shaders = snapshot.len(), elapsed_ms = began.elapsed().as_millis() as u64,
+            "shader translations: shed DXIL blobs after warmup (reloaded from shader cache on demand)"
+        );
     }
 }
 /// The shared container for `bytes`.
@@ -2839,6 +2844,9 @@ mod make;
 mod manifest;
 
 pub use host::compiler_guard::with_offline_shader;
+
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+pub mod prepare_blobs;
 
 /// App-owned crash reporting. Only the request key identifies work at queue
 /// admission. Blob name, descriptor kind and load/make belong to one attempt.

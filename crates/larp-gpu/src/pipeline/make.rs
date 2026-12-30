@@ -41,6 +41,8 @@ use super::{Shader, headroom};
 use super::host::{GraphicsState, HostPipeline};
 
 mod prebind;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(super) use prebind::first_slots;
 
 /// Startup preload priority tiers for graphics pipelines kept resident in RAM.
 const TIER_NONE: u8 = 0;
@@ -694,8 +696,13 @@ impl Pending {
         if keep {
             // No queue lock here. Only startup workers may exercise a retained
             // PSO while it is private, before publishing it to draw/dispatch.
-            if let (Some(target), Some(p)) = (prebind_target.get(), made.as_mut()) {
-                prebind::record(self, p, target);
+            if prebind_on_worker && (is_compute || keep_preload) && let Some(p) = made.as_mut() {
+                let target = prebind_target.get();
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let target = target.or_else(|| p.bind_trace.first_slot(p.compute).map(prebind::Target::First));
+                if let Some(target) = target {
+                    prebind::record(self, p, target);
+                }
             }
             let kept = if compute {
                 &KEPT_COMPUTE
@@ -1298,7 +1305,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     let made_here_flag = (startup || !drivercache::adaptive() || drivercache::warm_mapped()) && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
-        make_here(p);
+        make_here(p, started);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
@@ -1636,7 +1643,7 @@ static HERE_STARTS: CompileStarts = CompileStarts(Mutex::new(Vec::new()));
 /// and the last one made says the queue ran out as a worker would (in one run
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
-fn make_here(p: &Pending) {
+fn make_here(p: &Pending, started: Instant) {
     let _compile = crate::list::inline_compile();
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     let active = drivercache::adaptive().then(|| HERE_STARTS.begin(Instant::now()));
@@ -1644,7 +1651,7 @@ fn make_here(p: &Pending) {
     drop(active);
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
-    finished();
+    finished(p, "title", started);
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -1705,7 +1712,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
     }
     let started = Instant::now();
     if !p.computes() && claim(p) {
-        make_here(p);
+        make_here(p, started);
     } else {
         bump(p);
         until_made(p, left);
@@ -1836,9 +1843,10 @@ pub(super) fn lazy_pipelines() -> bool {
 /// Share one snapshot with the list reader. A title creation can win the
 /// race with listed() and put a pipeline on the workers' queue first.
 /// Mark it *before* either path can warm and discard a previously used PSO.
+static PRIOR_DRAWS: OnceLock<HashSet<String>> = OnceLock::new();
+
 fn prior_draws() -> &'static HashSet<String> {
-    static DRAWN: OnceLock<HashSet<String>> = OnceLock::new();
-    DRAWN.get_or_init(super::created::drawn)
+    PRIOR_DRAWS.get_or_init(super::created::drawn)
 }
 
 fn prior_quads() -> &'static HashSet<String> {
@@ -2321,6 +2329,176 @@ fn end_startup() {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+// Only the live progress thread can promise the final sweep. A failed
+// spawn, an early request or a later steady-state drain runs immediately.
+fn shed_after_batch() {
+    #[cfg(feature = "local-performance")]
+    if startup_active() && startup_shed::defer() {
+        return;
+    }
+    super::shed_dxil();
+}
+
+#[cfg(feature = "local-performance")]
+mod startup_shed {
+    use super::{AtomicUsize, Duration, Instant, Ordering, drivercache, headroom};
+
+    // Keep the 4 GiB unseen-preload floor plus 2 GiB for the held DXIL
+    // and further loading. Both physical memory and commit must qualify.
+    const FLOOR: u64 = super::PRELOAD_UNSEEN_FLOOR_BYTES + (2 << 30);
+    // A steady stream of gameplay jobs can postpone the empty interval.
+    const MAX_DELAY: Duration = Duration::from_secs(30);
+
+    fn eligible(combined: bool, rendering: bool, local: bool, enabled: bool) -> bool {
+        combined && rendering && local && enabled
+    }
+
+    fn ample(sample: Option<headroom::Sample>, generation: u64, pressure: bool) -> bool {
+        !pressure && sample.is_some_and(|(commit, ram, seen)| {
+            seen == generation && commit.min(ram) >= FLOOR
+        })
+    }
+
+    fn room() -> bool {
+        let sample = headroom::sample(headroom::MAX_AGE);
+        ample(sample, headroom::generation(),
+            crate::ram::giving() || drivercache::pressure_check_pending() || drivercache::reclaiming())
+    }
+
+    // Zero is closed, one is registered, larger values count requests
+    // plus one. A concurrent close either collects a request or forces
+    // it down the immediate path. No locks are held during disk reads.
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+
+    fn close(requests: &AtomicUsize) -> usize {
+        requests.swap(0, Ordering::AcqRel).saturating_sub(1)
+    }
+
+    fn request(requests: &AtomicUsize, comfortable: impl FnOnce() -> bool) -> bool {
+        if requests.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        if !comfortable() {
+            // This caller sweeps immediately, covering earlier requests.
+            close(requests);
+            return false;
+        }
+        requests.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n != 0).then_some(n.saturating_add(1))
+        }).is_ok()
+    }
+
+    pub(super) fn defer() -> bool {
+        request(&REQUESTS, room)
+    }
+
+    fn due(
+        requests: &AtomicUsize, since: &mut Option<Instant>, now: Instant,
+        comfortable: impl FnOnce() -> bool,
+    ) -> bool {
+        requests.load(Ordering::Acquire) > 1
+            && (now.saturating_duration_since(*since.get_or_insert(now)) >= MAX_DELAY || !comfortable())
+    }
+
+    pub(super) struct Owner {
+        since: Option<Instant>,
+    }
+
+    impl Owner {
+        pub(super) fn start() -> Self {
+            if eligible(
+                crate::joint::combined_experiments(), crate::joint::rendering(),
+                crate::local_performance::descriptors(), super::super::shed_dxil_enabled(),
+            ) {
+                REQUESTS.store(1, Ordering::Release);
+            }
+            Self { since: None }
+        }
+
+        pub(super) fn tick(&mut self) {
+            if due(&REQUESTS, &mut self.since, Instant::now(), room) {
+                self.flush();
+            }
+        }
+
+        pub(super) fn finish(&self) {
+            let deferred = close(&REQUESTS);
+            if deferred > 0 {
+                tracing::info!(deferred, "shader translations: combined startup DXIL sweeps");
+            }
+        }
+
+        fn flush(&self) {
+            if close(&REQUESTS) != 0 {
+                super::super::shed_dxil();
+            }
+        }
+    }
+
+    impl Drop for Owner {
+        fn drop(&mut self) {
+            self.flush();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_the_enabled_complete_native_plan_with_current_headroom_can_wait() {
+            for bits in 0..16 {
+                assert_eq!(eligible(bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0), bits == 15);
+            }
+            let enough = Some((FLOOR, FLOOR, 7));
+            assert!(ample(enough, 7, false));
+            assert!(!ample(enough, 7, true));
+            assert!(!ample(enough, 8, false));
+            assert!(!ample(None, 7, false));
+            assert!(!ample(Some((FLOOR - 1, FLOOR, 7)), 7, false));
+            assert!(!ample(Some((FLOOR, FLOOR - 1, 7)), 7, false));
+        }
+
+        #[test]
+        fn duplicate_requests_join_one_sweep_and_a_closed_owner_cannot_lose_a_request() {
+            let requests = AtomicUsize::new(0);
+            assert!(!request(&requests, || unreachable!()));
+            requests.store(1, Ordering::Release);
+            assert!(request(&requests, || true));
+            assert!(request(&requests, || true));
+            // Force the last progress sweep between the check and publication.
+            assert!(!request(&requests, || {
+                assert_eq!(close(&requests), 2);
+                true
+            }));
+            assert!(!request(&requests, || unreachable!()));
+            assert_eq!(close(&requests), 0);
+        }
+
+        #[test]
+        fn pressure_or_a_busy_startup_cannot_keep_deferred_slots_indefinitely() {
+            let requests = AtomicUsize::new(1);
+            let mut since = None;
+            let now = Instant::now();
+            assert!(!due(&requests, &mut since, now, || unreachable!()));
+            assert_eq!(since, None);
+            assert!(request(&requests, || true));
+            assert!(!due(&requests, &mut since, now, || true));
+            assert!(due(&requests, &mut since, now, || false));
+            assert!(request(&requests, || true));
+            assert!(!due(&requests, &mut since, now + MAX_DELAY - Duration::from_millis(1), || true));
+            assert!(due(&requests, &mut since, now + MAX_DELAY, || unreachable!()));
+            assert_eq!(close(&requests), 2);
+
+            requests.store(1, Ordering::Release);
+            assert!(request(&requests, || true));
+            assert!(!request(&requests, || false));
+            assert_eq!(close(&requests), 0);
+            assert!(!request(&requests, || unreachable!()));
+        }
+    }
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
@@ -2430,6 +2608,12 @@ pub fn with_render_phase_preloads<R>(create_and_wait: impl FnOnce() -> R) -> R {
                 || drivercache::warm_at_startup(|| crate::indirect::own_pipeline().is_some()),
                 || {
                     let _ = crate::indirect::own_pipeline();
+                    // The writer depends on the ordinary clamp. Keep its
+                    // creation after the driver probe, with progress visible.
+                    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+                    if let Some(host) = crate::host::host() {
+                        crate::indirect::packed::prewarm(&host.device);
+                    }
                 },
             );
         });
@@ -2467,7 +2651,7 @@ pub fn wait_until_all_made() {
     if let Some(h) = crate::host::host() {
         crate::host::apply_background_mode(h);
     }
-    super::shed_dxil();
+    shed_after_batch();
     let held_ms = began.elapsed().as_millis() as u64;
     super::blobs::report_cache_reuse("render phases");
     tracing::info!(
@@ -2513,12 +2697,57 @@ pub(super) fn evidence_counts() -> (bool, u64, u64) {
     (LISTING.load(Ordering::Acquire), IN_WAIT.load(Ordering::Relaxed), FINISHED.load(Ordering::Relaxed))
 }
 
-/// One left the queue made.
-fn finished() {
-    FINISHED.fetch_add(1, Ordering::Relaxed);
-    if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+/// One left the queue made. Keep the fetch result rather than sampling a
+/// possibly newer total after another worker has finished.
+fn finished(_p: &Pending, _maker: &'static str, _started: Instant) {
+    let _finished = FINISHED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let drained = WAITING.fetch_sub(1, Ordering::Relaxed) == 1;
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    let detail = super::evidence::profile_job(_finished).map(|job| (job, _started.elapsed()));
+    if drained {
         say_drained();
     }
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    if let Some((job, elapsed)) = detail {
+        report_late_job(_p, _maker, elapsed, _finished, job);
+    }
+}
+
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+fn late_profile_key(key: &str) -> &str {
+    if key.len() == 32 && key.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        &key[..16]
+    } else {
+        "-"
+    }
+}
+
+// The title's existing timer includes claiming the job. A worker's starts
+// after dequeue. Neither measures GPU duration. State and cache counters are
+// snapshots, not a claim that concurrent loads belong to this job.
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+#[cold]
+fn report_late_job(p: &Pending, maker: &str, elapsed: Duration, finished: u64, job: u64) {
+    let asked = p.asked.load(Ordering::Relaxed);
+    let state = match p.made.get() {
+        Some(Some(_)) => "retained",
+        Some(None) => "failed",
+        None => "unretained",
+    };
+    let counts = ProgressCounts::sample();
+    tracing::info!(
+        job, finished, maker, elapsed_us = elapsed.as_micros() as u64,
+        frame = crate::frame::current(), asked_frame = ?(asked != u64::MAX).then_some(asked),
+        key = late_profile_key(p.key()), base = p.base.as_deref().map_or("-", |b| late_profile_key(b.key())),
+        compute = p.computes(), tier = p.preload_tier(), state,
+        warmed = p.warmed.load(Ordering::Relaxed),
+        prior_draw = ?PRIOR_DRAWS.get().map(|history| history.contains(p.key())),
+        disk_loaded_total = counts.disk, loaded_total = counts.loads,
+        made_without_total = counts.makes, passed_total = counts.passes,
+        manifest_skipped_total = super::manifest::SKIPPED.load(Ordering::Relaxed),
+        shader_misses_total = counts.misses,
+        "pipelines: late job in local profile"
+    );
 }
 
 /// `LARP_HIDE_PIPELINE_BANNER` hides progress without changing the startup hold or workers.
@@ -2763,6 +2992,8 @@ fn progress(baseline: ProgressCounts) {
     let banner = std::env::var("LARP_PIPELINE_BANNER").unwrap_or_default().trim().to_ascii_lowercase();
     let hide_banner = hide_pipeline_banner();
     let spawned = std::thread::Builder::new().name("larp-pipelines-progress".into()).spawn(move || {
+        #[cfg(feature = "local-performance")]
+        let mut sweeps = startup_shed::Owner::start();
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
@@ -2826,6 +3057,8 @@ fn progress(baseline: ProgressCounts) {
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
                         "pipelines: startup queue drained, switching to steady workers"
                     );
+                    #[cfg(feature = "local-performance")]
+                    sweeps.finish();
                     super::shed_dxil();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
@@ -2837,6 +3070,10 @@ fn progress(baseline: ProgressCounts) {
                 }
             } else {
                 empty_since = None;
+            }
+            #[cfg(feature = "local-performance")]
+            if hold {
+                sweeps.tick();
             }
             let at_phases = AT_PHASES.load(Ordering::Relaxed);
             let visible =
@@ -2917,7 +3154,7 @@ fn wait(p: &Pending, frame: u64) {
     // (A graphics pipeline takes a driver well under the budget mostly;
     // one made here can take longer, and the frame's budget is spent then.)
     if !p.slow.load(Ordering::Relaxed) && !p.computes() && claim(p) {
-        make_here(p);
+        make_here(p, started);
     } else {
         until_made(p, left);
     }
@@ -4381,7 +4618,7 @@ fn worker_makes(p: &Pending, asked: Instant, make: impl FnOnce(&Pending)) {
     let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
     WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
     WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-    finished();
+    finished(p, "worker", began);
 }
 
 /// The workers' time since the start, in ns: waiting for a pipeline to
@@ -4398,7 +4635,7 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
-        super::shed_dxil();
+        shed_after_batch();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -4790,6 +5027,16 @@ mod tests {
         assert_eq!(WAITING.load(Ordering::Relaxed), 0);
         assert_eq!(BUSY.load(Ordering::Relaxed), 0);
         assert_eq!(FINISHED.load(Ordering::Relaxed), before + 2);
+    }
+
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn late_profile_keys_only_show_short_canonical_identifiers() {
+        let key = "123456789abcdef00000000000000000";
+        assert_eq!(late_profile_key(key), "123456789abcdef0");
+        for invalid in ["", &key[..16], "123456789abcdef0000000000000000/", "123456789abcdefé000000000000000"] {
+            assert_eq!(late_profile_key(invalid), "-");
+        }
     }
 
     #[test]

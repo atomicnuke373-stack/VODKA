@@ -49,6 +49,22 @@ class Offline(unittest.TestCase):
 
 $releaseTests = @'
 class Release(Offline):
+    def test_windows_performance_requires_verified_inputs(self):
+        import json
+        build = ["scripts/build-release.ps1", "-WindowsPerformance"]
+        pkg = dict(buildId=ID)
+        pin = "773657b07955f7cdd526fb77049c1d8c5d23679e8cbe9ede90443cd2c93d3fab"
+        record = "Runtime build inputs: " + json.dumps(dict(
+            buildId=ID, performance="windows-performance", agilityHeaderSha256=pin))
+        runtime_inputs(build, record, pkg)
+        for args, log in [(build, ""), (build, record.replace(pin, "0" * 64)),
+                          (build, record.replace("windows-performance", "local-performance")),
+                          (build[:1], record), (build + ["-WithLinux"], record),
+                          (build + ["-WindowsPerformance"], record),
+                          (build[:1] + ["-LocalPerformance"], record)]:
+            with self.subTest(args=args, log=log), self.assertRaises(ValueError):
+                runtime_inputs(args, log, pkg)
+
     def test_clean_build_log(self):
         pkg = dict(version="0.7.8", buildId=ID)
         good = ("warning: unused import\nDoc-tests: skipped\n"
@@ -74,9 +90,13 @@ class Release(Offline):
         for call in run.call_args_list:
             self.assertNotIn(key, call.kwargs["env"])
         self.assertEqual(suite.call_count, 4)
+        self.assertEqual(sum(call.args[0] == "v072_cache_compat" for call in suite.call_args_list), 1)
         for call in suite.call_args_list:
-            name, _, _, env, _ = call.args
+            name, target, wanted, env, exact = call.args
             if name == "v072_cache_compat":
+                self.assertEqual(target, ["-p", "larp-gpu", "--test", name])
+                self.assertEqual(wanted, PINS)
+                self.assertFalse(exact)
                 self.assertEqual(env[key], str(self.root / "vodka-win64/shader-replace"))
             else:
                 self.assertNotIn(key, env)
@@ -278,7 +298,17 @@ class Release(Offline):
                     else:
                         with self.assertRaises(ValueError):
                             cargo_suite(label, [], wanted, {})
-        self.assertEqual(len(PINS), 5)
+        self.assertCountEqual(PINS, [
+            "disk_formats", "translation_inputs", "trial_root_inputs",
+            "pipeline_keys", "replacement_inputs", "shipped_replacements",
+        ])
+        for missing in PINS:
+            others = [n for n in PINS if n != missing]
+            for names in (others, others + ["unrelated"], others + others[:1], PINS + ["unrelated"]):
+                listing = "".join(n + ": test\n" for n in names)
+                with self.subTest(missing=missing, names=names), patch("__main__.native", return_value=listing), \
+                        self.assertRaisesRegex(ValueError, "discovery"):
+                    cargo_suite("v072_cache_compat", [], PINS, {})
         with patch("__main__.native", return_value=""):
             with self.assertRaises(ValueError):
                 cargo_suite("v072_cache_compat", [], PINS, {})

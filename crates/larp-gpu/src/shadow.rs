@@ -54,6 +54,12 @@ use crate::host::{HostList, host};
 
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
 mod objdirect;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod snapshot_ranges;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod scan_results;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod merge_ranges;
 
 #[cfg(feature = "compiler-trials")]
 pub(crate) mod object_probe;
@@ -749,6 +755,8 @@ pub(crate) fn relay_fetched(number: u64) {
 /// to refreshes and with no snapshot (nothing of them is put back).
 #[derive(Default)]
 struct Pending {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    bounds: snapshot_ranges::Bounds,
     list: Vec<(usize, usize)>,
     set: crate::host::FastSet<(usize, usize)>,
     closed: crate::host::FastSet<(usize, usize)>,
@@ -761,6 +769,8 @@ impl Pending {
 
     fn push(&mut self, range: (usize, usize)) {
         if self.set.insert(range) {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            self.bounds.include(range);
             self.list.push(range);
         }
     }
@@ -775,12 +785,52 @@ impl Pending {
             }
             kept
         });
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.list.is_empty() {
+            self.bounds = snapshot_ranges::Bounds::default();
+        }
     }
 
     /// Whether `range` is declared only as closed ([`Shadow::closing`]).
     fn closed(&self, range: &(usize, usize)) -> bool {
         !self.closed.is_empty() && self.closed.contains(range)
     }
+}
+
+// Keep the original subtraction as a control, including the zero-size
+// parts filtered when queuing snapshot copies.
+fn snapshot_parts(
+    pending: &Pending,
+    range: (usize, usize),
+    inside: impl Fn((usize, usize)) -> (usize, usize),
+) -> Vec<(usize, usize)> {
+    let mut parts = vec![inside(range)];
+    for &(a, e) in pending.iter() {
+        // (Most declared ranges lie elsewhere in the copy. A closed
+        // range has no bytes in the snapshot.)
+        if e <= range.0 || a >= range.1 || (a, e) == range || pending.closed(&(a, e)) {
+            continue;
+        }
+        let (a, e) = inside((a, e));
+        let mut rest = Vec::with_capacity(parts.len() + 1);
+        for (from, to) in parts {
+            if e <= from || a >= to {
+                rest.push((from, to));
+                continue;
+            }
+            if from < a {
+                rest.push((from, a));
+            }
+            if e < to {
+                rest.push((e, to));
+            }
+        }
+        parts = rest;
+        if parts.is_empty() {
+            break;
+        }
+    }
+    parts
 }
 
 impl std::ops::Deref for Pending {
@@ -825,6 +875,97 @@ impl Flights {
     }
 }
 
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn test_retirements(
+    declarations: &[(u64, &[(usize, usize)])],
+    releases: &[&[(usize, usize)]],
+) -> Vec<Vec<(usize, usize)>> {
+    let mut flights = Flights::default();
+    for &(number, ranges) in declarations {
+        for &range in ranges {
+            flights.declare(range, number);
+        }
+    }
+    let free = releases.iter().map(|ranges| flights.done(ranges)).collect();
+    assert!(flights.0.is_empty());
+    free
+}
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn protect_scans() -> bool {
+    scan_results::mode() != scan_results::Mode::Original
+}
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn check_scan_ranges() -> bool {
+    scan_results::mode() == scan_results::Mode::Check
+}
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+impl Flights {
+    /// The most recent submission that still holds at least one of these
+    /// bytes. Ranges of a single host copy, joined and sorted. Submission
+    /// numbers are monotone and the relay retires them in FIFO order.
+    fn latest_in(&self, ranges: &[(usize, usize)]) -> u64 {
+        let Some(&(lo, _)) = ranges.first() else { return 0 };
+        let hi = ranges.last().unwrap().1;
+        self.0.iter().filter_map(|(&(a, b), &(count, last))| {
+            if count == 0 || a >= b || b <= lo || a >= hi {
+                return None;
+            }
+            let i = ranges.partition_point(|&(_, end)| end <= a);
+            ranges.get(i).is_some_and(|&(from, _)| from < b).then_some(last)
+        }).max().unwrap_or(0)
+    }
+}
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+impl Shadow {
+    #[cfg(all(test, windows))]
+    pub(crate) fn mirror_for_scan_test(
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        declarations: &[(u64, usize, usize)],
+    ) -> Arc<Self> {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_HEAP_TYPE_UPLOAD, D3D12_RANGE};
+        // Real backing and persistent mapping. Only the metadata is used.
+        // The synthetic address space starts at zero. Nothing is submitted.
+        let buffer = crate::device_test::warp_heap_buffer(device, CARD_LEAST, D3D12_HEAP_TYPE_UPLOAD).unwrap();
+        let mut data = std::ptr::null_mut();
+        // SAFETY: live WARP upload resource, zero CPU reads. The resource
+        // outlives the mapping and its final release invalidates the pointer.
+        let gpu = unsafe {
+            buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut data)).unwrap();
+            buffer.GetGPUVirtualAddress()
+        };
+        assert!(!data.is_null());
+        let mut copy = Self::new(buffer, data.cast(), gpu, 0, CARD_LEAST);
+        let pending = copy.pending.get_mut().unwrap();
+        let flights = copy.flights.get_mut().unwrap();
+        for &(number, from, to) in declarations {
+            assert!(number != 0 && from < to && to <= CARD_LEAST as usize);
+            let range = (from, to);
+            flights.declare(range, number);
+            if !pending.contains(&range) {
+                pending.push(range);
+                pending.closed.insert(range);
+            }
+        }
+        *copy.has_pending.get_mut() = !pending.is_empty();
+        Arc::new(copy)
+    }
+
+    pub(crate) fn scan_pending(&self) -> bool {
+        !self.owned && !self.carded() && self.has_pending.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn scan_through(&self, ranges: &[(usize, usize)]) -> u64 {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        self.flights.lock().unwrap_or_else(|e| e.into_inner()).latest_in(ranges)
+    }
+}
+
 /// The merge of what the card wrote in a stretch of a copy. `now` is what
 /// the card's memory holds there, read once; `was` is the copy's reference
 /// for the stretch (its snapshot, or the CPU's side of a copy in the card's
@@ -846,6 +987,13 @@ impl Flights {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    {
+        let policy = merge_ranges::mode();
+        if policy.streams() {
+            return merge_ranges::stream(policy, now, was, title, at, runs);
+        }
+    }
     for (a, n) in changed_runs(now, was) {
         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
         if title != card {
@@ -1771,22 +1919,14 @@ pub(crate) fn find_all(work: &[(Arc<Shadow>, usize, usize)]) -> Vec<Vec<(usize, 
     find_pieces(scans)
 }
 
-/// For each of `scans` (where a copy's bytes are, where its snapshot's
-/// are, the title address the copy starts at, offsets from and to): the
-/// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
-/// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
-/// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
-/// work of about [`WIDE_JOB`] bytes that hold whole pieces.
-fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
-    // What a job finds: (which scan, its place among that scan's jobs, the
-    // pieces).
-    type Found = Vec<(usize, usize, Vec<(usize, usize)>)>;
-    // A job's part of a scan: the scan, then which and place.
-    type Part = (usize, usize, usize, usize, usize, usize, usize);
-    let mut groups: Vec<Vec<Part>> = Vec::new();
-    let mut group: Vec<Part> = Vec::new();
+// (mapped data, snapshot, title base, first offset, end, scan, part number).
+type ScanPart = (usize, usize, usize, usize, usize, usize, usize);
+type ScanFound = Vec<(usize, usize, Vec<(usize, usize)>)>;
+
+fn piece_groups(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<ScanPart>> {
+    let mut groups: Vec<Vec<ScanPart>> = Vec::new();
+    let mut group: Vec<ScanPart> = Vec::new();
     let mut bytes = 0;
-    let count = scans.len();
     for (which, (data, before, start, from, to)) in scans.into_iter().enumerate() {
         let (mut at, mut place) = (from, 0);
         while at < to {
@@ -1812,41 +1952,79 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
     if !group.is_empty() {
         groups.push(group);
     }
-    let found: Arc<Mutex<Found>> = Arc::default();
-    let found_work = found.clone();
-    wide_for_each(groups, move |group| {
-        let mut mine: Found = Vec::with_capacity(group.len());
-        for (data, before, start, from, to, which, place) in group {
-            let mut pieces = Vec::new();
-            let mut at = from;
-            while at < to {
-                let n = (PIECE - (start + at) % PIECE).min(to - at);
-                // SAFETY: inside the copy's mapping and its snapshot
-                // (which holds the copy's bytes at the copy's offsets);
-                // nothing writes either while a submission's results
-                // are compared.
-                let (now, old) = unsafe {
-                    (
-                        std::slice::from_raw_parts((data + at) as *const u8, n),
-                        std::slice::from_raw_parts((before + at) as *const u8, n),
-                    )
-                };
-                if now != old {
-                    pieces.push((at, n));
-                }
-                at += n;
-            }
-            mine.push((which, place, pieces));
+    groups
+}
+
+/// Read each compared piece once. Both result collectors use these exact
+/// decisions, including the check path when a later submission is in flight.
+#[inline]
+fn visit_differences(
+    (data, before, start, from, to, _, _): ScanPart,
+    mut changed: impl FnMut(usize, usize, usize),
+) {
+    let mut at = from;
+    let mut index = 0;
+    while at < to {
+        let n = (PIECE - (start + at) % PIECE).min(to - at);
+        // SAFETY: inside the copy's mapping and its snapshot
+        // (which holds the copy's bytes at the copy's offsets);
+        // nothing writes either while a submission's results
+        // are compared.
+        let (now, old) = unsafe {
+            (
+                std::slice::from_raw_parts((data + at) as *const u8, n),
+                std::slice::from_raw_parts((before + at) as *const u8, n),
+            )
+        };
+        if now != old {
+            changed(index, at, n);
         }
-        found_work.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
-    });
-    let mut found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+        at += n;
+        index += 1;
+    }
+}
+
+fn found_in_order(mut found: ScanFound, count: usize) -> Vec<Vec<(usize, usize)>> {
     found.sort_unstable_by_key(|f| (f.0, f.1));
     let mut out = vec![Vec::new(); count];
     for (which, _, pieces) in found {
         out[which].extend(pieces);
     }
     out
+}
+
+fn original_pieces(groups: Vec<Vec<ScanPart>>, count: usize) -> Vec<Vec<(usize, usize)>> {
+    let found: Arc<Mutex<ScanFound>> = Arc::default();
+    let found_work = found.clone();
+    wide_for_each(groups, move |group| {
+        let mut mine = ScanFound::with_capacity(group.len());
+        for part in group {
+            let mut pieces = Vec::new();
+            visit_differences(part, |_, at, n| pieces.push((at, n)));
+            mine.push((part.5, part.6, pieces));
+        }
+        found_work.lock().unwrap_or_else(|e| e.into_inner()).extend(mine);
+    });
+    let found = std::mem::take(&mut *found.lock().unwrap_or_else(|e| e.into_inner()));
+    found_in_order(found, count)
+}
+
+/// For each of `scans` (where a copy's bytes are, where its snapshot's
+/// are, the title address the copy starts at, offsets from and to): the
+/// 64 KiB pieces (cut at multiples of 64 KiB of title memory, as
+/// [`Shadow::differing`] cuts them) of `[from, to)` whose bytes differ, as
+/// (offset, bytes) in order. On several threads ([`wide`]), in pieces of
+/// work of about [`WIDE_JOB`] bytes that hold whole pieces.
+fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usize, usize)>> {
+    let count = scans.len();
+    let groups = piece_groups(scans);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    match scan_results::mode() {
+        scan_results::Mode::Slots => return scan_results::ordered::<false>(groups, count),
+        scan_results::Mode::Check => return scan_results::ordered::<true>(groups, count),
+        scan_results::Mode::Original | scan_results::Mode::Fenced => {}
+    }
+    original_pieces(groups, count)
 }
 
 /// Since the last frame-rate line, of the shader-written ranges looked for
@@ -1946,17 +2124,28 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    visit_changes(now, was, |a, n| {
+        runs.push((a, n));
+        true
+    });
+    runs
+}
+
+// The callback sees only complete runs in byte order. A refusal stops
+// the scan. Callers with a limit must stage the page before changing it.
+#[inline]
+fn visit_changes(now: &[u8], was: &[u8], emit: impl FnMut(usize, usize) -> bool) -> bool {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: Runtime feature detection precedes the call.
-        return unsafe { changed_runs_avx2(now, was) };
+        return unsafe { visit_avx2(now, was, emit) };
     }
-    changed_runs_scalar(now, was)
+    visit_scalar(now, was, emit)
 }
 
-fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+fn visit_scalar(now: &[u8], was: &[u8], mut emit: impl FnMut(usize, usize) -> bool) -> bool {
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Equal bytes, eight at a time while they last.
@@ -1973,18 +2162,19 @@ fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        runs.push((first, i - first));
+        if !emit(first, i - first) {
+            return false;
+        }
     }
-    runs
+    true
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+unsafe fn visit_avx2(now: &[u8], was: &[u8], mut emit: impl FnMut(usize, usize) -> bool) -> bool {
     use std::arch::x86_64::*;
 
     let n = now.len().min(was.len());
-    let mut runs = Vec::new();
     let mut start = None;
     let mut i = 0;
     while n - i >= 32 {
@@ -2001,7 +2191,9 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         while edges != 0 {
             let pos = i + edges.trailing_zeros() as usize;
             if let Some(begin) = start.take() {
-                runs.push((begin, pos - begin));
+                if !emit(begin, pos - begin) {
+                    return false;
+                }
             } else {
                 start = Some(pos);
             }
@@ -2013,16 +2205,18 @@ unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
         match (start, now[j] != was[j]) {
             (None, true) => start = Some(j),
             (Some(begin), false) => {
-                runs.push((begin, j - begin));
+                if !emit(begin, j - begin) {
+                    return false;
+                }
                 start = None;
             }
             _ => {}
         }
     }
     if let Some(begin) = start {
-        runs.push((begin, n - begin));
+        return emit(begin, n - begin);
     }
-    runs
+    true
 }
 
 #[cfg(test)]
@@ -2098,9 +2292,13 @@ mod changed_run_avx2_tests {
                 }
                 for (n, m) in [(len, len), (len, longer), (longer, len)] {
                     let (now, was) = (&now[..n], &was[..m]);
-                    let expected = super::changed_runs_scalar(now, was);
-                    // SAFETY: The runtime check above guarantees AVX2 support.
-                    let actual = unsafe { super::changed_runs_avx2(now, was) };
+                    let mut expected = Vec::new();
+                    assert!(super::visit_scalar(now, was, |a, n| {
+                        expected.push((a, n));
+                        true
+                    }));
+                    // The runtime check above selects the AVX2 visitor.
+                    let actual = changed_runs(now, was);
                     assert_eq!(actual, expected, "now={n}, was={m}, density={density}");
                 }
             }
@@ -3435,6 +3633,8 @@ impl Shadow {
             MAPPED[3].fetch_add(1, Ordering::Relaxed);
         }
         let range = (address, address + len);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mode = snapshot_ranges::mode();
         let mut pending = locked(&self.pending, 2);
         #[cfg(feature = "diagnostics")]
         {
@@ -3469,32 +3669,12 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            // (Most declared ranges lie elsewhere in the copy. A closed
-            // range has no bytes in the snapshot.)
-            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
-                continue;
-            }
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-            if parts.is_empty() {
-                break;
-            }
-        }
+        let inside = |(a, e)| self.inside(a, e - a);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let plan = snapshot_ranges::plan(&mut pending, range, inside, mode);
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+        let plan = snapshot_parts(&pending, range, inside);
+        let parts = plan.as_slice();
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
@@ -3526,7 +3706,7 @@ impl Shadow {
         SNAP_STATS[10].fetch_add(taken as u64, Ordering::Relaxed);
         let mut snaps = SNAPS.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.data as usize;
-        snaps.extend(parts.into_iter().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
+        snaps.extend(parts.iter().copied().filter(|&(from, to)| from < to).map(|(from, to)| (data + from, at + from, to - from)));
     }
 
     /// After the submission ran: copies the bytes its shaders wrote back
@@ -3830,6 +4010,13 @@ impl Shadow {
             return true;
         }
         let base = start / PAGE;
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let policy = merge_ranges::mode();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut title = policy.page();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut staged = CopyRuns::new();
+        #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
         let mut title = vec![0u8; PAGE];
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
@@ -3852,12 +4039,22 @@ impl Shadow {
                     .collect()
             };
             drop(written);
+            // A CPU refresh can update both sides of a comparison. In
+            // protected trials, hand a dirty pending page back to the
+            // existing settle and write-watch retry before changing it.
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if !stale.is_empty() && self.card.is_none() && protect_scans() {
+                return true;
+            }
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
                 if lo >= hi {
                     continue;
                 }
                 let n = hi - lo;
+                #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                let title = merge_ranges::slice(&mut title, n);
+                #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
                 let title = &mut title[..n];
                 // The lock of the copy's reference (the snapshot, or the
                 // CPU's side of a copy in the card's memory), from before
@@ -3879,13 +4076,19 @@ impl Shadow {
                     // SAFETY: inside the mapping of the copy's CPU side,
                     // which only the submitting thread writes.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
-                    let runs = changed_runs(title, held);
-                    if runs.len() > *runs_left {
+                    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+                    let accepted = merge_ranges::within(policy, title, held, *runs_left, &mut staged);
+                    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+                    let accepted = {
+                        let runs = changed_runs(title, held);
+                        (runs.len() <= *runs_left).then_some(runs)
+                    };
+                    let Some(runs) = accepted else {
                         MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
                         return true;
-                    }
+                    };
                     *runs_left -= runs.len();
-                    for (r, m) in runs {
+                    for &(r, m) in runs.iter() {
                         held[r..r + m].copy_from_slice(&title[r..r + m]);
                         self.card_changed(at + r, at + r + m);
                         MERGED[1].fetch_add(1, Ordering::Relaxed);

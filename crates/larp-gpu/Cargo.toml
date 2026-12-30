@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+foldhash = { version = "0.2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 blake3.workspace = true
@@ -47,7 +48,11 @@ diagnostics = []
 replay = []
 compiler-trials = ["larp-shader/compiler-trials"]
 # Reuse the guarded code generators. Only the built-in release policy may activate them.
-continuation = ["compiler-trials"]
+continuation = ["native-profile"]
+# Retain the verified launch policy in both the normal and the local build.
+native-profile = ["compiler-trials"]
+local-performance = ["native-profile", "dep:foldhash"]
+windows-performance = ["local-performance"]
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.
 aftermath = []
 

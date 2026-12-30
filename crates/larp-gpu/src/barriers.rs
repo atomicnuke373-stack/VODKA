@@ -1670,6 +1670,13 @@ impl Capture {
     }
 }
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod search;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) use search::Pending;
+#[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+pub(crate) type Pending = Batch;
+
 type SnapshotBarriers = smallvec::SmallVec<[Buffer; 8]>;
 
 fn snapshot_barriers(
@@ -1683,8 +1690,14 @@ fn snapshot_barriers(
     // starts here with was_readable = false, including pooled slabs.
     // Distinct shadow slices can share a source, so deduplicate by buffer.
     let mut after: SnapshotBarriers = slabs.map(|dst| by.destination(compute, dst)).collect();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let mut seen = search::Sources::new(sources.size_hint().0);
     for src in sources {
-        if !before.iter().any(|b| b.resource == src) {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let duplicate = seen.contains(&before, src);
+        #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
+        let duplicate = before.iter().any(|b| b.resource == src);
+        if !duplicate {
             let barrier = by.source(compute, src);
             before.push(barrier);
             after.push(reversed(barrier));
@@ -1719,6 +1732,52 @@ pub(crate) fn fed_snapshots<'a>(
         record_buffers_on(list, &before);
     }
     copy();
+    record_buffers_on(list, &after);
+}
+
+// Shader first, then exact byte copies into slots it has zeroed. Enter
+// through the ordinary dispatch source scope and leave through both
+// ordinary copy scopes. The destination is a fresh prelude slab.
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+fn repair_groups(
+    compute: bool,
+    src: *mut core::ffi::c_void,
+    dst: *mut core::ffi::c_void,
+) -> ([Buffer; 1], [Buffer; 2], [Buffer; 2]) {
+    let read = Capture::Dispatch.source(compute, src);
+    let write = Capture::Dispatch.destination(compute, dst);
+    let copy = Capture::Copy.source(compute, src);
+    let ready = Capture::Copy.destination(compute, dst);
+    let bridge = [
+        Buffer {
+            sync: [write.sync[0], ready.sync[0]],
+            access: [write.access[0], ready.access[0]],
+            ..write
+        },
+        Buffer {
+            sync: [read.sync[1], copy.sync[1]],
+            access: [read.access[1], copy.access[1]],
+            ..read
+        },
+    ];
+    ([read], bridge, [ready, reversed(copy)])
+}
+
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+pub(crate) fn fed_snapshot_repairs(
+    list: &ID3D12GraphicsCommandList7,
+    source: &ID3D12Resource,
+    destination: &ID3D12Resource,
+    dispatch: impl FnOnce(),
+    copies: impl FnOnce(),
+) {
+    // SAFETY: same live open prelude as fed_snapshots, on its own queue.
+    let compute = unsafe { list.GetType() } == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    let (before, between, after) = repair_groups(compute, source.as_raw(), destination.as_raw());
+    record_buffers_on(list, &before);
+    dispatch();
+    record_buffers_on(list, &between);
+    copies();
     record_buffers_on(list, &after);
 }
 
@@ -2125,7 +2184,7 @@ enum DispatchUav {
 
 #[cfg(feature = "compiler-trials")]
 fn dispatch_uav_mode() -> DispatchUav {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return DispatchUav::Off;
     }
     static MODE: std::sync::OnceLock<DispatchUav> = std::sync::OnceLock::new();
@@ -2142,17 +2201,123 @@ pub(crate) fn dispatch_counting() -> bool {
     crate::cardzones::times() && dispatch_uav_mode() != DispatchUav::Off
 }
 
+// A local combined profile looks at the finalized groups only. Do not
+// enable extra recording in draw.rs and never remove a native barrier.
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+#[inline]
+fn native_uav_mode(profile: bool, rendering: bool, timing: bool) -> DispatchUav {
+    if profile && rendering && timing { DispatchUav::Observe } else { DispatchUav::Off }
+}
+
+#[cfg(feature = "compiler-trials")]
+#[inline]
+fn final_uav_mode() -> DispatchUav {
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    {
+        if !crate::cardzones::times() {
+            return DispatchUav::Off;
+        }
+        native_uav_mode(crate::local_performance::combined::profiling(), crate::joint::rendering(), true)
+    }
+    #[cfg(not(all(feature = "local-performance", not(feature = "continuation"))))]
+    dispatch_uav_mode()
+}
+
+#[cfg(feature = "compiler-trials")]
+#[inline]
+pub(crate) fn report_uav_counts() -> bool {
+    let enabled = crate::cardzones::times() && final_uav_mode() != DispatchUav::Off;
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    if enabled {
+        local_uav::report();
+    }
+    enabled
+}
+
+#[cfg(feature = "compiler-trials")]
+#[inline]
+fn valid_wait_range(s: [u32; 6]) -> bool {
+    if s[1] == 0 {
+        s[2..] == [0; 4]
+    } else {
+        [0, 2, 4].into_iter().all(|i| s[i + 1] != 0 && s[i].checked_add(s[i + 1]).is_some())
+    }
+}
+
 #[cfg(feature = "compiler-trials")]
 fn dispatch_uav_wait(t: &Texture) -> bool {
-    let s = t.sub;
     !t.resource.is_null() && t.flags == 0 && t.layout == [LAYOUT_UNORDERED_ACCESS; 2]
         && t.access == [ACCESS_UNORDERED_ACCESS; 2] && t.sync[0] == t.sync[1]
         && matches!(t.sync[0], SYNC_COMPUTE_SHADING | SYNC_ALL_SHADING | SYNC_ALL)
-        && if s[1] == 0 {
-            s[2..] == [0; 4]
-        } else {
-            [0, 2, 4].into_iter().all(|i| s[i + 1] != 0 && s[i].checked_add(s[i + 1]).is_some())
+        && valid_wait_range(t.sub)
+}
+
+// Count shapes of finalized recording attempts only. Different resource
+// pointers cannot prove non-aliasing. Nothing here authorizes an omission.
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+mod local_uav {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    static WHOLE_GROUPS: AtomicU64 = AtomicU64::new(0);
+    static MIXED_LEADING: AtomicU64 = AtomicU64::new(0);
+    static ADJACENT: AtomicU64 = AtomicU64::new(0);
+
+    fn ordinary(t: &Texture) -> bool {
+        !t.resource.is_null() && !t.ordering_boundary() && valid_wait_range(t.sub)
+            && t.layout.iter().all(|&l| l <= LAYOUT_SHADING_RATE_SOURCE)
+            && !t.sync.contains(&SYNC_NONE) && (Global { sync: t.sync, access: t.access }).known()
+    }
+
+    // Subsets of the existing uncovered count, disjoint by global count.
+    // Three identical waits in a row count as two adjacent pairs.
+    pub(super) fn extra(globals: &[Global], before: &[Texture], after: &[Texture]) -> (usize, usize) {
+        if !before.is_empty() || after.len() < 2 {
+            return (0, 0);
         }
+        if globals.is_empty() {
+            let pairs = after.windows(2).filter(|pair| {
+                let (a, b) = (&pair[0], &pair[1]);
+                a.resource == b.resource && a.sub == b.sub && a.sync == b.sync
+                    && dispatch_uav_wait(a) && dispatch_uav_wait(b)
+            }).count();
+            return (0, if pairs != 0 && after.iter().all(ordinary) { pairs } else { 0 });
+        }
+        let [g] = globals else { return (0, 0) };
+        let n = after.iter().take(9).take_while(|t| {
+            t.sync == g.sync && t.access == g.access && dispatch_uav_wait(t)
+        }).count();
+        // Limit the resource checks to eight comparisons per trailing
+        // transition. Reject any other tail or mention of a leading resource.
+        if n == 0 || n > 8 || n == after.len() {
+            return (0, 0);
+        }
+        let (head, tail) = after.split_at(n);
+        let separate = tail.iter().all(|t| {
+            t.layout[0] != t.layout[1] && ordinary(t)
+                && head.iter().all(|wait| wait.resource != t.resource)
+        });
+        (if separate { n } else { 0 }, 0)
+    }
+
+    pub(super) fn record(whole: bool, globals: &[Global], before: &[Texture], after: &[Texture]) {
+        if whole {
+            WHOLE_GROUPS.fetch_add(1, Relaxed);
+        } else {
+            let (leading, adjacent) = extra(globals, before, after);
+            if leading != 0 { MIXED_LEADING.fetch_add(leading as u64, Relaxed); }
+            if adjacent != 0 { ADJACENT.fetch_add(adjacent as u64, Relaxed); }
+        }
+    }
+
+    // Cumulative so another summary reader cannot consume a window.
+    pub(super) fn report() {
+        tracing::info!(
+            frame = crate::frame::current(), covered_groups_total = WHOLE_GROUPS.load(Relaxed),
+            mixed_leading_total = MIXED_LEADING.load(Relaxed), adjacent_duplicates_total = ADJACENT.load(Relaxed),
+            "local UAV batch candidates v1"
+        );
+    }
 }
 
 /// A global UAV -> UAV barrier already orders every UAV, including a
@@ -2165,7 +2330,7 @@ fn omit_dispatch_uavs(globals: &[Global], before: &[Texture], after: &[Texture])
     if before.is_empty() && after.is_empty() {
         return false;
     }
-    let mode = dispatch_uav_mode();
+    let mode = final_uav_mode();
     if mode == DispatchUav::Off {
         return false;
     }
@@ -2179,10 +2344,14 @@ fn omit_dispatch_uavs(globals: &[Global], before: &[Texture], after: &[Texture])
         if eligible {
             let bin = if omit { N::DispatchOmittedUavs } else { N::DispatchCoveredKeptUavs };
             add(bin, after.len() as u64);
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            local_uav::record(true, globals, before, after);
         } else {
             let n = before.iter().chain(after).filter(|t| dispatch_uav_wait(t)).count();
             if n != 0 {
                 add(N::DispatchUncoveredUavs, n as u64);
+                #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+                local_uav::record(false, globals, before, after);
             }
         }
     }
@@ -2287,6 +2456,16 @@ fn mixed_hazard(textures: &[Texture], globals: &[Global]) -> bool {
     })
 }
 
+fn overlap(queued: &[Texture], incoming: &[Texture]) -> bool {
+    incoming.iter().any(|b| {
+        queued.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
+    })
+}
+
+fn texture_conflict(queued: &[Texture], incoming: &[Texture]) -> bool {
+    queued.iter().any(Texture::ordering_boundary) || overlap(queued, incoming)
+}
+
 impl Batch {
     pub(crate) fn new(globals: &[Global], textures: &[Texture]) -> Self {
         Self { globals: globals.to_vec(), textures: textures.to_vec(), prefix: 0 }
@@ -2312,11 +2491,23 @@ impl Batch {
 
     /// A failed merge leaves both sides intact. The caller must record and
     /// clear this batch before accepting the new one.
+    #[cfg(any(test, not(feature = "compiler-trials"), feature = "continuation"))]
     pub(crate) fn try_merge(&mut self, globals: &[Global], textures: &[Texture]) -> bool {
         self.try_merge_with(globals, textures, mixed_barriers_enabled())
     }
 
+    #[cfg(any(test, not(feature = "compiler-trials"), feature = "continuation"))]
     fn try_merge_with(&mut self, globals: &[Global], textures: &[Texture], mixed: bool) -> bool {
+        self.merge_with(globals, textures, mixed, texture_conflict)
+    }
+
+    fn merge_with(
+        &mut self,
+        globals: &[Global],
+        textures: &[Texture],
+        mixed: bool,
+        conflict: impl FnOnce(&[Texture], &[Texture]) -> bool,
+    ) -> bool {
         if globals.is_empty() && textures.is_empty() {
             return true;
         }
@@ -2334,11 +2525,9 @@ impl Batch {
                     return true;
                 }
             }
-            if ordering_boundary(&self.globals, &self.textures)
+            if ordering_boundary(&self.globals, &[])
                 || ordering_boundary(globals, textures)
-                || textures.iter().any(|b| {
-                    self.textures.iter().any(|a| a.resource == b.resource && subresources_overlap(a.sub, b.sub))
-                })
+                || conflict(&self.textures, textures)
             {
                 return false;
             }
@@ -2387,7 +2576,7 @@ fn coalesce_batches(batches: &[Batch], enabled: bool, mut emit: impl FnMut(&Batc
         }
         return;
     }
-    let mut pending = Batch::default();
+    let mut pending = Pending::default();
     for batch in batches.iter().filter(|b| !b.is_empty()) {
         // An already coalesced input cannot be flattened back into G,T.
         if batch.prefix != 0 {
@@ -3204,9 +3393,90 @@ mod tests {
             assert!(seen);
         }
 
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        #[test]
+        fn local_uav_observation_never_omits_waits_or_collects_outside_a_profile() {
+            for flags in 0..8 {
+                let mode = native_uav_mode(flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                assert!(mode == if flags == 7 { DispatchUav::Observe } else { DispatchUav::Off });
+            }
+            assert!(dispatch_uav_mode() == DispatchUav::Off);
+            expect(&[WAIT], &[texture()], 0, false);
+        }
+
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        #[test]
+        fn local_uav_mixed_counts_only_a_matching_lead_and_keeps_the_order() {
+            use local_uav::extra;
+            let a = texture();
+            let b = Texture { resource: std::ptr::dangling_mut::<u32>().cast(), ..a };
+            let leave = Texture {
+                resource: std::ptr::dangling_mut::<u64>().cast(),
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+                layout: [LAYOUT_UNORDERED_ACCESS, LAYOUT_COPY_SOURCE], ..a
+            };
+            let mixed = [a, b, leave];
+            assert_eq!(extra(&[WAIT], &[], &mixed), (2, 0));
+            expect(&[WAIT], &mixed, 0, false);
+            assert_eq!(extra(&[WAIT], &[], &[a, b]), (0, 0)); // already covered
+            assert_eq!(extra(&[WAIT], &[a], &[b, leave]), (0, 0));
+            assert_eq!(extra(&[WAIT, WAIT], &[], &mixed), (0, 0));
+            assert_eq!(extra(&[FULL], &[], &mixed), (0, 0));
+            assert_eq!(extra(&[Global { sync: [SYNC_ALL; 2], ..WAIT }], &[], &mixed), (0, 0));
+            assert_eq!(extra(&[WAIT], &[], &[leave, a]), (0, 0));
+            for t in [
+                Texture { resource: b.resource, ..leave },
+                Texture { resource: std::ptr::null_mut(), ..leave },
+                Texture { flags: BARRIER_FLAG_DISCARD, ..leave },
+                Texture { sync: [SYNC_SPLIT, SYNC_COPY], ..leave },
+                Texture { access: [ACCESS_NO_ACCESS, ACCESS_COPY_SOURCE], ..leave },
+                Texture { sub: [u32::MAX, 1, 0, 1, 0, 1], ..leave },
+                Texture { layout: [LAYOUT_UNDEFINED, LAYOUT_COPY_SOURCE], ..leave },
+            ] {
+                assert_eq!(extra(&[WAIT], &[], &[a, b, t]), (0, 0));
+            }
+            let mut oversized = [a; 10];
+            oversized[9] = leave;
+            assert_eq!(extra(&[WAIT], &[], &oversized), (0, 0));
+        }
+
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        #[test]
+        fn local_uav_adjacency_counts_exact_pairs_without_changing_the_native_group() {
+            use local_uav::extra;
+            let a = texture();
+            let b = Texture { sub: [1, 1, 0, 1, 0, 1], ..a };
+            let run = [a, a, a, b, b];
+            assert_eq!(extra(&[], &[], &run), (0, 3));
+            expect(&[], &run, 0, false);
+            assert_eq!(extra(&[], &[], &[a, b, a]), (0, 0));
+            assert_eq!(extra(&[WAIT], &[], &run), (0, 0));
+            assert_eq!(extra(&[], &[a], &[a, a]), (0, 0));
+            for t in [
+                Texture { resource: std::ptr::dangling_mut::<u64>().cast(), ..a },
+                Texture { sync: [SYNC_ALL_SHADING; 2], ..a },
+                Texture { access: [ACCESS_SHADER_RESOURCE; 2], ..a },
+                Texture { layout: [LAYOUT_COMMON; 2], ..a },
+                Texture { flags: BARRIER_FLAG_DISCARD, ..a },
+            ] {
+                assert_eq!(extra(&[], &[], &[a, t]), (0, 0));
+            }
+            let bad = Texture { sub: [3, 0, 0, 1, 0, 0], ..a };
+            assert_eq!(extra(&[], &[], &[bad, bad]), (0, 0));
+            assert_eq!(extra(&[], &[], &[a, a, bad]), (0, 0));
+        }
+
+        // Only the standalone compiler trial can omit the texture group.
+        // Native runs retain it even when the legacy test variable is set.
+        fn folding() -> bool {
+            !cfg!(feature = "native-profile")
+                && std::env::var("VODKA_TEST_DISPATCH_UAV").as_deref() == Ok("1")
+                && std::env::var("LARP_BARRIER_MERGE").ok().as_deref().map(str::trim) != Some("0")
+        }
+
         #[test]
         fn identical_global_orders_the_whole_pure_uav_run_only_when_enabled() {
-            let on = std::env::var("VODKA_TEST_DISPATCH_UAV").as_deref() == Ok("1") && barrier_merge_enabled();
+            let on = folding();
             for stage in [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING, SYNC_ALL] {
                 let g = Global { sync: [stage; 2], ..WAIT };
                 let t = Texture { sync: g.sync, ..texture() };
@@ -3253,11 +3523,6 @@ mod tests {
 
         mod publication {
             use super::*;
-
-            fn folding() -> bool {
-                std::env::var("VODKA_TEST_DISPATCH_UAV").as_deref() == Ok("1")
-                    && std::env::var("LARP_BARRIER_MERGE").ok().as_deref().map(str::trim) != Some("0")
-            }
 
             // All entries name the same opaque handle. No resource lookup or driver call.
             fn prepared(compute: bool, globals: &[Global], textures: &[Texture]) -> Read {
@@ -4657,6 +4922,38 @@ mod copy_source_layout_tests {
             assert_eq!(after[0].resource, dst);
             assert_eq!(after[0].sync, [SYNC_COPY, expected_dst_read_sync]);
             assert_eq!(after[0].access, [ACCESS_COPY_DEST, readable]);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+mod repair_tests {
+    use super::*;
+
+    #[test]
+    fn copy_after_shader_transitions_both_buffers_and_returns_the_ordinary_read_scopes() {
+        let a = 0x1234usize as *mut core::ffi::c_void;
+        let b = 0x4567usize as *mut core::ffi::c_void;
+        for compute in [true, false] {
+            let (before, bridge, after) = repair_groups(compute, a, b);
+            let begin = Capture::Dispatch.source(compute, a);
+            assert_eq!(before[0].resource, a);
+            assert_eq!((before[0].sync, before[0].access), (begin.sync, begin.access));
+            assert_eq!(bridge[0].resource, b);
+            assert_eq!(bridge[1].resource, a);
+            assert_eq!(bridge[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_DEST]);
+            assert_eq!(bridge[1].access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE]);
+            let end = [card_destination(compute, b), reversed(card_source(compute, a))];
+            for i in 0..2 {
+                assert_eq!(bridge[i].sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
+                assert_eq!((bridge[i].offset, bridge[i].size), (0, u64::MAX));
+                assert_eq!(bridge[i].sync[1], after[i].sync[0]);
+                assert_eq!(bridge[i].access[1], after[i].access[0]);
+                assert_eq!(after[i].resource, end[i].resource);
+                assert_eq!((after[i].sync, after[i].access), (end[i].sync, end[i].access));
+            }
+            assert_eq!(before[0].sync[1], bridge[1].sync[0]);
+            assert_eq!(before[0].access[1], bridge[1].access[0]);
         }
     }
 }

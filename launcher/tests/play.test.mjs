@@ -7,7 +7,7 @@ import { ShaderStats } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
-const names = ['gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
+const names = ['ingestLogMetrics', 'gameFileWarning', 'runtimeInstallStatus', 'runtimePercent', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'getFieldDimState', 'runAction',
   'showFirstRun', 'requiredSetupFailure', 'firstRunReady', 'firstRunPlayHint', 'firstRunSubtitle',
   'settingValue', 'formatChoiceLabel', 'beginPreparation', 'finishPreparation',
   'setPlayWhenDone', 'playWhenDone', 'preparationInputs', 'preparationPaths', 'shadersReady', 'isPlaying',
@@ -375,4 +375,50 @@ test('a failed game file check replaces idle readiness until the next successful
   s.setupChecks = [{ id: 'gamefiles', status: 'ok' }, { id: 'driver', status: 'bad' }]
   assert.equal(s.playHeading()[0], 'Ready to play')
   assert.equal(s.statusText()[0], 'Ready to play')
+})
+
+test('shader drawer reports both driver totals and stays under 100 percent until the last item', () => {
+  const s = fixture()
+  const pct = {}, work = {}, cached = {}, pipes = {}
+  Object.assign(s.elements, { 'shader-pct': pct, 'shader-driver': work,
+    'shader-c-pipelines': pipes, 'shader-c-cached': cached })
+  s.process = { kind: 'shaders', active: true }
+  s.updateShaderDrawer()
+  assert.equal(work.hidden, true)
+  assert.ok(s.shaderStats.ingest('PROGRESS 25984/25985 cache_hits=25751 reused=24500 created=1257'))
+  s.updateShaderDrawer()
+  assert.equal(pct.textContent, '99%')
+  assert.equal(cached.textContent, '25,751')
+  assert.equal(pipes.textContent, '25,757')
+  assert.equal(work.hidden, false)
+  assert.equal(work.textContent, 'Pipelines reused 24,500 · Pipelines created 1,257')
+  assert.ok(s.shaderStats.ingest('PROGRESS 25985/25985 cache_hits=25752 reused=24501 created=1257'))
+  s.updateShaderDrawer()
+  assert.equal(pct.textContent, '100%')
+  s.process.active = false
+  s.updateShaderDrawer()
+  assert.equal(work.hidden, true)
+})
+
+test('batched shader progress updates the drawer once after the final transition', () => {
+  const s = fixture()
+  let writes = 0, finalPct = ''
+  const pct = { set textContent(text) { writes++; finalPct = text } }
+  Object.assign(s.elements, { 'shader-driver': {}, 'shader-pct': pct, 'shader-compile-limit': {} })
+  s.process = { kind: 'shaders', active: true, done: 64, total: 512 }
+  const batch = Array.from({ length: 64 }, (_, i) => ({
+    text: 'PROGRESS ' + (65 + i) + '/512 cache_hits=' + (70 + i) + ' reused=' + (60 + i) + ' created=5',
+  }))
+  s.ingestLogMetrics([{ text: 'COMPILE_LIMIT ram 2' }, ...batch, { text: 'COMPILE_LIMIT none 0' }])
+  assert.equal(writes, 1)
+  assert.equal(finalPct, '25%')
+  assert.equal(s.shaderStats.done, 128)
+  assert.equal(s.shaderStats.cached, 133)
+  assert.equal(s.shaderStats.pipelines, 128)
+  assert.equal(s.shaderStats.compileLimit, null)
+  s.ingestLogMetrics([{ text: 'no updates here' }])
+  assert.equal(writes, 1)
+  s.process.active = false
+  s.ingestLogMetrics({ text: 'PROGRESS 512/512' })
+  assert.equal(s.shaderStats.done, 128)
 })

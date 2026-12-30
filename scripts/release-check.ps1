@@ -68,9 +68,14 @@ def runtime_inputs(argv, log, pkg):
     seen = set()
     args = iter(argv[1:])
     for flag in args:
-        require(flag in ("-WithLinux", "-Toolchain", "-PgoProfdata") and flag not in seen,
+        require(flag in ("-WithLinux", "-Toolchain", "-PgoProfdata", "-WindowsPerformance") and flag not in seen,
                 "unexpected or duplicate build flag")
         seen.add(flag)
+        require(not {"-WithLinux", "-WindowsPerformance"} <= seen, "incompatible build targets")
+        if flag == "-WindowsPerformance":
+            expected["performance"] = "windows-performance"
+            expected["agilityHeaderSha256"] = "773657b07955f7cdd526fb77049c1d8c5d23679e8cbe9ede90443cd2c93d3fab"
+            continue
         if flag == "-WithLinux":
             continue
         value = next(args, "")
@@ -158,7 +163,7 @@ def installer(dist, pkg):
         native(["7z", "x", "-y", "-sccUTF-8", "-o" + temp, setup, *sorted(files)])
         proof.verify_package(pkg, Path(temp))
 
-PINS = "disk_formats translation_inputs pipeline_keys replacement_inputs shipped_replacements".split()
+PINS = "disk_formats translation_inputs trial_root_inputs pipeline_keys replacement_inputs shipped_replacements".split()
 VENDOR = ["vendor::tests::" + n for n in ("policy_lint_rejects_direct_vendor_checks",
           "only_vendor_module_selects_host_policy", "tool_and_runtime_publish_same_settings")]
 CACHE = ["shader_cache::tests::" + n for n in (

@@ -96,6 +96,9 @@ pub struct LaunchOptions {
     pub subrender_workers: u8,
     pub lazy_pipelines: bool,
     pub prepare_mode: String,
+    /// Local renderer trials never travel with a shared graphics profile.
+    #[serde(deserialize_with = "read_performance_profile")]
+    pub performance_profile: String,
     // Older profiles encode Full here. Only settings.ini controls the active mode.
     #[serde(rename = "perfOverlay", skip_serializing_if = "Option::is_none")]
     pub legacy_perf_overlay: Option<bool>,
@@ -142,6 +145,22 @@ fn text_or_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<St
     Ok(value.as_str().unwrap_or_default().to_owned())
 }
 
+const STANDARD_PROFILE: &str = "standard";
+// The private Windows build opts into the combined plan on first use.
+// Existing explicit choices still win. Never export this local preference.
+pub(crate) const DEFAULT_PERFORMANCE_PROFILE: &str =
+    if cfg!(all(windows, feature = "local-performance")) { "experimental" } else { STANDARD_PROFILE };
+const PERFORMANCE_PROFILES: &[&str] = &[STANDARD_PROFILE, "streaming", "reuse", "experimental"];
+
+fn read_performance_profile<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = text_or_empty(deserializer)?;
+    Ok(if PERFORMANCE_PROFILES.contains(&value.as_str()) {
+        value
+    } else {
+        STANDARD_PROFILE.into()
+    })
+}
+
 impl LaunchOptions {
     /// Strips machine- and user-local fields (DLL path, DLC entitlements,
     /// language, mod/debug/window preferences, the display) so shared profiles carry only
@@ -154,6 +173,7 @@ impl LaunchOptions {
             vice_city_pack: defaults.vice_city_pack,
             game_language: defaults.game_language,
             disable_native_mods: defaults.disable_native_mods,
+            performance_profile: STANDARD_PROFILE.into(),
             auto_minimize: defaults.auto_minimize,
             steadier_sound: defaults.steadier_sound,
             adaptive_read_cache: defaults.adaptive_read_cache,
@@ -176,6 +196,7 @@ impl LaunchOptions {
             vice_city_pack: local.vice_city_pack,
             game_language: local.game_language.clone(),
             disable_native_mods: local.disable_native_mods,
+            performance_profile: local.performance_profile.clone(),
             auto_minimize: local.auto_minimize,
             steadier_sound: local.steadier_sound,
             adaptive_read_cache: local.adaptive_read_cache,
@@ -208,6 +229,7 @@ impl Default for LaunchOptions {
             subrender_workers: 0,
             lazy_pipelines: false,
             prepare_mode: "full".into(),
+            performance_profile: DEFAULT_PERFORMANCE_PROFILE.into(),
             legacy_perf_overlay: None,
             hide_pipeline_banner: false,
             auto_minimize: true,
@@ -418,7 +440,7 @@ impl Config {
         // Settings that no profile carries do not make one either: Default
         // stays chosen beside them.
         let data = &self.paths.data_dir;
-        let customized = self.launch.portable() != LaunchOptions::default()
+        let customized = self.launch.portable() != LaunchOptions::default().portable()
             || (!data.as_os_str().is_empty()
                 && settings::load(data)
                     .map_or(true, |values| values.keys().any(|key| settings::in_profiles(key))));
@@ -714,6 +736,10 @@ impl Config {
         ensure!(
             PREPARE_MODES.contains(&options.prepare_mode.as_str()),
             "Choose a supported shader preparation mode"
+        );
+        ensure!(
+            PERFORMANCE_PROFILES.contains(&options.performance_profile.as_str()),
+            "Choose a supported performance profile"
         );
         ensure!(
             matches!(options.subrender_workers, 0 | 5..=8),
@@ -1132,6 +1158,47 @@ mod tests {
             assert!(saved["launch"].get("dsPreferNative").is_none());
             assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
         }
+    }
+
+    #[test]
+    fn local_performance_by_itself_never_forks_an_untouched_default() {
+        for &mode in PERFORMANCE_PROFILES {
+            let mut config = Config::default();
+            config.launch.performance_profile = mode.into();
+            assert!(!config.migrate_profiles(), "{mode}");
+            assert!(config.profiles.is_empty());
+            assert_eq!(config.active_profile, "Default");
+            assert_eq!(config.launch.performance_profile, mode);
+            config.launch.vsync = true;
+            assert!(config.migrate_profiles(), "{mode}");
+            assert_eq!(config.active_profile, "Profile 1");
+        }
+    }
+
+    #[test]
+    fn local_performance_profiles_round_trip_and_invalid_values_keep_other_settings() {
+        let mut config: Config = serde_json::from_str(r#"{"launch":{"vsync":true}}"#).unwrap();
+        let choice = if cfg!(all(windows, feature = "local-performance")) { "experimental" } else { "standard" };
+        assert_eq!(config.launch.performance_profile, choice);
+        assert_eq!(Config::default().launch.performance_profile, choice);
+        for &profile in PERFORMANCE_PROFILES {
+            config.launch.performance_profile = profile.into();
+            config.validate().unwrap();
+            let saved = serde_json::to_value(&config).unwrap();
+            assert_eq!(saved["launch"]["performanceProfile"], profile);
+            assert_eq!(serde_json::from_value::<Config>(saved).unwrap(), config);
+            let portable = config.launch.portable();
+            assert_eq!(portable.performance_profile, "standard");
+            assert_eq!(portable.with_local_from(&config.launch), config.launch);
+        }
+        for value in [r#""untested""#, "null", "false", "42", "{}"] {
+            let raw = format!(r#"{{"launch":{{"vsync":true,"performanceProfile":{value}}}}}"#);
+            let restored = serde_json::from_str::<Config>(&raw).unwrap();
+            assert_eq!(restored.launch.performance_profile, "standard");
+            assert!(restored.launch.vsync);
+        }
+        config.launch.performance_profile = "unknown".into();
+        assert!(config.validate().is_err());
     }
 
     #[test]

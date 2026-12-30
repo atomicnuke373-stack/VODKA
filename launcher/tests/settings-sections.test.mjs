@@ -23,7 +23,7 @@ registerHooks({
   },
 })
 const { settingsSections, startOnly, parents } = await import('../src/pages/settings/sections.ts')
-const { renderChoices } = await import('../src/ui.ts')
+const { esc, renderChoices } = await import('../src/ui.ts')
 const { highlighted, matchesTerms, searchAliases, searchTerms } = await import('../src/pages/settings/search.ts')
 const rust = path => readFileSync(new URL(path, import.meta.url), 'utf8')
 const bindings = rust('../src-tauri/src/bindings.rs')
@@ -128,6 +128,93 @@ test('the search box advertises all three shortcuts', () => {
     profileLabel: String, renderProfileControls: () => '' }
   runHandlers(s, 'renderSettings')
   assert.match(s.renderSettings(), /id="setting-search"[^>]*aria-keyshortcuts="\/ Control\+k Control\+f"/)
+})
+
+test('performance trials require the local build flag and preserve the graphics and mod settings', async () => {
+  const key = 'performanceProfile'
+  assert.equal(launchFields.some(field => field.key === key), false)
+  assert.equal(settingsSections(definitions).some(section => section.keys.includes(key)), false)
+
+  // Give only these two module instances a synthetic Vite environment.
+  const controlsUrl = new URL('../src/controls.ts?local-trials', import.meta.url).href
+  const sectionsUrl = new URL('../src/pages/settings/sections.ts?local-trials', import.meta.url).href
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL === sectionsUrl && specifier === '../../controls')
+        return { shortCircuit: true, url: controlsUrl }
+      return next(specifier, context)
+    },
+    load(url, context, next) {
+      if (url !== controlsUrl) return next(url, context)
+      const source = "import.meta.env = { VITE_LOCAL_PERFORMANCE: '1' }\n" + readFileSync(new URL(url), 'utf8')
+      return { shortCircuit: true, format: 'module-typescript', source }
+    },
+  })
+  let local, sections
+  try {
+    local = await import(controlsUrl)
+    sections = await import(sectionsUrl)
+  } finally {
+    hooks.deregister()
+  }
+  const field = local.launchFields.find(f => f.key === key)
+  assert.equal(field.control, 'select')
+  assert.deepEqual(field.choices.map(([id]) => id), ['standard', 'streaming', 'reuse', 'experimental'])
+  assert.ok(sections.groups.advanced.find(([name]) => name === 'Performance')[1].includes(key))
+  assert.deepEqual(sections.settingsSections(definitions).flatMap(s => s.keys).filter(k => k === key), [key])
+  const baseline = { disableNativeMods: false, resolution: '2560x1440', prepareMode: 'balanced', vsync: true }
+  const launch = { ...baseline, performanceProfile: 'standard' }
+  const saved = []
+  const app = {
+    ...local, config: { launch }, boot: { defaultLaunch: { ...launch } }, t, tx: t, esc: String,
+    HTMLInputElement: class {}, getFieldDimState: () => ({ disabled: false }),
+    saveConfig: async () => saved.push({ ...launch }), refreshSettingsViewPreservingFocus() {},
+  }
+  runHandlers(app, 'setLaunchOptionValue', 'handleLaunchInput', 'launchChoiceLabel', 'isLaunchModified', 'renderLaunchFieldRow')
+  const render = () => app.renderLaunchFieldRow(field)
+  assert.match(render(), /value="standard" selected/)
+  assert.doesNotMatch(render(), /Inactive|is-modified/)
+  for (const [value] of field.choices.slice(1)) {
+    app.handleLaunchInput({ reportValidity: () => true, value }, key)
+    assert.deepEqual(saved.at(-1), { ...baseline, performanceProfile: value })
+    const html = render()
+    assert.ok(html.includes('value="' + value + '" selected'))
+    assert.match(html, /Inactive/)
+    assert.match(html, /Standard will run/)
+    assert.match(html, /Quality settings stay unchanged/)
+  }
+  assert.match(render(), /glitches or crashes/)
+  launch.disableNativeMods = true
+  assert.doesNotMatch(render(), /Inactive|Standard will run/)
+  assert.match(render(), /value="experimental" selected/)
+  assert.match(render(), /glitches or crashes/)
+  assert.doesNotMatch(render(), /locks this launch/)
+  const native = { ...launch, console: 'series-x', resolution: '3440x1440' }
+  const release = { supported: true, upscaler: 'off', scale: 'default', generation: 'off', customShaders: false }
+  const publicInfo = (changes, prefs) => local.performanceProfileInfo({ ...native, asyncCompute: true, lazyPipelines: false, ...changes }, { ...release, ...prefs })
+  assert.equal(publicInfo({}, {}).inactive, false)
+  assert.equal(publicInfo({}, { generation: 'default', scale: '1/1' }).inactive, false)
+  assert.match(publicInfo({}, { supported: false }).description, /5070 Ti.*621\.47/)
+  assert.match(publicInfo({}, { customShaders: true }).description, /custom shader/)
+  for (const mode of [{ console: 'series-s' }, { resolution: 'default' }, { lazyPipelines: true }, { asyncCompute: false }]) {
+    assert.equal(publicInfo(mode, {}).inactive, true)
+  }
+  for (const prefs of [{ scale: '2/3' }, { upscaler: 'dlss' }, { upscaler: 'default' }, { generation: '3x' }]) {
+    const result = publicInfo({}, prefs)
+    assert.equal(result.inactive, true)
+    assert.doesNotMatch(result.description, /locks this launch/)
+  }
+  assert.equal(publicInfo({ performanceProfile: 'reuse' }, { supported: false }).inactive, false)
+  const info = changes => local.performanceProfileInfo({ ...native, ...changes }).description
+  assert.match(info({}), /native 3440×1440 \(1\/1\) without DLSS, upscaling or generated frames/)
+  assert.match(info({}), /Saved settings, shadows and reflection quality stay unchanged/)
+  for (const change of [{ console: 'series-s' }, { console: 'ps5-pro' }, { resolution: 'default' },
+    { resolution: '2560x1440' }, { disableNativeMods: false }, { performanceProfile: 'reuse' },
+    { performanceProfile: 'streaming' }, { performanceProfile: 'standard' }]) {
+    assert.doesNotMatch(info(change), /locks this launch/)
+  }
+  app.setLaunchOptionValue(key, app.boot.defaultLaunch[key])
+  assert.deepEqual(saved.at(-1), { ...baseline, disableNativeMods: true, performanceProfile: 'standard' })
 })
 
 test('each editable launcher, title, path and binding setting has exactly one section', () => {
@@ -481,6 +568,92 @@ test('Changed combines live edits, optional paths, bindings and raw settings wit
   assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'theme', 'uiScale'])
   state.config.rememberWindowState = false
   assert.deepEqual(changed(), ['bvh_quality', 'console', 'draw_scale', 'language', 'rememberWindowState', 'theme', 'uiScale'])
+})
+
+test('Show changed starts with every category even after a search and leaves the active tab alone', async () => {
+  const draws = []
+  const s = {
+    search: 'raw reflections', settingsTab: 'controls', changedOnly: false,
+    redrawFilteredSettings() { draws.push([s.search, s.changedOnly, s.settingsTab]) },
+  }
+  runHandlers(s, 'runAction')
+  await s.runAction('changed-filter')
+  await s.runAction('changed-filter')
+  assert.deepEqual(draws, [['', true, 'controls'], ['', false, 'controls']])
+})
+
+test('Show changed lists all 70 counted keys once, including displaced, disabled and missing controls', () => {
+  const { state, calls } = resetFixture()
+  state.values.raw_reflections = 'on'
+  state.bindingsState.aircraftTenkeyless = true
+  state.bindingsState.keys = { ...defaultKeys, Horn: ['Z'] }
+  state.remapActionMoved = key => key === 'pad:14'
+  state.config.launch.gpuCrashAuto = false
+  state.boot.defaultLaunch.gpuCrashAuto = true
+  state.config.linux = { pins: { upscaler: 'fsr' } }
+  state.boot.platform = { profile: false, defaultPins: {} }
+  const sections = () => settingsSections(state.definitions.values(), ['upscaler'])
+  const extra = 70 - state.changedSettings(sections()).size
+  for (let i = 0; i < extra; i++) {
+    const key = 'test_override_' + i
+    state.definitions.set(key, { key, advanced: true })
+    state.values[key] = 'high'
+  }
+  const changed = state.changedSettings(sections())
+  assert.equal(changed.size, 70)
+  const before = JSON.stringify([state.config, state.values, state.pendingSettingWrites, state.bindingsState])
+  const row = key => ({
+    dataset: key === 'bindings' ? { pathRow: key } : { rowKey: key },
+    disabled: key === 'raw_reflections', remove() { this.removed = true },
+  })
+  const groups = sections().map(section => {
+    const rows = section.keys.filter(key => !['aircraftTenkeyless', 'gpuCrashAuto', 'runner-upscaler'].includes(key)).map(row)
+    if (section.id === 'keybinds') rows.push(row('aircraftTenkeyless'))
+    if (section.id === 'experimental') rows.push(row('raw_reflections'))
+    return { section, block: {
+      querySelectorAll: () => rows,
+      insertAdjacentHTML(position, html) {
+        assert.equal(position, 'beforeend')
+        assert.match(html, /aria-disabled="true"/)
+        assert.doesNotMatch(html, /<button|<input|<select/)
+        rows.push({ ...row(html.match(/data-row-key="([^"]+)"/)[1]), fallback: true })
+      },
+    } }
+  })
+  const app = { ...state, settingCopy, launchFields, padActionOf, esc, tx: t }
+  runHandlers(app, 'selectChangedRows')
+  app.selectChangedRows(groups, changed)
+  const rows = groups.flatMap(({ block }) => block.querySelectorAll()).filter(row => !row.removed)
+  assert.deepEqual(rows.map(({ dataset }) => dataset.rowKey ?? dataset.pathRow).sort(), [...changed].sort())
+  assert.deepEqual(rows.filter(row => row.fallback).map(row => row.dataset.rowKey).sort(), ['gpuCrashAuto', 'runner-upscaler'])
+  assert.ok(rows.find(row => row.dataset.rowKey === 'raw_reflections').disabled)
+  assert.equal(JSON.stringify([state.config, state.values, state.pendingSettingWrites, state.bindingsState]), before)
+  assert.deepEqual(calls, [])
+})
+
+test('Changed value comparisons keep pending and inactive preferences, key defaults and escaped paths', () => {
+  const { state } = resetFixture()
+  state.values.frame_generator = 'dlss'
+  state.hardware = {}
+  state.isNvidiaGpu = () => false
+  state.pendingSettingWrites.raw_reflections = 'on'
+  state.bindingsState.keys = { ...defaultKeys, Horn: [] }
+  state.config.paths.bindings = '<b>local</b>.ini'
+  const app = { ...state, defaultKeys, choices: () => [], formatChoiceLabel: String, tx: t, esc }
+  runHandlers(app, 'changeValues', 'syncChangeValues', 'switchLabels', 'defaultText')
+  const note = {}
+  const row = {
+    querySelector: query => query === '.setting-info' ? { querySelector: () => note } : query === '[data-title-switch]',
+    querySelectorAll: () => [],
+  }
+  assert.equal(app.settingValue('frame_generator'), 'default')
+  assert.equal(app.changeValues(row, 'frame_generator')[1], 'dlss')
+  assert.deepEqual([...app.changeValues(row, 'raw_reflections')], ['Off', 'on'])
+  assert.deepEqual([...app.changeValues(row, 'Horn')], [defaultKeys.Horn[0], 'Off'])
+  assert.deepEqual([...app.changeValues(row, 'invertY')], ['Off', 'On'])
+  app.syncChangeValues(row, 'bindings')
+  assert.match(note.innerHTML, /&lt;b&gt;local&lt;\/b&gt;\.ini/)
+  assert.doesNotMatch(note.innerHTML, /<b>/)
 })
 
 for (const key of ['ray_reconstruction', 'raw_reflections', 'neural_rendering', 'frame_warp']) {

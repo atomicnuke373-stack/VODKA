@@ -211,6 +211,9 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     config.launch = config::LaunchOptions {
         console: "series-x".into(),
         resolution: "2560x1440".into(),
+        // The legacy environment contract remains valid in Standard.
+        // The selected local plan is covered by tests_launch.
+        performance_profile: "standard".into(),
         skip_intro: false,
         stream_budget: Some(3072),
         card_budget: Some(6144),
@@ -638,6 +641,10 @@ fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {
                     .split_whitespace()
                     .map(|key| (format!("LARP_{key}"), None))
                     .collect();
+                #[cfg(feature = "local-performance")]
+                for key in ["LARP_LOCAL_PERFORMANCE", "LARP_DESCRIPTOR_REUSE"] {
+                    expected.insert(key.into(), None);
+                }
                 expected.extend(
                     set.into_iter()
                         .map(|(key, value)| (key.to_owned(), Some(expand(root, value)))),

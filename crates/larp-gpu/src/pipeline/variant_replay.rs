@@ -354,7 +354,7 @@ fn trial_source_matches(method: selection::Method, replaced: bool) -> bool {
 }
 
 fn read_list() -> Option<List> {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return None;
     }
     let setting = std::env::var("LARP_CARD_TIMES").ok()?;
@@ -404,7 +404,7 @@ type MeshPolicy = std::collections::BTreeMap<u64, MeshEntry>;
 pub(super) use selection::MeshMode;
 
 pub(super) fn mesh_mode() -> MeshMode {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return MeshMode::Stock;
     }
     if plan::mesh().is_some() {
@@ -433,40 +433,79 @@ pub(super) fn mesh_mode() -> MeshMode {
 }
 
 pub(crate) fn sampling_draws() -> bool {
-    mesh_mode() == MeshMode::Sample || pixel_measuring() || crate::joint::pixel_promoted()
+    mesh_mode() == MeshMode::Sample || pixel_measuring() || crate::joint::measuring_pixel_promotion()
 }
 
-// Keep the source container private to the pipeline and the result local
-// to the exact-profile draw probe. The caller then checks the signed image.
-pub(crate) fn promoted_image(stage: &Stage, original: &emit::HostShader) -> Option<emit::HostShader> {
-    if !promoted_sampling() {
-        return None;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PixelPromotion {
+    Sample,
+    #[cfg(feature = "local-performance")]
+    Native,
+}
+
+#[cfg(feature = "local-performance")]
+fn native_pixel_request(
+    combined: bool, rendering: bool, sampling: bool, continuation: bool,
+) -> Option<PixelPromotion> {
+    (combined && rendering && !sampling && !continuation).then_some(PixelPromotion::Native)
+}
+
+pub(crate) fn promoted_request() -> Option<PixelPromotion> {
+    #[cfg(feature = "local-performance")]
+    {
+        native_pixel_request(crate::local_performance::combined::approved(),
+            crate::joint::rendering(), crate::joint::measuring_pixel_promotion(), cfg!(feature = "continuation"))
     }
-    emit::trial_pixel_promoted(&stage.shader.container, original)
+    #[cfg(not(feature = "local-performance"))]
+    {
+        crate::joint::measuring_pixel_promotion().then_some(PixelPromotion::Sample)
+    }
 }
 
-// The G23 sampler is the only timed arm. In particular never combine it
-// with a plan that timestamps or reads back indirect compute arguments.
-pub(crate) fn promoted_sampling() -> bool {
-    crate::joint::pixel_promoted() && crate::joint::active()
+// Only the original G23 sampler can reserve a timestamp pair. The native
+// path keeps normal command attribution even during scripted observation.
+pub(crate) fn promoted_mode() -> Option<PixelPromotion> {
+    let mode = promoted_request()?;
+    let clocks = match mode {
+        // Window placement is an isolation constraint for laboratory replays only.
+        PixelPromotion::Sample => crate::cardzones::times() && !crate::gamedisplay::memory_enabled(),
+        #[cfg(feature = "local-performance")]
+        PixelPromotion::Native => !crate::cardzones::times()
+            || crate::local_performance::combined::profiling(),
+    };
+    (clocks && crate::joint::rendering()
         && !crate::joint::auditing() && !crate::joint::memory()
         && combined::mode() == combined::Mode::Active
         && plan::installed() && !plan::measuring() && plan::mesh().is_none()
         && !plan::pixels() && plan::fixed_exports().is_none() && plan::exports().is_none()
         && mesh_mode() == MeshMode::Stock
-        && crate::cardzones::times() && !crate::draw::bias::timing()
-        && !crate::gamedisplay::memory_enabled()
+        && !crate::draw::bias::timing()
         && !crate::rrraw::configured() && !crate::rrraw::armed()
         && !crate::meshdrain::on() && !crate::pipeline::inline_v2::trying_pair()
         && emit::view_heap_limit() == 999_999 && emit::heap_view_slot() == 606_783
         && crate::sampler::upscaler_bias_is_whole()
         && selection::idle_host_allowed(
             crate::vendor::selected(), emit::supports_mesh_timing(), emit::host_max_wave(),
-        )
+        )).then_some(mode)
+}
+
+// Keep the source container private to the pipeline and the result local
+// to the exact-profile draw. The caller then checks the signed image.
+pub(crate) fn promoted_image(stage: &Stage, original: &emit::HostShader) -> Option<emit::HostShader> {
+    match promoted_mode()? {
+        PixelPromotion::Sample => {}
+        #[cfg(feature = "local-performance")]
+        PixelPromotion::Native => {
+            // Same immutable eight-row approval, exact driver/device and
+            // locally regenerated ground export policy. No external images.
+            mesh_exports::release_request()?;
+        }
+    }
+    emit::trial_pixel_promoted(&stage.shader.container, original)
 }
 
 fn read_mesh_list() -> Option<MeshPolicy> {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return None;
     }
     if let Some(text) = plan::mesh() {
@@ -885,7 +924,7 @@ impl DrawTrial {
                 Some((arm, DrawTag::Sample(label)))
             }
             Self::Direct { arm, row } => frozen_choice(
-                crate::joint::active(),
+                crate::joint::rendering(),
                 direct,
                 indirect,
                 arm.alternative
@@ -973,8 +1012,8 @@ mod combined {
     }
 
     pub(super) fn mode() -> Mode {
-        #[cfg(feature = "continuation")]
-        if cfg!(feature = "continuation") {
+        #[cfg(feature = "native-profile")]
+        if cfg!(feature = "native-profile") {
             return if crate::continuation::enabled() { Mode::Active } else { Mode::Off };
         }
         static MODE: std::sync::OnceLock<Mode> = std::sync::OnceLock::new();
@@ -1010,7 +1049,7 @@ mod combined {
                     && !(crate::joint::texture_donor().is_some() && *k == "VODKA_TEST_TEXTURE_DONOR")
                     && std::env::var_os(k).is_some()
             }) || std::env::var_os("LARP_CARD_TIMES").is_some_and(|s| s != "1")
-                || (std::env::var_os("VODKA_TEST_JOINT").is_some() && !crate::joint::active());
+                || (std::env::var_os("VODKA_TEST_JOINT").is_some() && !crate::joint::rendering());
             classify(Some(flag.to_str().unwrap_or("")), eligible, conflict)
         })
     }
@@ -1204,6 +1243,7 @@ impl Trial {
         root: &ID3D12RootSignature,
         group: Option<(u32, u32)>,
         ordinary: &ID3D12PipelineState,
+        base_code: &[u8],
     ) -> Option<Box<Self>> {
         static POLICY: OnceLock<Option<List>> = OnceLock::new();
         static ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
@@ -1245,10 +1285,9 @@ impl Trial {
             return None;
         }
         let hash = &stage.shader.hash;
-        // The cached translation moves the blob out of HostShader. Follow
-        // the pipeline builder and hold the actual code across this check.
-        let base_code = stage.shader.dxil_bytes(false, false)?;
-        if fingerprint(&base_code) != Some(expected[0]) {
+        // The builder holds the exact bytes used in the ordinary descriptor.
+        // Never authorize this PSO from a later reload of the same program.
+        if fingerprint(base_code) != Some(expected[0]) {
             tracing::warn!(%hash, "compiler trial: different base code");
             return None;
         }
@@ -1274,7 +1313,7 @@ impl Trial {
         if timed_word {
             let enabled = if planned.is_some() {
                 mode == combined::Mode::Active
-                    && crate::joint::active()
+                    && crate::joint::rendering()
                     && !crate::draw::bias::requested_timing()
                     && !crate::rrraw::configured()
                     && !stage.plan.needs_inline_v2
@@ -1623,7 +1662,7 @@ impl Trial {
         }
         let pick = || selection::pick(self.program, crate::frame::current());
         let index = if self.planned {
-            if combined::mode() != combined::Mode::Active || !crate::joint::active() {
+            if combined::mode() != combined::Mode::Active || !crate::joint::rendering() {
                 return None;
             }
             let measure = plan::measuring();
@@ -1648,7 +1687,7 @@ impl Trial {
         }
         let mode = combined::mode();
         if self.planned {
-            if mode != combined::Mode::Active || self.indirect.is_some() || !crate::joint::active()
+            if mode != combined::Mode::Active || self.indirect.is_some() || !crate::joint::rendering()
                 || plan::measuring()
             {
                 return None;
@@ -1697,6 +1736,25 @@ impl Trial {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn pixel_promoted_native_needs_both_approvals_and_excludes_sampler_and_continuation() {
+        for combined in [false, true] {
+            for rendering in [false, true] {
+                for sampling in [false, true] {
+                    let expected = match (combined, rendering, sampling) {
+                        (true, true, false) => Some(PixelPromotion::Native),
+                        _ => None,
+                    };
+                    assert_eq!(native_pixel_request(combined, rendering, sampling, false), expected);
+                    assert_eq!(native_pixel_request(combined, rendering, sampling, true), None);
+                }
+            }
+        }
+        #[cfg(feature = "continuation")]
+        assert_eq!(promoted_request(), None);
+    }
 
     #[test]
     fn authored_and_retranslated_trials_require_opposite_stock_sources() {
@@ -1847,6 +1905,34 @@ mod tests {
         for (i, label) in labels.into_iter().enumerate() {
             assert_eq!(selection::parse_arm(label), Some(("0000000000000123", i)));
         }
+    }
+
+    #[test]
+    fn compute_trial_source_cannot_authorize_an_earlier_pso_from_reloaded_dxil() {
+        use super::super::compute_trial_source;
+        let mut bytes = [0u8; 96];
+        bytes[..4].copy_from_slice(b"DXBC");
+        bytes[24..28].copy_from_slice(&96u32.to_le_bytes());
+        let original: Arc<[u8]> = Arc::from(&bytes[..]);
+        let cs = D3D12_SHADER_BYTECODE {
+            pShaderBytecode: original.as_ptr().cast(),
+            BytecodeLength: original.len(),
+        };
+        // Same program, same-sized reload, different code. Only the reload
+        // has the hypothetical approved digest for this test.
+        bytes[40] = 1;
+        let reloaded: Arc<[u8]> = Arc::from(&bytes[..]);
+        let approved = fingerprint(&reloaded).unwrap();
+        assert!(compute_trial_source(&cs, None).is_none());
+        assert!(compute_trial_source(&cs, Some(reloaded)).is_none());
+        let short = D3D12_SHADER_BYTECODE { BytecodeLength: original.len() - 1, ..cs };
+        assert!(compute_trial_source(&short, Some(original.clone())).is_none());
+        let allocation = Arc::downgrade(&original);
+        let held = compute_trial_source(&cs, Some(original)).unwrap();
+        assert_eq!(held.as_ptr().cast(), cs.pShaderBytecode);
+        assert_ne!(fingerprint(&held).unwrap(), approved);
+        drop(held);
+        assert!(allocation.upgrade().is_none());
     }
 
     #[test]

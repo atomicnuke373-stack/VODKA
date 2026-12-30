@@ -38,7 +38,21 @@ test('CLI exact slash-normalized path lookup stays read-only', () => {
 
 const entry = regressions.find(r => r.test === 'disk_formats')
 const other = regressions.find(r => r.test === 'pipeline_keys')
-const ok = name => 'running 1 test\r\ntest ' + name + ' ... ok\r\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 0.01s\n'
+
+test('cache compatibility indexes every integration test for both root key implementations', () => {
+  const suite = regressions.filter(r => r.target.name === 'v072_cache_compat')
+  const tests = [...read(entry.testFile).matchAll(/^#\[test\]\r?\nfn (\w+)\(\)/gm)].map(m => m[1])
+  assert.equal(tests.length, 6)
+  assert.deepEqual(suite.map(r => r.test).sort(), tests.sort())
+  for (const file of ['host.rs', 'host/root_lookup.rs']) {
+    const checks = lookup(['crates/larp-gpu/src/pipeline/' + file])
+    for (const name of ['trial_root_inputs', 'replacement_inputs', 'shipped_replacements']) {
+      assert.ok(checks.includes(name), name)
+    }
+  }
+})
+
+const ok = name => 'running 1 test\r\ntest ' + name + ' ... ok\r\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.01s\n'
 const list = 'pipeline_keys: test\r\ndisk_formats: test\r\n'
 const result = stdout => ({ status: 0, stdout })
 

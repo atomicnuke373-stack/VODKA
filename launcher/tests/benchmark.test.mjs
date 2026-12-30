@@ -14,7 +14,7 @@ function load(file, bindings, result) {
 
 function fixture(overrides = {}) {
   const calls = []
-  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '0.7.3', runs: [] }
+  const idle = { active: false, cacheReady: false, downloading: false, virageInstalled: false, virageVersion: '1.0.0', runs: [] }
   const options = modules.find(module => module.fileName === 'render.ts').statements
     .find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'resolutionOptions')
   const resolutionOptions = runInNewContext(launcherScript(options.getText() + '\n;resolutionOptions'), {
@@ -31,7 +31,7 @@ function fixture(overrides = {}) {
     benchmarkHistory: async () => idle, updateChrome() {}, definitions: new Map(),
     flushPendingWrites: async () => calls.push('flush'), startBenchmark: async () => calls.push('start'),
     ...overrides,
-  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start })')
+  }, '({ page, renderBenchmark, renderDetail, manageRun, refresh, start, selectable, unavailableReason, reportRuns })')
   api.page.history = { ...idle }
   return { ...api, calls }
 }
@@ -48,7 +48,8 @@ test('Benchmark variants show all output groups and keep the selected size', () 
 
 test('Benchmark explains the initial download and distinguishes it from running and stopping', () => {
   const { page, renderBenchmark } = fixture()
-  assert.match(renderBenchmark(), /First run downloads VIrage/)
+  assert.match(renderBenchmark(), /VIrage 1\.0\.0/)
+  assert.match(renderBenchmark(), /First run downloads VIrage \(~10 MB\) from GitHub\./)
   Object.assign(page.history, { active: true, downloading: true })
   assert.match(renderBenchmark(), /Downloading VIrage…/)
   assert.doesNotMatch(renderBenchmark(), /First run downloads/)
@@ -56,6 +57,26 @@ test('Benchmark explains the initial download and distinguishes it from running 
   assert.match(renderBenchmark(), /Running…/)
   page.stopping = true
   assert.match(renderBenchmark(), /Stopping…/)
+})
+
+test('Old recordings still export but cannot be mixed with 1.0 recordings of the same track', () => {
+  const { page, selectable, unavailableReason, reportRuns } = fixture()
+  const previous = { id: 'old', virage: '0.7.3.post1', status: 'complete', summary: {}, trackHash: 'same' }
+  const current = { ...previous, id: 'new', virage: '1.0.0' }
+  const repeat = { ...current, id: 'repeat' }
+  page.history.runs = [previous, current, repeat]
+  page.selected = ['old']
+  assert.equal(reportRuns()[0], previous)
+  assert.equal(selectable(current), false)
+  assert.match(unavailableReason(current), /VIrage version/)
+  page.selected.push('new')
+  assert.equal(reportRuns(), undefined)
+  page.selected = ['new']
+  assert.equal(selectable(repeat), true)
+  page.selected.push('repeat')
+  assert.equal(reportRuns().length, 2)
+  repeat.trackHash = 'different'
+  assert.equal(reportRuns(), undefined)
 })
 
 test('A populated cache unlocks a restarted launcher and profile changes only add a hint', async () => {

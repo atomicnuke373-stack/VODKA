@@ -79,14 +79,29 @@ function Invoke-Checked([string]$Program, [string[]]$Arguments) {
 }
 
 function Invoke-Suite([string]$Package, [string[]]$Target, [string]$Filter) {
-    $arguments = @('test', '--locked', '--offline', '-p', $Package) + $Target + @('--', '--quiet')
-    if ($Filter) { $arguments += $Filter }
+    $arguments = @('test', '--locked', '--offline', '-p', $Package) + $Target + @('--')
+    if ($Filter) { $arguments += @('--quiet', $Filter) }
+    else { $arguments += @('--format', 'pretty', '--color', 'never') }
     Invoke-Checked 'cargo' $arguments | Tee-Object -Variable lines | Out-Host
-    # A misspelled libtest filter succeeds with zero tests. Some unit suites
-    # contain opt-in diagnostics, but all five cache checks must execute.
-    $summary = if ($Filter) { '[1-9]\d* passed; 0 failed;' } else { '5 passed; 0 failed; 0 ignored;' }
-    if (-not ($lines -match "^test result: ok\. $summary")) {
-        throw "Missing or incomplete test suite: $Package $Target $Filter"
+    # A misspelled libtest filter succeeds with zero tests. The filtered
+    # unit suites can contain opt-in diagnostics.
+    if ($Filter) {
+        if (-not ($lines -match '^test result: ok\. [1-9]\d* passed; 0 failed;')) {
+            throw "Missing or incomplete test suite: $Package $Target $Filter"
+        }
+        return
+    }
+    # Run v072_cache_compat unfiltered so a new or renamed pin cannot
+    # silently replace a required check, including the shipped shader pack.
+    $expected = @('disk_formats', 'translation_inputs', 'trial_root_inputs',
+                  'pipeline_keys', 'replacement_inputs', 'shipped_replacements')
+    $passed = @($lines -cmatch '^test \S+ \.\.\. ok$')
+    if ($passed.Count -ne $expected.Count -or
+        -not ($lines -cmatch "^test result: ok\. $($expected.Count) passed; 0 failed; 0 ignored;")) {
+        throw "Missing or incomplete test suite: $Package $Target"
+    }
+    foreach ($name in $expected) {
+        if ($passed -cnotcontains "test $name ... ok") { throw "Missing cache compatibility check: $name" }
     }
 }
 

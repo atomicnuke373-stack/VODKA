@@ -19,6 +19,8 @@ use crate::object::{
 };
 
 mod idle;
+#[cfg(feature = "local-performance")]
+mod stencil_rows;
 mod texture_at_cache;
 
 pub(crate) use idle::{idle_low, priority_counts, residency_tick};
@@ -444,6 +446,9 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Immutable layout from sizing this exact stencil buffer.
+    #[cfg(feature = "local-performance")]
+    pub(crate) stencil_rows: Option<stencil_rows::Layout>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -679,24 +684,35 @@ fn twin_texture(
     // depth plane's in the texture's subresources).
     #[cfg(feature = "compiler-trials")]
     let mut through_bytes = 0;
+    #[cfg(feature = "local-performance")]
+    let mut stencil_rows = None;
     let through = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
-        let mut bytes = 0;
-        // SAFETY: a plain query; the out pointer is ours.
-        unsafe {
-            host.device.GetCopyableFootprints(
-                &of,
-                planes,
-                planes,
-                0,
-                None,
-                None,
-                None,
-                Some(&mut bytes),
-            );
-        }
+        let size = |rows: Option<&mut [D3D12_PLACED_SUBRESOURCE_FOOTPRINT]>| {
+            let mut bytes = 0;
+            let out = rows.map(|r| {
+                assert_eq!(r.len(), planes as usize);
+                r.as_mut_ptr()
+            });
+            // SAFETY: same second plane and zero offset as the copy. If
+            // present, the slice owns all planes outputs for this call.
+            unsafe {
+                host.device.GetCopyableFootprints(
+                    &of, planes, planes, 0, out, None, None, Some(&mut bytes),
+                );
+            }
+            bytes
+        };
+        #[cfg(feature = "local-performance")]
+        let bytes = {
+            let (bytes, layout) = stencil_rows::query(&of, crate::local_performance::descriptors(), size)?;
+            stencil_rows = layout;
+            bytes
+        };
+        #[cfg(not(feature = "local-performance"))]
+        let bytes = size(None);
         let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes) else {
             TWINS[1].fetch_add(1, Relaxed);
             return None;
@@ -717,6 +733,8 @@ fn twin_texture(
         observation: twin_liveness::opened(colour.bytes, through_bytes),
         colour,
         through,
+        #[cfg(feature = "local-performance")]
+        stencil_rows,
         plane: OnceLock::new(),
         plane_desc: plane_format.map(|format| ResourceDesc { format, ..d }),
         #[cfg(feature = "diagnostics")]
@@ -1787,7 +1805,7 @@ pub(crate) enum LayoutTrial {
 
 #[cfg(feature = "compiler-trials")]
 pub(crate) fn layout_trial() -> LayoutTrial {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return LayoutTrial::Off;
     }
     static CHOICE: std::sync::OnceLock<LayoutTrial> = std::sync::OnceLock::new();
@@ -2904,7 +2922,7 @@ impl HostTexture {
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "compiler-trials")]
-            twin_payload: if crate::joint::auditing() && !cfg!(feature = "diagnostics") {
+            twin_payload: if crate::host::twins27::observing() {
                 crate::host::twins27::Payload::new(&desc, committed && rest.is_none())
             } else {
                 Default::default()

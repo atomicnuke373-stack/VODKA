@@ -17,6 +17,18 @@ use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 use crate::shadow::UploadUnavailable;
 
+#[cfg(feature = "local-performance")]
+mod fed_views;
+
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+pub(crate) use fed_views::Route as FedSourceRoute;
+
+#[cfg(feature = "local-performance")]
+struct FedSources {
+    cpu: ViewShadow,
+    table: fed_views::Table,
+}
+
 /// A descriptor names both a resource and, for shared GPU_UPLOAD buffers,
 /// a particular allocation in it. Keep them together across publication.
 #[derive(Clone)]
@@ -75,6 +87,9 @@ pub(crate) struct HostHeap {
     cpu: usize,
     /// Required for every view heap. Sampler heaps have no view copies.
     shadow: Option<ViewShadow>,
+    // Optional CPU-only sources. No reservation in the shader-visible heap.
+    #[cfg(feature = "local-performance")]
+    fed_sources: Option<FedSources>,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
     step: u32,
@@ -925,7 +940,18 @@ impl HostHeap {
         let kept_len = if sampler { count } else { dynamic_base + SINGLES };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // Allocate with the view heap, never on a recording worker's first
+        // table read. A missing pool leaves the ordinary route in place.
+        #[cfg(feature = "local-performance")]
+        let fed_sources = if !sampler && crate::local_performance::descriptors() {
+            cpu_srv_storage(&host.device, fed_views::SLOTS)
+                .and_then(|cpu| fed_views::Table::try_new().map(|table| FedSources { cpu, table }))
+        } else {
+            None
+        };
         let h = HostHeap {
+            #[cfg(feature = "local-performance")]
+            fed_sources,
             heap,
             cpu,
             shadow,
@@ -2517,10 +2543,38 @@ impl HostHeap {
         };
         // Both heaps accept SRV creation via a CPU handle. Only the CPU-only
         // shadow is a valid source for CopyDescriptors(Simple).
+        let create = |dst| crate::byteviews::srv(&host.device, buffer, &desc, 4, dst);
+        #[cfg(feature = "local-performance")]
+        let create = |at| {
+            if !keep_in_slot
+                && let Some(pool) = &self.fed_sources
+                && crate::local_performance::descriptors()
+                && crate::heapfeed::is_permanent_buffer(buffer)
+            {
+                let (_route, made) = pool.table.write(
+                    offset, len, at, |i| pool.cpu.at(i), create, publish_view_descriptor,
+                );
+                #[cfg(not(feature = "continuation"))]
+                crate::local_performance::coverage::record(|c| {
+                    c.fed_source(write_shadow && self.shadow.is_some(), _route, made);
+                });
+                return made;
+            }
+            let made = create(at);
+            #[cfg(not(feature = "continuation"))]
+            if !keep_in_slot && self.fed_sources.is_none() {
+                crate::local_performance::coverage::record(|c| {
+                    if crate::local_performance::descriptors() && crate::heapfeed::is_permanent_buffer(buffer) {
+                        c.fed_source(write_shadow && self.shadow.is_some(), FedSourceRoute::Direct, made);
+                    }
+                });
+            }
+            made
+        };
         let made = write_raw_srv(
             self.cpu(index),
             self.shadow.as_ref().filter(|_| write_shadow).map(|s| s.at(index)),
-            |at| crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
+            create,
             publish_view_descriptor,
             || self.null_raw_at(index),
         );
@@ -5364,6 +5418,10 @@ impl Drop for RemakeBatch {
 }
 
 fn srv_scratch(device: &ID3D12Device) -> Option<ViewShadow> {
+    cpu_srv_storage(device, BATCH_SRVS)
+}
+
+fn cpu_srv_storage(device: &ID3D12Device, slots: u32) -> Option<ViewShadow> {
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // SAFETY: the global host device lives for the process. The scratch
     // heap is CPU-only and never registered for title or staged writes.
@@ -5371,7 +5429,7 @@ fn srv_scratch(device: &ID3D12Device) -> Option<ViewShadow> {
         let step = device.GetDescriptorHandleIncrementSize(kind);
         ViewShadow::for_heap(false, step, || device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: kind,
-            NumDescriptors: BATCH_SRVS,
+            NumDescriptors: slots,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
             NodeMask: 0,
         })).ok().flatten()

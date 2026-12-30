@@ -38,6 +38,12 @@ Shared <commit12>-<yyyyMMddHHmmss> identity. Required for a fresh -WithLinux bui
 With -SkipBuild the staged Windows executables provide the identity.
 .PARAMETER CompilerTrials
 Compile the optional compute shader timing comparison. Requires LARP_CARD_TIMES=variants:<path> at runtime.
+.PARAMETER LocalPerformance
+Build the private Windows performance controls with the guarded native playback policy.
+Use with -SkipInstaller for a local portable build only.
+.PARAMETER WindowsPerformance
+Build the Windows x64 release with hardware-checked native experiments. Requires
+the pinned Agility SDK headers, the release DXC and a fresh installer build.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
 .EXAMPLE
@@ -56,6 +62,8 @@ param(
     [string]$BuildId,
     [switch]$AllowDirty,
     [switch]$CompilerTrials,
+    [switch]$LocalPerformance,
+    [switch]$WindowsPerformance,
     [string]$PgoProfdata,
     [switch]$AllowSlowToolchain,
     [string]$Toolchain,
@@ -67,6 +75,20 @@ $ErrorActionPreference = 'Stop'
 if ($Help) {
     Get-Help $PSCommandPath -Detailed
     return
+}
+if ($LocalPerformance -and ($CompilerTrials -or $WithLinux -or -not $SkipInstaller -or $SkipBuild)) {
+    throw '-LocalPerformance requires a fresh Windows-only -SkipInstaller build without -CompilerTrials.'
+}
+if ($WindowsPerformance -and ($LocalPerformance -or $CompilerTrials -or $WithLinux -or $SkipInstaller -or
+    $SkipBuild -or $AllowDirty -or (Test-Path Env:VODKA_LOCAL_PREVIEW))) {
+    throw '-WindowsPerformance requires a clean Windows release with installer and updates enabled.'
+}
+if ($LocalPerformance -or $WindowsPerformance) {
+    if (-not $env:VODKA_LAB_ASD_INCLUDE) { throw 'Performance builds require the pinned Agility headers.' }
+    $asdHeader = Join-Path $env:VODKA_LAB_ASD_INCLUDE 'd3d12.h'
+    if ((Get-FileHash -LiteralPath $asdHeader -Algorithm SHA256).Hash -ne '773657B07955F7CDD526FB77049C1D8C5D23679E8CBE9EDE90443CD2C93D3FAB') {
+        throw 'The mesh delivery bridge requires the verified Agility 1.620.2 header.'
+    }
 }
 if ($SkipManifestCheck -and -not $SkipBuild) {
     throw '-SkipManifestCheck requires -SkipBuild and is only for packaging tests.'
@@ -417,6 +439,7 @@ if ($SkipBuild) {
     # Probe from the same folder and with the same non-interactive environment
     # as install/build. A pnpm shim on PATH can itself be backed by Corepack.
     $uiEnv = @{
+        VITE_LOCAL_PERFORMANCE = $(if ($LocalPerformance -or $WindowsPerformance) { '1' } else { '0' })
         COREPACK_ENABLE_AUTO_PIN = '0'
         COREPACK_ENABLE_DOWNLOAD_PROMPT = '0'
         CI = 'true'
@@ -482,7 +505,11 @@ if ($SkipBuild) {
         $inputs.pgoProfdata = $profileArgument
         $inputs.pgoProfdataSha256 = $profileHash
     }
-    $timingFeatures = @(if ($CompilerTrials) { '--features'; 'compiler-trials' } else { '--features'; 'continuation' })
+    if ($WindowsPerformance) {
+        $inputs.performance = 'windows-performance'
+        $inputs.agilityHeaderSha256 = (Get-FileHash -LiteralPath $asdHeader -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
+    $timingFeatures = @(if ($WindowsPerformance) { '--features'; 'windows-performance' } elseif ($LocalPerformance) { '--features'; 'local-performance' } elseif ($CompilerTrials) { '--features'; 'compiler-trials' } else { '--features'; 'continuation' })
     Invoke-Build $repo $runtimeEnv { cargo @selector build --release --locked -p larp --target $targetTriple @timingFeatures }
     if ($PgoProfdata) {
         if ((Get-FileHash -LiteralPath $profilePath -Algorithm SHA256).Hash -ne $inputs.pgoProfdataSha256) {
@@ -490,18 +517,22 @@ if ($SkipBuild) {
         }
         Assert-PgoSymbolMatch -ProfilePath $profilePath -PdbPath (Join-Path $TargetDir "$targetTriple\release\vodka.pdb")
     }
-    if ($Toolchain -or $PgoProfdata) {
+    if ($WindowsPerformance -and (Get-FileHash -LiteralPath $asdHeader -Algorithm SHA256).Hash -ne $inputs.agilityHeaderSha256) {
+        throw 'Agility headers changed during the build.'
+    }
+    if ($Toolchain -or $PgoProfdata -or $WindowsPerformance) {
         Write-Host "Runtime build inputs: $($inputs | ConvertTo-Json -Compress)"
     }
 
     # Embed the web UI built above.
+    $launcherFeatures = @(if ($WindowsPerformance) { '--features'; 'windows-performance' } elseif ($LocalPerformance) { '--features'; 'local-performance' })
     Invoke-Build (Join-Path $launcherDir 'src-tauri') @{
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $remap -join [char]31
         CARGO_TARGET_DIR = $launcherTargetDir
         VODKA_BUILD_ID = $buildId
         VODKA_SOURCE_COMMIT = $commit
-    } { cargo build --release --locked }
+    } { cargo build --release --locked @launcherFeatures }
 }
 
 Assert-BuildId 'vodka.exe' ([IO.File]::ReadAllBytes($exe)) $buildId

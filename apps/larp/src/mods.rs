@@ -223,10 +223,10 @@ fn requested_resolution() -> Option<(u32, u32)> {
     larp_game::settings::output_choice(&std::env::var("LARP_RESOLUTION").ok()?)
 }
 
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 static CLEAN_LAUNCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 pub(crate) fn clean_launch() -> bool {
     CLEAN_LAUNCH.get().copied() == Some(true)
 }
@@ -295,12 +295,12 @@ fn failed_or_delegated_load_does_not_count_as_a_clean_inventory() {
 pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         tracing::info!("mods: off (LARP_NO_MODS=1)");
-        #[cfg(feature = "continuation")]
+        #[cfg(feature = "native-profile")]
         let _ = CLEAN_LAUNCH.set(true);
         return;
     }
     let (folders, _clean) = candidates(&mod_dirs());
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     let _ = CLEAN_LAUNCH.set(_clean);
     load_folders(folders, load_library, |event| match event {
         ModEvent::Loaded(dll) => {

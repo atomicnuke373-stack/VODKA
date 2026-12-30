@@ -231,3 +231,57 @@ fn depth_window_unavailable_or_stock_covered_paths_never_report_savings() {
         assert_eq!(row.bytes, [0; 4]);
     }
 }
+
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+#[test]
+fn depth_window_profile_excludes_raw_and_late_pipeline_switches() {
+    for mesh in [false, true] {
+        for pixel in [false, true] {
+            assert_eq!(profile_draw_stop(true, mesh, pixel), Some(End::RawExcluded));
+            assert_eq!(
+                profile_draw_stop(false, mesh, pixel),
+                (mesh || pixel).then_some(End::Variant)
+            );
+        }
+    }
+    // The private counter must not shift any of the original audit slots.
+    assert_eq!(AUDIT_STOPS, 18);
+    assert_eq!(End::RawExcluded as usize, AUDIT_STOPS);
+}
+
+#[test]
+fn depth_window_disjoint_pairs_keep_destination_order_and_count_one_payload() {
+    let native = Payload::new(&depth(), true);
+    let small = Payload::new(&D3D12_RESOURCE_DESC {
+        Width: 512,
+        Height: 512,
+        Format: DXGI_FORMAT_R16_TYPELESS,
+        ..depth()
+    }, true);
+    let mut row = EMPTY;
+    let mut pending = None;
+    for (colour, payload) in [
+        (false, native), (true, native), // depth then colour
+        (true, small), (false, small),  // colour then depth, twice
+        (true, small), (false, small),
+        (true, small),                  // outstanding seed, no extra pair
+    ] {
+        let mut attempt = incoming(pending.take(), colour);
+        pending = attempt.finish(sync(), payload);
+        attempt.commit(&mut row);
+        if let Some(seed) = pending.as_mut() {
+            let binding = Binding(4, 5);
+            assert_eq!(seed.event(15, Event::Arm(binding)), None);
+            assert_eq!(seed.event(15, Event::Issue(binding, true)), None);
+        }
+    }
+    assert!(pending.is_some());
+    assert_eq!(row.request, [3, 4]);
+    assert_eq!(row.result[ResultKind::Seed as usize], 4);
+    assert_eq!(row.result[ResultKind::Match as usize], 3);
+    assert_eq!(row.stop[End::Matched as usize], 3);
+    assert_eq!(row.pair, [0, 1, 2, 0]);
+    assert_eq!(row.bytes, [0, 3440 * 1440 * 4, 2 * 512 * 512 * 2, 0]);
+    assert_eq!(row.native, [0, 1, 0, 0]);
+    assert_eq!(row.draws, [0, 3]);
+}

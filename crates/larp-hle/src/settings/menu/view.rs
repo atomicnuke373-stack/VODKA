@@ -224,6 +224,14 @@ fn setting(s: &State, item: Item) -> Setting {
 }
 
 fn fixed_info(title: &str, about: &str, var: &str) -> Info {
+    #[cfg(all(windows, feature = "local-performance"))]
+    if var == "LARP_LOCAL_NATIVE" {
+        return Info {
+            title: title.into(),
+            about: format!("{about} Experimental locks native 3440×1440 (1/1) for this launch. Choose Standard in the launcher to use your saved settings."),
+            ..Info::default()
+        };
+    }
     Info {
         title: title.into(),
         about: format!("{about} The environment variable {var} fixes this value."),
@@ -244,7 +252,7 @@ fn info(s: &State, item: Item) -> Info {
             if opt.def.at_launch() {
                 return Info { title: words.label.into(), about: words.about.into(), ..Info::default() };
             }
-            if opt.env.is_some() && let Some(var) = opt.def.env {
+            if let Some(var) = opt.fixed_by() {
                 let facts = framegen::facts(s, key);
                 return Info { notice: report.notice, facts, ..fixed_info(words.label, words.about, var) };
             }

@@ -1,10 +1,13 @@
-//! Private, unscored direct-queue traces. Never change a deadline, submit an
+//! Private, unscored queue traces. Never change a deadline, submit an
 //! extra list, or infer idle time from the number of microseconds in a wait.
 //! Clock pairs anchor the CPU wait edges against the queue's own timestamps.
 //! Reconcile the complete stream against the independent preflip totals offline.
 use std::fmt::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+pub(crate) mod timeline;
 
 const MAX_EVENTS: usize = 2048;
 const MAX_GAPS: usize = 131072;
@@ -134,7 +137,7 @@ impl Edges {
         let cpu_hz = frequency();
         let low = counter();
         let (gpu, cpu) = crate::host::host()
-            .and_then(|h| h.direct_clock_pair())
+            .and_then(|h| h.trace_clock_pair(crate::queues::GRAPHICS))
             .unwrap_or_default();
         let high = counter();
         if let Ok(mut previous) = EVENTS.lock() {
@@ -187,6 +190,44 @@ impl Edges {
             }
             tracing::info!("direct witness waits {begin} {part}{line}");
         }
+        self.write_spans(begin, "direct", &mut line);
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        timeline::publish(begin, cpu_hz);
+    }
+
+    // The independently sampled compute queue has its own clock. Never
+    // consume or rearm the direct queue's CPU wait stream here.
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    pub(super) fn publish_compute(
+        &self,
+        begin: u64,
+        end: u64,
+        hz: u64,
+        frames: u64,
+        good: bool,
+        (total, unsent): (u64, u64),
+        covered: u64,
+    ) {
+        let rate = frequency();
+        let low = counter();
+        let (gpu, cpu) = crate::host::host()
+            .and_then(|h| h.trace_clock_pair(crate::queues::COMPUTE))
+            .unwrap_or_default();
+        let high = counter();
+        let ok = good && self.faults == 0 && self.totals() == (total, unsent)
+            && begin != 0 && begin < end && rate != 0 && low != 0 && low <= cpu && cpu <= high
+            && gpu >= end && self.rows.first().is_none_or(|r| r[0] >= begin)
+            && self.rows.last().is_none_or(|r| r[2] <= end);
+        let gaps = self.rows.len();
+        let last = self.rows.last().map_or(begin, |r| r[2]);
+        tracing::info!(
+            "compute witness v1 begin={begin} end={end} frames={frames} hz={hz} gpu={gpu} cpu={cpu} rate={rate} low={low} high={high} gaps={gaps} last={last} total={total} unsent={unsent} covered={covered} faults={} ok={}",
+            self.faults, u8::from(ok)
+        );
+        self.write_spans(begin, "compute", &mut String::with_capacity(7680));
+    }
+
+    fn write_spans(&self, begin: u64, label: &str, line: &mut String) {
         let mut prior = begin;
         for (part, group) in self.rows.chunks(CHUNK).enumerate() {
             line.clear();
@@ -195,7 +236,7 @@ impl Edges {
                 let _ = write!(line, " {covered}:{unsent}:{sent}");
                 prior = row[2];
             }
-            tracing::info!("direct witness spans {begin} {part}{line}");
+            tracing::info!("{label} witness spans {begin} {part}{line}");
         }
     }
 }

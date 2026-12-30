@@ -3,7 +3,7 @@
 use std::{
     ffi::OsStr,
     fs::{self, File},
-    io::{Seek, SeekFrom, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -24,33 +24,15 @@ use crate::{
     settings::{self, DEFAULT, SETTINGS, Values},
 };
 
-const VERSION: &str = "0.7.3.post1";
-const PACKAGE: &str = "virage-v0.7.3.post1-win-x64";
-// Built from audited VIrage v0.7.3 source (commit 051e97ea + shutdown/warmup fixes)
-// and pinned to the GTA Hub release that ships this package.
-const SHA256: &str = "6cf62eefc08fa4f4b754e2d645f490c2cffeb32c93f35244c0749e9d197d1423";
-
-const PACKAGE_URL: &str =
-    "https://git.gtahub.st/skuza/vodka/releases/download/v0.9.0/virage-v0.7.3.post1-win-x64.zip";
-
-fn package_redirect(url: &str) -> bool {
-    let Some((id, file)) = url.strip_prefix("https://lucia.st/git/skuza/vodka/v0.9.0/")
-        .and_then(|path| path.split_once('/')) else {
-        return false;
-    };
-    !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) && file == format!("{PACKAGE}.zip")
-}
-
-#[test]
-fn benchmark_package_only_accepts_its_gtahub_attachment() {
-    let target = format!("https://lucia.st/git/skuza/vodka/v0.9.0/18745/{PACKAGE}.zip");
-    assert!(package_redirect(&target));
-    assert!(!package_redirect(&target.replace("lucia.st", "example.org")));
-    assert!(!package_redirect(&target.replace("v0.9.0", "v0.9.1")));
-    assert!(!package_redirect(&target.replace(PACKAGE, "other")));
-}
+// Pin the CLI distribution. The separate headless installer is not a recorder.
+const VERSION: &str = "1.0.0";
+const PACKAGE: &str = "virage-v1.0.0-win-x64";
+const RELEASES: &str = "https://api.github.com/repos/VIrage-bench/VIrage/releases";
+const ASSET_ID: u64 = 939_977_290;
+const ARCHIVE_SIZE: u64 = 9_985_690;
+const SHA256: &str = "c1528d92e49456b59666bdcc07e840b0df37a76dd3feefb3b68e2f5c16348767";
+const MANIFEST_SHA256: &str = "400ff90ee846305cee01ca1dc3ad0c041ba74ffcfcff2a2eb17155eeb152f16e";
 const DISTURBED: &str = "Benchmark was disturbed by background load or window focus loss.";
-const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
 pub const TRACKS: &[&str] = &[
     "virage-reference",
     "atlantic",
@@ -136,6 +118,10 @@ struct Metadata {
     vodka: String,
     virage: String,
     adapter: Option<String>,
+    // VIrage 1.x has no whole-run percentiles. Persist the converted figures
+    // once, so live history polling never reads per-frame data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    measured: Option<Report>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -151,7 +137,7 @@ struct Pass {
     summary: Option<Summary>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Track {
     sha256: String,
 }
@@ -162,7 +148,7 @@ struct Outcome {
     reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Report {
     track: Option<Track>,
     summary: Option<Summary>,
@@ -225,6 +211,192 @@ fn report<T: serde::de::DeserializeOwned>(dir: &Path) -> Option<T> {
         .find_map(|path| read_json(&path.join("run.json")))
 }
 
+#[derive(Deserialize)]
+struct RecordedPass {
+    index: usize,
+    name: String,
+    part: Option<String>,
+    status: String,
+    document: String,
+    summary: RecordedStats,
+}
+
+#[derive(Deserialize)]
+struct RecordedStats {
+    frames: usize,
+    avg_fps: f64,
+    p95_ms: f64,
+    p99_ms: f64,
+}
+
+// virage/record.py copies the DLL's pass statistics into run.json. Its
+// top-level fps_mean is frames / total seconds. Pool frames (never average
+// pass percentiles) with VIrage 1.0.0's nearest-index rule for p95 and p99.
+fn record_frames(
+    root: &Path,
+    pass: &RecordedPass,
+    count: usize,
+    times: &mut Vec<f64>,
+) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Document {
+        valid: bool,
+        is_warmup_run: bool,
+        frames: usize,
+        integrity: Integrity,
+    }
+    #[derive(Deserialize)]
+    struct Integrity {
+        csv_sha256: String,
+    }
+    let parts: Vec<_> = pass.document.split('/').collect();
+    let series = root.join("virage");
+    let dir = match parts.as_slice() {
+        ["virage", "run_01.json"] if count == 1 => series,
+        ["virage", folder, "run_01.json"]
+            if count > 1
+                && folder.starts_with(&format!("pass_{:02}_", pass.index))
+                && folder
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) =>
+        {
+            series.join(folder)
+        }
+        _ => anyhow::bail!("Invalid VIrage pass document path"),
+    };
+    ensure!(crate::mods::check_dir(&dir)?, "Missing VIrage pass folder");
+    let doc: Document =
+        serde_json::from_slice(&bounded_file(&dir.join("run_01.json"), 4 * 1024 * 1024)?)?;
+    ensure!(
+        doc.valid
+            && !doc.is_warmup_run
+            && doc.frames == pass.summary.frames
+            && doc.frames > 0
+            && doc.frames <= 2_000_000 - times.len(),
+        "Invalid VIrage frame count"
+    );
+    let csv = bounded_file(&dir.join("run_01.csv"), 64 * 1024 * 1024)?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&csv)) == doc.integrity.csv_sha256,
+        "VIrage CSV digest mismatch"
+    );
+    let mut rows = std::str::from_utf8(&csv)?
+        .lines()
+        .skip_while(|line| line.starts_with('#'));
+    ensure!(
+        rows.next() == Some("frame_idx,elapsed_ms,dt_ms,inst_fps,pos_x,pos_y,pos_z,sys_pause,live"),
+        "Unexpected VIrage CSV header"
+    );
+    let start = times.len();
+    for (index, row) in rows.enumerate() {
+        let mut cells = row.split(',');
+        ensure!(
+            index < doc.frames && cells.next().and_then(|s| s.parse::<usize>().ok()) == Some(index),
+            "Invalid VIrage frame index"
+        );
+        let dt = cells
+            .nth(1)
+            .context("Missing VIrage frame time")?
+            .parse::<f64>()?;
+        ensure!(
+            dt.is_finite() && dt >= 0.0 && cells.count() == 6,
+            "Invalid VIrage frame"
+        );
+        times.push(dt);
+    }
+    ensure!(
+        times.len() - start == doc.frames,
+        "Incomplete VIrage frame data"
+    );
+    Ok(())
+}
+
+fn recorded_report(dir: &Path, track: &str, status: &str) -> Result<Report> {
+    #[derive(Deserialize)]
+    struct Recording {
+        schema: u32,
+        status: String,
+        track: Route,
+        summary: Totals,
+        passes: Vec<RecordedPass>,
+    }
+    #[derive(Deserialize)]
+    struct Route {
+        name: String,
+        sha256: String,
+    }
+    #[derive(Deserialize)]
+    struct Totals {
+        frames: usize,
+        fps_mean: f64,
+    }
+    let mut roots = directories(dir)
+        .into_iter()
+        .filter(|path| path.join("run.json").is_file());
+    let root = roots.next().context("Missing VIrage results")?;
+    ensure!(
+        roots.next().is_none() && crate::mods::check_dir(&root)?,
+        "Ambiguous VIrage results"
+    );
+    let session: Recording =
+        serde_json::from_slice(&bounded_file(&root.join("run.json"), 2 * 1024 * 1024)?)?;
+    ensure!(
+        session.schema == 3
+            && session.status == status
+            && session.track.name == track
+            && session.track.sha256.len() == 64
+            && session.track.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && session.summary.fps_mean > 0.0
+            && (1..=16).contains(&session.passes.len()),
+        "Unexpected VIrage recording"
+    );
+    let count = session.passes.len();
+    let mut passes = Vec::with_capacity(count);
+    let mut times = Vec::new();
+    for (i, pass) in session.passes.into_iter().enumerate() {
+        ensure!(
+            pass.index == i + 1
+                && (pass.status == "complete"
+                    || (status == "contaminated" && pass.status == status)),
+            "Invalid VIrage pass status"
+        );
+        record_frames(&root, &pass, count, &mut times)?;
+        let stats = pass.summary;
+        ensure!(
+            stats.avg_fps > 0.0 && stats.p95_ms >= 0.0 && stats.p99_ms >= stats.p95_ms,
+            "Invalid VIrage pass statistics"
+        );
+        passes.push(Pass {
+            name: match pass.part {
+                Some(part) => format!("{part} / {}", pass.name),
+                None => pass.name,
+            },
+            summary: Some(Summary {
+                fps_mean: stats.avg_fps,
+                frametime_p95_ms: stats.p95_ms,
+                frametime_p99_ms: stats.p99_ms,
+            }),
+        });
+    }
+    ensure!(
+        times.len() == session.summary.frames,
+        "Incomplete VIrage recording"
+    );
+    times.sort_unstable_by(f64::total_cmp);
+    let percentile = |p: f64| times[((times.len() - 1) as f64 * p).round() as usize];
+    Ok(Report {
+        track: Some(Track {
+            sha256: session.track.sha256,
+        }),
+        summary: Some(Summary {
+            fps_mean: session.summary.fps_mean,
+            frametime_p95_ms: percentile(0.95),
+            frametime_p99_ms: percentile(0.99),
+        }),
+        passes,
+    })
+}
+
 // Translation keys and driver blob names use a two-digit hex shard.
 // This only detects existing work, not coverage for any particular settings.
 fn cache_ready(root: &Path) -> bool {
@@ -261,7 +433,7 @@ pub fn overview(base: &Path, control: &Control, cache_dir: &Path) -> Overview {
         .into_iter()
         .filter_map(|path| {
             let mut meta: Metadata = read_json(&path.join("vodka.json"))?;
-            let saved = report::<Report>(&path);
+            let saved = meta.measured.take().or_else(|| report::<Report>(&path));
             if !active && meta.status == "running" {
                 meta.status = "interrupted".to_owned();
             }
@@ -329,38 +501,113 @@ pub fn delete_run(base: &Path, id: &str, control: &Control) -> Result<()> {
 }
 
 fn complete(dir: &Path) -> bool {
-    dir.join("virage.exe").is_file()
-        && dir.join("tools/virage.dll").is_file()
-        && dir.join("manifest.json").is_file()
+    // History is polled while measuring. Rehash the installation only at
+    // series start. The CLI uses the bundled helper for check-idle --stream.
+    [
+        "virage.exe",
+        "tools/virage.dll",
+        "tools/VIrage-App.exe",
+        "manifest.json",
+    ]
+    .iter()
+    .all(|file| {
+        dir.join(file)
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
+}
+
+fn bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    ensure!(
+        crate::mods::metadata(path)?.is_some_and(|m| m.is_file() && m.len() <= limit),
+        "Missing or oversized VIrage file: {}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "VIrage file exceeds size limit"
+    );
+    Ok(bytes)
+}
+
+fn verify_package(dir: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Manifest {
+        version: String,
+        files: std::collections::BTreeMap<String, String>,
+    }
+
+    ensure!(crate::mods::check_dir(dir)?, "Missing VIrage package");
+    let manifest = bounded_file(&dir.join("manifest.json"), 128 * 1024)?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&manifest)) == MANIFEST_SHA256,
+        "VIrage manifest mismatch"
+    );
+    let mut manifest: Manifest = serde_json::from_slice(&manifest)?;
+    ensure!(manifest.version == VERSION, "Unexpected VIrage version");
+    // Recheck the whole frozen CLI, including its DLL search directories and
+    // every track it can include. No unlisted code or linked directories.
+    let mut pending = vec![dir.to_owned()];
+    while let Some(folder) = pending.pop() {
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            let name = path
+                .strip_prefix(dir)?
+                .to_str()
+                .context("Invalid VIrage file name")?
+                .replace('\\', "/");
+            let info = crate::mods::metadata(&path)?.context("Missing VIrage file")?;
+            if info.is_dir() {
+                let prefix = format!("{name}/");
+                ensure!(
+                    manifest.files.keys().any(|file| file.starts_with(&prefix)),
+                    "Unexpected VIrage folder: {name}"
+                );
+                pending.push(path);
+            } else if name != "manifest.json" {
+                let expected = manifest
+                    .files
+                    .remove(&name)
+                    .context("Unexpected VIrage file")?;
+                let bytes = bounded_file(&path, 32 * 1024 * 1024)?;
+                ensure!(
+                    format!("{:x}", Sha256::digest(bytes)) == expected,
+                    "VIrage file mismatch: {name}"
+                );
+            }
+        }
+    }
+    ensure!(
+        manifest.files.is_empty() && complete(dir),
+        "Incomplete VIrage package"
+    );
+    Ok(())
 }
 
 fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
     let tools = base.join("benchmark-tools");
     let installed = tools.join(PACKAGE);
-    if complete(&installed) {
-        return Ok(Some(installed));
-    }
-    ensure!(
-        !installed.exists(),
-        "The VIrage installation is incomplete. Remove {} and try again.",
-        installed.display()
-    );
     if cancel.is_cancelled() {
         return Ok(None);
     }
+    crate::mods::check_dir(&tools)?;
+    if crate::mods::metadata(&installed)?.is_some() {
+        verify_package(&installed).with_context(|| {
+            format!(
+                "The VIrage installation could not be verified. Remove {} and try again.",
+                installed.display()
+            )
+        })?;
+        return Ok(Some(installed));
+    }
     fs::create_dir_all(&tools)?;
+    crate::github_limits::before().map_err(anyhow::Error::msg)?;
     let staging = tempfile::tempdir_in(&tools)?;
     let client = reqwest::Client::builder()
         .https_only(true)
-        .redirect(reqwest::redirect::Policy::custom(|attempt| {
-            if matches!(attempt.previous(), [original] if original.as_str() == PACKAGE_URL)
-                && package_redirect(attempt.url().as_str())
-            {
-                attempt.follow()
-            } else {
-                attempt.error("Unexpected VIrage package redirect")
-            }
-        }))
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(900))
@@ -372,17 +619,76 @@ fn install(base: &Path, cancel: &CancellationToken) -> Result<Option<PathBuf>> {
     if cancel.is_cancelled() {
         return Ok(None);
     }
-    let Some(archive) = download(client.get(PACKAGE_URL), cancel, &tools)? else {
+    let request = client
+        .get(format!("{RELEASES}/tags/v{VERSION}"))
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2026-03-10");
+    let Some(archive) = download(request, cancel, &tools)? else {
         return Ok(None);
     };
     zip::ZipArchive::new(archive)?.extract(staging.path())?;
     let unpacked = staging.path().join(PACKAGE);
-    ensure!(complete(&unpacked), "The VIrage archive is incomplete");
+    verify_package(&unpacked)?;
     if cancel.is_cancelled() {
         return Ok(None);
     }
     fs::rename(unpacked, &installed)?;
     Ok(Some(installed))
+}
+
+fn verify_release(bytes: &[u8]) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Asset {
+        id: u64,
+        name: String,
+        state: String,
+        size: u64,
+        digest: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Release {
+        tag_name: String,
+        draft: bool,
+        prerelease: bool,
+        assets: Vec<Asset>,
+    }
+    let release: Release = serde_json::from_slice(bytes)?;
+    let name = format!("{PACKAGE}.zip");
+    let mut candidates = release
+        .assets
+        .iter()
+        .filter(|a| a.name == name || a.id == ASSET_ID);
+    let asset = candidates.next().context("Missing VIrage CLI archive")?;
+    ensure!(
+        release.tag_name == format!("v{VERSION}")
+            && !release.draft
+            && !release.prerelease
+            && candidates.next().is_none()
+            && asset.id == ASSET_ID
+            && asset.name == name
+            && asset.size == ARCHIVE_SIZE
+            && asset.state == "uploaded"
+            && asset
+                .digest
+                .as_deref()
+                .and_then(|s| s.strip_prefix("sha256:"))
+                == Some(SHA256),
+        "VIrage release metadata does not match {PACKAGE}.zip"
+    );
+    Ok(())
+}
+
+fn package_redirect(url: &reqwest::Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.fragment().is_none()
+        && matches!(
+            url.host_str(),
+            Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com")
+        )
+        && url.path().starts_with("/github-production-release-asset/")
 }
 
 fn download(
@@ -393,19 +699,71 @@ fn download(
     // As in runtime installation, dropping the transfer interrupts both a
     // stalled send and a stalled body read, and discards the partial file.
     let transfer = async {
-        let mut response = request.send().await?.error_for_status()?;
+        use reqwest::{
+            StatusCode,
+            header::{ACCEPT, LOCATION},
+        };
+        let (client, request) = request.build_split();
+        let mut release = client.execute(request?).await?.error_for_status()?;
+        ensure!(
+            release.status() == StatusCode::OK,
+            "Unexpected VIrage release response"
+        );
+        let mut bytes = Vec::new();
+        while let Some(chunk) = release.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= 512 * 1024,
+                "VIrage release metadata is too large"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        verify_release(&bytes)?;
+        let mut response = client
+            .get(format!("{RELEASES}/assets/{ASSET_ID}"))
+            .header(ACCEPT, "application/octet-stream")
+            .header("X-GitHub-Api-Version", "2026-03-10")
+            .send()
+            .await?
+            .error_for_status()?;
+        // Allow one redirect, only for the binary. Do not log a signed CDN URL.
+        if response.status() == StatusCode::FOUND {
+            let url = response
+                .headers()
+                .get(LOCATION)
+                .and_then(|loc| loc.to_str().ok())
+                .and_then(|s| reqwest::Url::parse(s).ok())
+                .filter(package_redirect)
+                .context("Unexpected VIrage package redirect")?;
+            response = client
+                .get(url)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+        }
+        ensure!(
+            response.status() == StatusCode::OK
+                && response
+                    .content_length()
+                    .is_none_or(|size| size == ARCHIVE_SIZE),
+            "Unexpected VIrage package response"
+        );
         let mut archive = tempfile::tempfile_in(tools)?;
         let mut hash = Sha256::new();
         let mut bytes = 0u64;
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
             if cancel.is_cancelled() {
                 return Ok(None);
             }
             bytes += chunk.len() as u64;
-            ensure!(bytes <= DOWNLOAD_LIMIT, "The VIrage archive is too large");
+            ensure!(bytes <= ARCHIVE_SIZE, "The VIrage archive is too large");
             hash.update(&chunk);
             archive.write_all(&chunk)?;
         }
+        ensure!(bytes == ARCHIVE_SIZE, "The VIrage archive is incomplete");
         let actual = format!("{:x}", hash.finalize());
         ensure!(
             actual.eq_ignore_ascii_case(SHA256),
@@ -640,10 +998,10 @@ fn execute_run(
     if cancel.is_cancelled() {
         meta.status = "cancelled".into();
     } else if let Err(error) = &result {
-        meta.status = if saved.as_ref().is_some_and(|r| r.status == "contaminated") {
-            "contaminated"
-        } else {
-            "failed"
+        meta.status = match saved.as_ref().map(|r| r.status.as_str()) {
+            Some("contaminated") => "contaminated",
+            Some("cancelled") => "cancelled",
+            _ => "failed",
         }
         .into();
         let reason = saved.as_ref().and_then(|r| r.reason.as_deref());
@@ -670,11 +1028,21 @@ fn execute_run(
     if meta.status == "contaminated" && meta.message.is_none() {
         meta.message = Some(DISTURBED.into());
     }
+    if matches!(meta.status.as_str(), "complete" | "contaminated") {
+        match recorded_report(dir, &meta.track, &meta.status) {
+            Ok(report) => meta.measured = Some(report),
+            Err(error) if meta.status == "complete" => {
+                meta.status = "failed".into();
+                meta.message = Some(format!("Could not read VIrage results: {error:#}"));
+            }
+            Err(_) => {} // Preserve the runner's reason for a disturbed measurement.
+        }
+    }
     write_metadata(dir, meta)?;
     if meta.status == "cancelled" {
         return Ok(());
     }
-    if result.is_err() || meta.status == "failed" {
+    if result.is_err() || meta.status != "complete" {
         anyhow::bail!("{}", meta.message.as_deref().unwrap_or("VIrage run failed"));
     }
     Ok(())
@@ -700,23 +1068,16 @@ pub fn run(
         .chain(request.variants.iter().map(Some))
         .map(|variant| variant_config(config, variant, request.uncapped))
         .collect::<Result<_>>()?;
-    // Ordinary Win32 paths: a verbatim prefix would reach the game's virtual drive.
-    let core = std::path::absolute(&config.paths.larp_exe)?;
-    let game = std::path::absolute(config.paths.game_dir.join(GAME_EXE))?;
+    // The CLI changes working directory. Never resolve a relative path there.
+    config::validate_path("larpExe", &config.paths.larp_exe)?;
+    config::validate_path("gameDir", &config.paths.game_dir)?;
+    config::validate_path("cacheDir", &config.paths.cache_dir)?;
     let data = config::data_dir(&config.paths.data_dir)?;
     let title_settings = settings::read_optional(&settings::path(&data))?;
     let Some(package) = install(base, cancel)? else {
         return Ok(());
     };
-    let track = if matches!(
-        request.track.as_str(),
-        "virage-reference" | "atlantic" | "atlantic-day-night"
-    ) {
-        package.join("tracks")
-    } else {
-        package.join("tracks/zones")
-    }
-    .join(format!("{}.toml", request.track));
+    let track = track_path(&package, &request.track);
     ensure!(
         track.is_file(),
         "VIrage track is missing: {}",
@@ -724,6 +1085,7 @@ pub fn run(
     );
     let adapter = crate::hardware::detect().gpu;
     let history = base.join("benchmarks");
+    crate::mods::check_dir(&history)?;
     fs::create_dir_all(&history)?;
     let scratch = tempfile::tempdir_in(base)?;
     let batch = scratch
@@ -732,7 +1094,10 @@ pub fn run(
         .context("Invalid benchmark series directory")?
         .to_string_lossy()
         .into_owned();
-    for (variant, (config, overrides)) in variants.into_iter().enumerate() {
+    // The path is part of the warm pipeline manifest. Keep it fixed across
+    // repeats without ever sharing a folder with installed or 0.7.x mods.
+    let mods = base.join("benchmark-tools").join("virage-mods-v1");
+    for (variant, (mut config, overrides)) in variants.into_iter().enumerate() {
         if cancel.is_cancelled() {
             break;
         }
@@ -741,48 +1106,29 @@ pub fn run(
         let ini = settings::path(&isolated);
         settings::atomic_write(&ini, title_settings.as_bytes())?;
         let values = settings::load(&isolated)?;
+        config.paths.data_dir = isolated.clone();
+        config.paths.bindings = isolated.join("bindings.ini");
+        crate::bindings::create_defaults(&config.paths.bindings)?;
         let play = crate::process::benchmark_command(config.clone())?;
-        // A fixed folder: LARP_MODS_DIR is part of the pipeline warm manifest's
-        // identity, so a new path for every run would make the core rebuild
-        // every pipeline at startup instead of reusing the previous run's list.
-        let mods = base.join("benchmark-mods");
         let mut warmed = false;
         for repeat in u8::from(!request.warmup)..=request.repeats {
             if cancel.is_cancelled() {
                 break;
             }
-            fs::create_dir_all(&mods)?;
-            clear_leftover_mod(&mods)?;
             let dir = tempfile::Builder::new()
                 .prefix("run-")
                 .tempdir_in(&history)?
                 .keep();
-            let mut runner = Command::new(package.join("virage.exe"));
+            clear_leftover_mods(&mods, &dir.join("interrupted-mods"))?;
+            fs::create_dir_all(&mods)?;
+            let title = ini.parent().context("Missing settings directory")?;
+            let mut runner = cli(&package, &config, &track, title, &dir, &mods, &play);
             let snapshot = settings_for_run(&mut runner, &play, &config, &values, &overrides);
             isolate_mods(&mut runner, &mods);
             runner
-                .current_dir(&package)
                 .stdin(Stdio::null())
                 .stdout(File::create(dir.join("runner.log"))?)
-                .stderr(File::create(dir.join("runner-errors.log"))?)
-                .env_remove("BENCHMARK_BOOT_FALLBACK")
-                .env_remove("VIRAGE_SCOUT")
-                .arg("--track")
-                .arg(&track)
-                .arg("--executable")
-                .arg(&core)
-                .arg("--game")
-                .arg(&game)
-                .arg("--title-settings")
-                .arg(ini.parent().context("Missing settings directory")?)
-                .arg("--runs")
-                .arg(&dir)
-                .arg("--cache")
-                .arg(&config.paths.cache_dir)
-                .arg("--mods-dir")
-                .arg(&mods)
-                .args(["--env-prefix", "LARP_", "--startup-timeout", "900"])
-                .args(port_args(&play));
+                .stderr(File::create(dir.join("runner-errors.log"))?);
             let mut meta = Metadata {
                 batch: batch.clone(),
                 variant,
@@ -798,8 +1144,15 @@ pub fn run(
                 vodka: crate::updater::CURRENT_VERSION.to_owned(),
                 virage: VERSION.to_owned(),
                 adapter: adapter.clone(),
+                measured: None,
             };
-            execute_run(runner, cancel, &dir, &mut meta)?;
+            let result = execute_run(runner, cancel, &dir, &mut meta);
+            let cleanup = clear_leftover_mods(&mods, &dir.join("leftover-mods"));
+            result?;
+            cleanup?;
+            if meta.status == "cancelled" {
+                return Ok(());
+            }
             if meta.warmup {
                 warmed = meta.status == "complete";
             }
@@ -813,25 +1166,101 @@ pub fn run(_: &Path, _: &Config, _: &Request, _: &CancellationToken) -> Result<(
     anyhow::bail!("VIrage requires Windows");
 }
 
+fn track_path(package: &Path, name: &str) -> PathBuf {
+    let folder = match name {
+        "virage-reference" | "atlantic" | "atlantic-day-night" => "tracks",
+        _ => "tracks/zones",
+    };
+    package.join(folder).join(format!("{name}.toml"))
+}
+
+fn cli(
+    package: &Path,
+    config: &Config,
+    track: &Path,
+    title: &Path,
+    dir: &Path,
+    mods: &Path,
+    play: &Command,
+) -> Command {
+    // record.py creates a fresh data tree under --runs and sets LARP_DATA_DIR
+    // via --env-prefix. Only the private title settings directory is copied.
+    let mut runner = Command::new(package.join("virage.exe"));
+    runner
+        .current_dir(package)
+        .arg("--track")
+        .arg(track)
+        .arg("--executable")
+        .arg(&config.paths.larp_exe)
+        .arg("--game")
+        .arg(config.paths.game_dir.join(GAME_EXE))
+        .arg("--title-settings")
+        .arg(title)
+        .arg("--runs")
+        .arg(dir)
+        .arg("--cache")
+        .arg(&config.paths.cache_dir)
+        .arg("--tools")
+        .arg(package.join("tools"))
+        .arg("--mods-dir")
+        .arg(mods)
+        .args([
+            "--no-inject",
+            "--env-prefix",
+            "LARP_",
+            "--startup-timeout",
+            "900",
+        ])
+        .args(port_args(play));
+    runner
+}
+
 // Load VIrage's DLL without inheriting the player's executable-side mods.
 fn isolate_mods(runner: &mut Command, mods: &Path) {
     runner
+        .env_remove("BENCHMARK_BOOT_FALLBACK")
+        .env_remove("VIRAGE_SCOUT")
+        .env_remove("LARP_LOAD_DLLS")
         .env("LARP_MODS_DIR", mods)
         .env("LARP_MODS_DIR_ONLY", "1")
         .env_remove("LARP_NO_MODS");
 }
 
-/// VIrage refuses a mods folder that still holds its DLL. The core can keep
-/// it open for a moment after the previous run's game exits, so wait for it.
-fn clear_leftover_mod(mods: &Path) -> Result<()> {
-    let dll = mods.join("virage.dll");
+/// Closing the job on Stop can interrupt record.py's finally block. Preserve
+/// leftovers as a unit outside the search path. Never load unexpected files,
+/// follow links or recursively delete a pre-existing directory.
+fn clear_leftover_mods(mods: &Path, backup: &Path) -> Result<()> {
+    if !crate::mods::check_dir(mods)? {
+        return Ok(());
+    }
+    let mut empty = true;
+    for item in fs::read_dir(mods)? {
+        let file = item?;
+        let info = crate::mods::metadata(&file.path())?.context("Missing VIrage mod file")?;
+        ensure!(
+            match file.file_name().to_str() {
+                Some("virage.dll") => info.is_file(),
+                Some("virage-track" | "VIrage") => info.is_dir(),
+                _ => false,
+            },
+            "Unexpected file in the private VIrage mods folder: {}",
+            file.path().display()
+        );
+        empty = false;
+    }
+    if empty {
+        return Ok(());
+    }
+    ensure!(
+        crate::mods::metadata(backup)?.is_none(),
+        "VIrage recovery folder already exists"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        match fs::remove_file(&dll) {
+        match fs::rename(mods, backup) {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) if std::time::Instant::now() >= deadline => {
-                anyhow::bail!("Cannot remove {}: {e}", dll.display())
+                anyhow::bail!("Cannot move {}: {e}", mods.display())
             }
             Err(_) => std::thread::sleep(std::time::Duration::from_millis(500)),
         }
@@ -843,19 +1272,204 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cli_release_requires_exact_stable_asset_and_one_github_delivery() {
+        let release = serde_json::json!({
+            "tag_name": "v1.0.0", "draft": false, "prerelease": false,
+            "assets": [{
+                "name": "virage-v1.0.0-win-x64.zip", "id": 939977290, "size": 9985690,
+                "state": "uploaded", "digest": format!("sha256:{SHA256}"),
+            }]
+        });
+        let valid = |r: &serde_json::Value| verify_release(&serde_json::to_vec(r).unwrap()).is_ok();
+        assert!(valid(&release));
+        for (path, bad) in [
+            ("/tag_name", "v1.0.1".into()),
+            ("/draft", true.into()),
+            ("/prerelease", true.into()),
+            ("/assets/0/id", 939977297.into()),
+            (
+                "/assets/0/name",
+                "virage-v1.0.0-headless-win-x64.zip".into(),
+            ),
+            ("/assets/0/state", "new".into()),
+            ("/assets/0/size", 9985689.into()),
+            (
+                "/assets/0/digest",
+                format!("sha256:{}", "0".repeat(64)).into(),
+            ),
+        ] {
+            let mut other = release.clone();
+            *other.pointer_mut(path).unwrap() = bad;
+            assert!(!valid(&other), "{path}");
+        }
+        let mut duplicate = release.clone();
+        duplicate["assets"]
+            .as_array_mut()
+            .unwrap()
+            .push(release["assets"][0].clone());
+        assert!(!valid(&duplicate));
+        let ok = "https://release-assets.githubusercontent.com/github-production-release-asset/123/id?sig=abc";
+        assert!(package_redirect(&ok.parse().unwrap()));
+        for url in [
+            ok.replace("https:", "http:"),
+            ok.replace(".com/", ".com.invalid/"),
+            ok.replace(".com/", ".com:444/"),
+            ok.replace("https://", "https://user@"),
+            ok.replace("release-asset", "other"),
+            format!("{ok}#fragment"),
+        ] {
+            assert!(!package_redirect(&url.parse().unwrap()), "{url}");
+        }
+    }
+
+    #[test]
     fn runner_loads_only_the_benchmark_mods() {
         let mut runner = Command::new("virage.exe");
         runner
             .env("LARP_NO_MODS", "1")
+            .env("LARP_LOAD_DLLS", "player.dll")
             .env("LARP_MODS_DIR", "player");
         isolate_mods(&mut runner, Path::new("benchmark-mods"));
         assert_eq!(env_value(&runner, "LARP_MODS_DIR"), Some("benchmark-mods"));
         assert_eq!(env_value(&runner, "LARP_MODS_DIR_ONLY"), Some("1"));
+        assert_eq!(env_value(&runner, "LARP_LOAD_DLLS"), None);
         assert!(
             runner
                 .get_envs()
                 .any(|(key, value)| key == "LARP_NO_MODS" && value.is_none())
         );
+    }
+
+    #[test]
+    fn interrupted_track_and_logs_are_retained_outside_the_private_search_path() {
+        let base = tempfile::tempdir().unwrap();
+        let mods = base.path().join("private");
+        let backup = base.path().join("interrupted-mods");
+        fs::create_dir_all(mods.join("virage-track")).unwrap();
+        fs::create_dir(mods.join("VIrage")).unwrap();
+        fs::write(mods.join("virage.dll"), "dll").unwrap();
+        fs::write(mods.join("other.dll"), "unowned").unwrap();
+        assert!(clear_leftover_mods(&mods, &backup).is_err());
+        assert!(!backup.exists());
+        fs::remove_file(mods.join("other.dll")).unwrap();
+        clear_leftover_mods(&mods, &backup).unwrap();
+        assert!(backup.join("virage-track").is_dir() && backup.join("VIrage").is_dir());
+        assert_eq!(fs::read(backup.join("virage.dll")).unwrap(), b"dll");
+        assert!(!mods.exists());
+    }
+
+    fn write_pass(
+        root: &Path,
+        folder: &str,
+        index: usize,
+        frames: usize,
+        ms: u32,
+    ) -> serde_json::Value {
+        let path = root.join(folder);
+        fs::create_dir_all(&path).unwrap();
+        let mut csv = String::from(
+            "# schema: 1\nframe_idx,elapsed_ms,dt_ms,inst_fps,pos_x,pos_y,pos_z,sys_pause,live\n",
+        );
+        for i in 0..frames {
+            csv.push_str(&format!("{i},0.000,{ms}.0000,0.00,0,0,0,0,1\n"));
+        }
+        fs::write(path.join("run_01.csv"), &csv).unwrap();
+        let doc = serde_json::json!({
+            "valid": true, "is_warmup_run": false, "frames": frames,
+            "integrity": {"csv_sha256": format!("{:x}", Sha256::digest(csv.as_bytes()))}
+        });
+        fs::write(path.join("run_01.json"), doc.to_string()).unwrap();
+        serde_json::json!({
+            "index": index, "name": "day-night", "part": format!("zone-{index}"),
+            "status": "complete", "document": format!("{folder}/run_01.json"),
+            "summary": {"frames": frames, "avg_fps": 1000 / ms, "p95_ms": ms, "p99_ms": ms}
+        })
+    }
+
+    #[test]
+    fn schema_three_pools_frames_once_and_retains_legacy_history() {
+        let base = tempfile::tempdir().unwrap();
+        let history = base.path().join("benchmarks");
+        let dir = history.join("current");
+        let root = dir.join("session");
+        let mut recording = serde_json::json!({
+            "schema": 3, "status": "complete",
+            "track": {"name": "fast-drive", "sha256": "5".repeat(64)},
+            "summary": {"frames": 21, "fps_mean": 70.0, "fps_mean_of_passes": 55.0},
+            "passes": [
+                write_pass(&root, "virage/pass_01_zone-1", 1, 20, 10),
+                write_pass(&root, "virage/pass_02_zone-2", 2, 1, 100)
+            ]
+        });
+        let save = |v: &serde_json::Value| fs::write(root.join("run.json"), v.to_string()).unwrap();
+        save(&recording);
+        let read = || recorded_report(&dir, "fast-drive", "complete");
+        let report = read().unwrap();
+        let summary = report.summary.as_ref().unwrap();
+        assert_eq!(summary.fps_mean, 70.0);
+        assert_eq!(summary.frametime_p95_ms, 10.0);
+        assert_eq!(summary.frametime_p99_ms, 100.0);
+        assert_eq!(report.passes[1].name, "zone-2 / day-night");
+        assert!(recorded_report(&dir, "atlantic", "complete").is_err());
+        for (path, bad) in [
+            ("/passes/0/document", "virage/../run_01.json".into()),
+            ("/passes/0/status", "failed".into()),
+            ("/passes/0/index", 2.into()),
+            ("/passes/0/summary/frames", 19.into()),
+            ("/summary/frames", 20.into()),
+        ] {
+            let mut invalid = recording.clone();
+            *invalid.pointer_mut(path).unwrap() = bad;
+            save(&invalid);
+            assert!(read().is_err(), "{path}");
+        }
+        save(&recording);
+        fs::write(root.join("virage/pass_01_zone-1/run_01.csv"), "corrupt").unwrap();
+        assert!(read().is_err());
+
+        // The saved conversion survives restart without rereading large CSVs.
+        let mut meta: Metadata = serde_json::from_value(serde_json::json!({
+            "batch": "series", "variant": 0, "repeat": 1, "warmup": false,
+            "warmed": false, "started": 1, "track": "fast-drive", "status": "complete",
+            "settings": {}, "vodka": "test", "virage": VERSION
+        }))
+        .unwrap();
+        meta.measured = Some(report);
+        write_metadata(&dir, &meta).unwrap();
+        let old = history.join("old");
+        fs::create_dir_all(old.join("session")).unwrap();
+        meta.measured = None;
+        meta.virage = "0.7.3.post1".into();
+        write_metadata(&old, &meta).unwrap();
+        fs::write(
+            old.join("session/run.json"),
+            serde_json::json!({
+                "track": {"sha256": "old-hash"},
+                "summary": {"fps_mean": 60, "frametime_p95_ms": 18, "frametime_p99_ms": 21}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let runs = overview(base.path(), &Control::default(), base.path()).runs;
+        assert_eq!(runs.len(), 2);
+        let fps = |id: &str| {
+            runs.iter()
+                .find(|r| r.id == id)
+                .unwrap()
+                .summary
+                .as_ref()
+                .unwrap()
+                .fps_mean
+        };
+        assert_eq!(fps("old"), 60.0);
+        assert_eq!(fps("current"), 70.0);
+
+        recording["passes"] = serde_json::json!([write_pass(&root, "virage", 1, 21, 10)]);
+        recording["summary"]["fps_mean"] = 100.into();
+        recording["track"]["name"] = "atlantic".into();
+        save(&recording);
+        let single = recorded_report(&dir, "atlantic", "complete").unwrap();
+        assert_eq!(single.summary.unwrap().frametime_p99_ms, 10.0);
     }
 
     #[test]
@@ -914,6 +1528,7 @@ mod tests {
                     vodka: "test".into(),
                     virage: VERSION.into(),
                     adapter: None,
+                    measured: None,
                 };
                 let mut runner = Command::new("cmd.exe");
                 runner.args(["/C", "exit", "1"]);
@@ -986,6 +1601,7 @@ mod tests {
                     vodka: "test".into(),
                     virage: VERSION.into(),
                     adapter: None,
+                    measured: None,
                 };
                 execute_run(runner, &control.reset(), &dir, &mut meta)?;
             }
@@ -1040,21 +1656,49 @@ mod tests {
     }
 
     #[test]
-    fn installed_package_skips_download() {
+    fn unverified_cached_executables_are_never_launched_or_replaced() {
         let base = tempfile::tempdir().unwrap();
         let package = base.path().join("benchmark-tools").join(PACKAGE);
         fs::create_dir_all(package.join("tools")).unwrap();
-        for file in ["virage.exe", "tools/virage.dll", "manifest.json"] {
-            fs::write(package.join(file), []).unwrap();
+        for file in [
+            "virage.exe",
+            "tools/virage.dll",
+            "tools/VIrage-App.exe",
+            "manifest.json",
+        ] {
+            fs::write(package.join(file), "fake").unwrap();
         }
         let control = Control::default();
-        control.active.store(true, Ordering::Release);
-        let status = overview(base.path(), &control, base.path());
-        assert!(status.virage_installed && !status.downloading);
+        let error = install(base.path(), &control.reset()).unwrap_err();
+        assert!(format!("{error:#}").contains("manifest mismatch"));
+        assert_eq!(fs::read(package.join("virage.exe")).unwrap(), b"fake");
+    }
+
+    #[test]
+    #[ignore = "Provide the official CLI ZIP via VODKA_TEST_VIRAGE_ZIP. No subprocesses or downloads."]
+    fn verified_cli_package_and_all_tracks_can_be_reused_offline() {
+        let bytes = fs::read(std::env::var_os("VODKA_TEST_VIRAGE_ZIP").unwrap()).unwrap();
+        assert_eq!(bytes.len() as u64, ARCHIVE_SIZE);
+        assert_eq!(format!("{:x}", Sha256::digest(&bytes)), SHA256);
+        let base = tempfile::tempdir().unwrap();
+        let tools = base.path().join("benchmark-tools");
+        fs::create_dir(&tools).unwrap();
+        zip::ZipArchive::new(std::io::Cursor::new(bytes))
+            .unwrap()
+            .extract(&tools)
+            .unwrap();
+        let package = tools.join(PACKAGE);
+        verify_package(&package).unwrap();
+        for name in TRACKS {
+            assert!(track_path(&package, name).is_file(), "{name}");
+        }
+        let control = Control::default();
         assert_eq!(
-            install(base.path(), &control.reset()).unwrap(),
-            Some(package)
+            install(base.path(), &control.reset()).unwrap().as_ref(),
+            Some(&package)
         );
+        fs::write(package.join("tools/virage.dll"), "modified").unwrap();
+        assert!(install(base.path(), &control.reset()).is_err());
     }
 
     #[test]
@@ -1119,6 +1763,7 @@ mod tests {
             vodka: "test".into(),
             virage: VERSION.into(),
             adapter: None,
+            measured: None,
         };
         let mut runner = Command::new("cmd.exe");
         runner.args(["/C", "exit", "1"]);
@@ -1181,6 +1826,42 @@ mod tests {
             "-skipToIIS",
         ]);
         assert_eq!(port_args(&play), ["--arg=--console", "--arg=series-x"]);
+        let mut config = Config::default();
+        config.paths.larp_exe = "app/vodka.exe".into();
+        config.paths.game_dir = "game".into();
+        config.paths.cache_dir = "cache".into();
+        config.paths.data_dir = "player".into();
+        let package = Path::new("package");
+        let track = track_path(package, "fast-drive");
+        let command = cli(
+            package,
+            &config,
+            &track,
+            Path::new("private/7952987A"),
+            Path::new("results"),
+            Path::new("mods"),
+            &play,
+        );
+        assert_eq!(
+            command.get_program(),
+            package.join("virage.exe").as_os_str()
+        );
+        let args: Vec<_> = command.get_args().map(|s| s.to_str().unwrap()).collect();
+        assert!(args.contains(&"--no-inject"));
+        for pair in [
+            ["--env-prefix", "LARP_"],
+            ["--mods-dir", "mods"],
+            ["--title-settings", "private/7952987A"],
+            ["--runs", "results"],
+            ["--arg=--console", "--arg=series-x"],
+        ] {
+            assert!(args.windows(2).any(|v| v == pair));
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.contains("player") || arg.contains("skipToIIS"))
+        );
     }
 
     #[test]

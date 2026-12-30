@@ -41,7 +41,8 @@ fn private_renderer_environment_is_rejected_before_device_or_pipeline_setup() {
 
 fn allowed(name: &str) -> bool {
     let key = name.to_ascii_uppercase();
-    !key.starts_with("VODKA_TEST_")
+    !(cfg!(feature = "local-performance") && key == "LARP_LOCAL_PERFORMANCE")
+        && !key.starts_with("VODKA_TEST_")
         && !crate::joint::overrides(&key)
         && !key.starts_with("LARP_THIN_")
         && !key.starts_with("LARP_CAPTURE")
@@ -83,11 +84,53 @@ fn bundled_replacements() -> bool {
 
 /// Called once after the supported image and effective settings have been
 /// checked. Preparation and inspection do not call this entry point.
-pub fn request(clean: bool, native: bool) {
-    let valid = clean && !cfg!(feature = "diagnostics") && !larp_tracy::ON
-        && std::env::vars_os().all(|(k, _)| allowed(&k.to_string_lossy()));
-    let native = valid && native && bundled_replacements();
-    let _ = REQUEST.set(Launch { clean: valid, native });
+/// `misses` says what keeps the settings from the native profile. The reasons
+/// are only logged: they never widen what [`arm`] accepts.
+pub fn request(clean: bool, mut misses: Vec<String>) {
+    let native = misses.is_empty();
+    let build = !cfg!(feature = "diagnostics") && !larp_tracy::ON;
+    #[cfg(feature = "local-performance")]
+    let combined = crate::local_performance::combined::requested();
+    #[cfg(feature = "local-performance")]
+    let profiling = combined && native && crate::local_performance::combined::profiling_request();
+    let mut held: Vec<String> = std::env::vars_os()
+        .filter(|(k, _)| {
+            #[cfg(feature = "local-performance")]
+            if (combined && crate::local_performance::combined::member(&k.to_string_lossy()))
+                || (profiling && k.to_string_lossy().eq_ignore_ascii_case("LARP_CARD_TIMES"))
+            {
+                return false;
+            }
+            let _ = k;
+            true
+        })
+        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .filter(|k| !allowed(k)).collect();
+    held.sort();
+    let valid = clean && build && held.is_empty();
+    let bundled = bundled_replacements();
+    if !clean {
+        misses.push("no mods (some are loaded)".into());
+    }
+    if !build {
+        misses.push("a build without diagnostics".into());
+    }
+    // Names only. A value can hold a personal path.
+    misses.extend(held.into_iter().map(|k| format!("{k} not set")));
+    if !bundled {
+        misses.push("the shader-replace folder of this build".into());
+    }
+    if !misses.is_empty() {
+        tracing::info!("graphics: native fast mode off, needs {}", misses.join(", "));
+    }
+    // Private comparisons can measure CPU choices independently. In the
+    // public build this is only a request until the exact GPU plan loads.
+    #[cfg(feature = "local-performance")]
+    crate::local_performance::combined::publish(
+        combined && valid && (!cfg!(feature = "windows-performance") || (native && bundled)),
+        profiling && bundled,
+    );
+    let _ = REQUEST.set(Launch { clean: valid, native: valid && native && bundled });
 }
 
 fn select(
@@ -107,16 +150,45 @@ pub(crate) fn arm(vendor: u32, device: u32, driver: Option<u64>, wave32: bool, n
         && crate::cardmem::effective_budget(u64::MAX) == u64::MAX
         && !crate::rrraw::configured() && !crate::rrraw::armed()
         && !cfg!(feature = "diagnostics") && !larp_tracy::ON;
-    let device_ok = vendor == 0x10de && wave32
+    let device_ok = crate::vendor::Vendor::from(vendor) == crate::vendor::Vendor::Nvidia && wave32
         && crate::vendor::supports_band_trial() && larp_shader::emit::supports_mesh_timing();
     let profile = SELECTED.get_or_init(|| {
         select(launch, native_windows, basic, device_ok, || {
             crate::pipeline::host::variant_replay::plan::load_release(device, driver)
         })
     });
+    #[cfg(feature = "windows-performance")]
+    crate::local_performance::combined::select_device(profile.rendering);
+    #[cfg(feature = "local-performance")]
+    if crate::local_performance::combined::approved() {
+        tracing::info!(rendering = profile.rendering, "graphics: native GPU plan with experimental CPU and streaming paths");
+        if crate::local_performance::combined::observing_waits() {
+            tracing::info!(rendering = profile.rendering, "graphics: unscored scripted frame waits");
+        }
+        if crate::local_performance::combined::profiling() {
+            tracing::info!(rendering = profile.rendering, "graphics: unscored scripted GPU timestamps");
+        }
+    }
     if profile.reuse {
         tracing::info!(rendering = profile.rendering, "graphics: verified command and read reuse");
     }
+    if refused_by_card(launch, *profile) {
+        tracing::info!(
+            device = format_args!("{device:04x}"), driver = driver.map(driver_name),
+            "graphics: native fast mode off, not checked on this graphics card and driver"
+        );
+    }
+}
+
+/// The launch asked for the native plan and only the adapter turned it down.
+fn refused_by_card(launch: Option<Launch>, profile: Features) -> bool {
+    launch.is_some_and(|l| l.clean && l.native) && profile.reuse && !profile.rendering
+}
+
+/// NVIDIA's public number: the last five digits of the Windows version.
+fn driver_name(version: u64) -> String {
+    let n = (version >> 16 & 0xffff) % 10 * 10_000 + (version & 0xffff);
+    format!("{}.{:02}", n / 100, n % 100)
 }
 
 // During selection the plan loader can check active(). Use get(), never
@@ -165,6 +237,35 @@ mod tests {
         assert!(!recording(Some(native), false, false, || unreachable!()));
         assert!(!recording(Some(native), false, true, || false));
         assert!(recording(Some(native), false, true, || true));
+    }
+
+    #[test]
+    fn only_a_refused_card_is_reported_as_one() {
+        let native = Launch { clean: true, native: true };
+        let cpu = Features { reuse: true, rendering: false };
+        assert!(refused_by_card(Some(native), cpu));
+        assert!(!refused_by_card(Some(native), Features { rendering: true, ..cpu }));
+        assert!(!refused_by_card(Some(native), Features::default()));
+        for launch in [None, Some(Launch::default()), Some(Launch { native: false, ..native })] {
+            assert!(!refused_by_card(launch, cpu));
+        }
+        assert_eq!(driver_name(0x0020_0000_0010_0863), "621.47");
+        assert_eq!(driver_name(0x0020_0000_000f_1a04), "566.60");
+    }
+
+    #[cfg(feature = "local-performance")]
+    #[test]
+    fn a_partial_comparison_cannot_inherit_either_automatic_path() {
+        for key in ["LARP_LOCAL_PERFORMANCE", "larp_local_performance"] {
+            assert!(!allowed(key));
+            for native in [false, true] {
+                let clean = allowed(key);
+                let launch = Launch { clean, native: clean && native };
+                assert_eq!(select(Some(launch), true, true, true, || unreachable!()), Features::default());
+            }
+        }
+        assert!(allowed("LARP_LOCAL_PERFORMANCE_EXTRA"));
+        assert!(allowed("LARP_NO_MODS"));
     }
 
     #[test]

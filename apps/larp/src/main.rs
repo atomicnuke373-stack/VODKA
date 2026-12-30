@@ -301,7 +301,7 @@ enum Console {
 fn main() -> Result<()> {
     #[cfg(windows)]
     tune_allocator();
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     anyhow::ensure!(
         larp_gpu::continuation::valid_environment(),
         "The release build cannot use private VODKA_TEST_ options. Clear them before starting VODKA."
@@ -316,6 +316,8 @@ fn main() -> Result<()> {
         .then(larp_hle::modules::xmem::reserve_low4g_cushion);
     larp_gpu::overlay::set_version(env!("CARGO_PKG_VERSION"));
     larp_core::logging::init();
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::trial_counts::configure();
     struct LogFlushGuard;
     impl Drop for LogFlushGuard {
         fn drop(&mut self) {

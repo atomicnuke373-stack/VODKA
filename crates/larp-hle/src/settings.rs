@@ -67,6 +67,51 @@ struct Opt {
     /// The environment's value, when a variable fixes the option: its text
     /// and the number.
     env: Option<(String, f64)>,
+    #[cfg(all(windows, feature = "local-performance"))]
+    local_native: bool,
+}
+
+/// One startup decision shared by gameplay, Balanced preparation and evidence.
+/// Only the local launcher sets this for an explicit Series X output size.
+#[cfg(all(windows, feature = "local-performance"))]
+#[derive(Clone, Copy)]
+pub struct LocalNative(bool);
+
+#[cfg(all(windows, feature = "local-performance"))]
+impl LocalNative {
+    pub fn resolve(console: crate::console::Console, env: impl Fn(&str) -> Option<String>) -> Self {
+        Self(console == crate::console::Console::SeriesX
+            && env("LARP_LOCAL_NATIVE").as_deref() == Some("1")
+            && env("LARP_LOCAL_PERFORMANCE").as_deref() == Some("1")
+            && env("LARP_NO_MODS").as_deref() == Some("1")
+            && env("LARP_RESOLUTION").as_deref() == Some("3440x1440")
+            && env("LARP_RT").as_deref() == Some("hardware"))
+    }
+
+    pub fn choice(self, def: &Setting) -> Option<(&'static str, f64)> {
+        if !self.0 {
+            return None;
+        }
+        let text = match def.key {
+            "scaling_mode" => "1/1",
+            "upscaler_mode" => "native",
+            // RR and its unfiltered input are DLSS-only. Full reflections
+            // and the title's reflection and shadow quality remain independent.
+            "upscaler" | "frame_generation" | "neural_rendering" | "frame_warp"
+                | "ray_reconstruction" | "raw_reflections" => "off",
+            _ => return None,
+        };
+        def.choices.iter().find(|c| c.text == text).map(|c| (text, c.value))
+    }
+
+    fn pin(self, opts: &mut [Opt]) {
+        for opt in opts {
+            if let Some((text, value)) = self.choice(opt.def) {
+                opt.env = Some((text.to_owned(), value));
+                opt.local_native = true;
+            }
+        }
+    }
 }
 
 fn definitions() -> impl Iterator<Item = &'static Setting> {
@@ -103,6 +148,15 @@ fn queue_taa_for_switch(opts: &mut [Opt]) -> bool {
 }
 
 impl Opt {
+    fn fixed_by(&self) -> Option<&'static str> {
+        self.env.as_ref()?;
+        #[cfg(all(windows, feature = "local-performance"))]
+        if self.local_native {
+            return Some("LARP_LOCAL_NATIVE");
+        }
+        self.def.env
+    }
+
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
         self.env
@@ -814,10 +868,11 @@ pub fn load(path: PathBuf) {
 
 // Match the effective values at launch. This only chooses an implementation,
 // never edits the file or the live settings manager.
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 const PROFILE: &[(&str, &str)] = &[
     ("upscaler", "off"), ("frame_generation", "off"), ("neural_rendering", "off"),
-    ("frame_warp", "off"), ("ray_reconstruction", "off"), ("scaling_mode", "1/1"),
+    ("frame_warp", "off"), ("ray_reconstruction", "off"), ("raw_reflections", "off"),
+    ("scaling_mode", "1/1"),
     ("async_compute_enabled", "on"), ("reflex", "boost"), ("hdr", "on"),
     ("directional_shadow_quality", "high"), ("local_shadow_quality", "high"),
     ("rt_dynamic_shadows", "on"), ("rt_lod_light_shadows", "on"),
@@ -825,27 +880,103 @@ const PROFILE: &[(&str, &str)] = &[
     ("full_reflections", "on"), ("draw_scale", "80%"),
 ];
 
-#[cfg(feature = "continuation")]
-fn native_profile(choices: &std::collections::BTreeMap<&str, String>) -> bool {
-    PROFILE.iter().all(|&(k, value)| choices.get(k).is_some_and(|v| v == value))
+// The layer's own features that `ours` leaves off until they are asked for.
+// Without a choice they run exactly as with a written `off`. Every other
+// profile key has a default that differs, or that the title decides.
+#[cfg(feature = "native-profile")]
+const OFF_UNLESS_ASKED: &[&str] = &[
+    "frame_generation", "neural_rendering", "frame_warp", "raw_reflections",
+];
+
+/// The profile settings that differ, as `key=needed (now value)`.
+#[cfg(feature = "native-profile")]
+fn profile_misses(choices: &std::collections::BTreeMap<&str, String>) -> Vec<String> {
+    PROFILE.iter().filter_map(|&(key, needed)| {
+        let now = match choices.get(key) {
+            Some(value) if value == needed => return None,
+            None if OFF_UNLESS_ASKED.contains(&key) => return None,
+            now => now.map_or("default", String::as_str),
+        };
+        Some(format!("{key}={needed} (now {now})"))
+    }).collect()
 }
 
-#[cfg(feature = "continuation")]
-pub fn native_rendering() -> bool {
-    vram_choices().is_some_and(|choices| native_profile(&choices))
+/// What keeps the running settings from the native profile. Empty: nothing.
+#[cfg(feature = "native-profile")]
+pub fn native_misses() -> Vec<String> {
+    vram_choices().map_or_else(|| vec!["readable settings".to_owned()], |choices| profile_misses(&choices))
 }
 
-#[cfg(all(test, feature = "continuation"))]
+#[cfg(all(test, feature = "native-profile"))]
 #[test]
 fn native_profile_requires_each_effective_setting() {
     let choices = PROFILE.iter().map(|&(key, value)| (key, value.to_owned())).collect();
-    assert!(native_profile(&choices));
-    for &(name, _) in PROFILE {
+    assert!(profile_misses(&choices).is_empty());
+    for &(name, needed) in PROFILE {
         let mut changed = choices.clone();
         changed.remove(name);
-        assert!(!native_profile(&changed));
+        let unset = profile_misses(&changed);
+        if OFF_UNLESS_ASKED.contains(&name) {
+            assert_eq!(needed, "off", "{name}");
+            assert!(unset.is_empty(), "{name}");
+        } else {
+            assert_eq!(unset, [format!("{name}={needed} (now default)")]);
+        }
         changed.insert(name, "unknown".into());
-        assert!(!native_profile(&changed));
+        assert_eq!(profile_misses(&changed), [format!("{name}={needed} (now unknown)")]);
+    }
+}
+
+#[cfg(all(test, windows, feature = "local-performance"))]
+#[test]
+fn local_native_requires_every_launch_guard_and_only_pins_the_eight_display_choices() {
+    use crate::console::Console;
+    use std::collections::BTreeMap;
+    let launch = BTreeMap::from([
+        ("LARP_LOCAL_NATIVE", "1"), ("LARP_LOCAL_PERFORMANCE", "1"), ("LARP_NO_MODS", "1"),
+        ("LARP_RESOLUTION", "3440x1440"), ("LARP_RT", "hardware"),
+    ]);
+    let resolve = |console, skip: &str| LocalNative::resolve(console, |key| {
+        launch.get(key).filter(|_| key != skip).map(|s| s.to_string())
+    });
+    for key in launch.keys() {
+        assert!(!resolve(Console::SeriesX, key).0);
+    }
+    assert!(!resolve(Console::SeriesS, "").0);
+    let native = resolve(Console::SeriesX, "");
+    let chosen: BTreeMap<_, _> = definitions().filter_map(|s| {
+        native.choice(s).map(|(text, _)| (s.key, text))
+    }).collect();
+    assert_eq!(chosen, BTreeMap::from([
+        ("scaling_mode", "1/1"), ("upscaler", "off"), ("upscaler_mode", "native"),
+        ("frame_generation", "off"), ("neural_rendering", "off"), ("frame_warp", "off"),
+        ("ray_reconstruction", "off"), ("raw_reflections", "off"),
+    ]));
+    let mut profile = PROFILE.iter().map(|&(k, v)| (k, v.to_owned())).collect::<BTreeMap<_, _>>();
+    for (key, value) in chosen {
+        profile.insert(key, value.to_owned());
+    }
+    assert!(profile_misses(&profile).is_empty());
+}
+
+// The exemption holds only while an unset choice really leaves these off.
+#[cfg(all(test, feature = "native-profile"))]
+#[test]
+fn settings_the_native_profile_may_leave_unset_stay_off() {
+    let set = |key: &str, value| ours(definitions().find(|def| def.key == key).unwrap(), value);
+    let asked = |key: &str| match key {
+        "frame_generation" => larp_gpu::dlssfg::asked() != 0,
+        "neural_rendering" => larp_gpu::dlss::nr::asked(),
+        "frame_warp" => larp_gpu::framewarp::active(),
+        "raw_reflections" => larp_gpu::rrraw::configured(),
+        _ => panic!("{key} has no check"),
+    };
+    for key in OFF_UNLESS_ASKED {
+        assert!(PROFILE.contains(&(key, "off")), "{key}");
+        set(key, Some(1.0));
+        assert!(asked(key), "{key}");
+        set(key, None);
+        assert!(!asked(key), "{key}");
     }
 }
 
@@ -871,8 +1002,12 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             queued: None,
             title: None,
             env: env(def),
+            #[cfg(all(windows, feature = "local-performance"))]
+            local_native: false,
         })
         .collect();
+    #[cfg(all(windows, feature = "local-performance"))]
+    LocalNative::resolve(crate::console::current(), |key| std::env::var(key).ok()).pin(&mut opts);
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -953,7 +1088,7 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
         .filter_map(|o| {
             o.env
                 .as_ref()
-                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.def.env.unwrap_or_default()))
+                .map(|(t, _)| format!("{}={t} ({})", o.def.key, o.fixed_by().unwrap_or_default()))
         })
         .collect();
     println!(
@@ -2837,7 +2972,11 @@ mod tests {
         for (key, expected) in [("upscaler", "Game Default (TAAU)"), ("reflex", "off")] {
             let def = SETTINGS.iter().find(|d| d.key == key).unwrap();
             let i = def.choices.iter().position(|choice| choice.text == "off").unwrap();
-            let opt = Opt { def, wanted: Some(i), running: Some(i), queued: None, title: None, env: None };
+            let opt = Opt {
+                def, wanted: Some(i), running: Some(i), queued: None, title: None, env: None,
+                #[cfg(all(windows, feature = "local-performance"))]
+                local_native: false,
+            };
             assert_eq!(opt.text(Some(i)), expected);
             assert_eq!(opt.def.choices[i].text, "off");
         }
@@ -3016,7 +3155,11 @@ mod tests {
         *state() = Some(State {
             path: path.clone(),
             file: file::File::parse(contents),
-            opts: vec![Opt { def, wanted: off, running: off, queued: None, title: None, env: None }],
+            opts: vec![Opt {
+                def, wanted: off, running: off, queued: None, title: None, env: None,
+                #[cfg(all(windows, feature = "local-performance"))]
+                local_native: false,
+            }],
             menu: menu::Menu::default(),
             manager: None,
             live: false,

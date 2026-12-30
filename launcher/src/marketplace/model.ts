@@ -74,8 +74,47 @@ export type Progress = { key: string; bytes: number; total: number | null }
 
 export const featuredId = '6769746875623031'
 
-export function validKey(key: string): boolean {
-  return /^[0-9a-f]{16}-[0-9a-f]{16}$/.test(key)
+export function validKey(key: unknown): key is string {
+  return typeof key === 'string' && /^[0-9a-f]{16}-[0-9a-f]{16}$/.test(key)
+}
+
+export const favoriteLimit = 256
+
+// Store only opaque IDs. A WebView with storage disabled still supports a session list.
+export function modFavorites() {
+  const storageKey = 'vodka.mod-favorites.v1'
+  const keys = new Set<string>()
+  try {
+    const raw = window.localStorage.getItem(storageKey)
+    if (raw && raw.length <= 16384) {
+      const saved: unknown = JSON.parse(raw)
+      if (Array.isArray(saved)) {
+        for (const key of saved) {
+          if (validKey(key)) keys.add(key)
+          if (keys.size === favoriteLimit) break
+        }
+      }
+    }
+  } catch {
+    // An unavailable or corrupt local list must not block the catalog.
+  }
+  return {
+    has: (key: string) => keys.has(key),
+    list: () => [...keys],
+    toggle(key: string) {
+      if (!validKey(key)) return 'invalid'
+      if (!keys.delete(key)) {
+        if (keys.size >= favoriteLimit) return 'full'
+        keys.add(key)
+      }
+      try {
+        window.localStorage.setItem(storageKey, JSON.stringify([...keys]))
+        return 'saved'
+      } catch {
+        return 'session'
+      }
+    },
+  }
 }
 
 export function sourceAddress(input: string): string | null {

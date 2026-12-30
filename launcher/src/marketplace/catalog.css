@@ -1,9 +1,10 @@
 /* Follow the launcher palette, keyboard rings and density at every scale. */
 .mc-root {
+  --mc-gap: 16px;
   container: catalog / inline-size;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: var(--mc-gap);
   min-inline-size: 0;
   color: var(--fg);
   text-align: start;
@@ -34,7 +35,7 @@
 .mc-search .mc-icon { position: absolute; inset-inline-start: 14px; color: var(--fg-muted); pointer-events: none; }
 .mc-select { min-width: 100px; max-width: 100%; flex: 0 1 auto; }
 .mc-tools .mc-select { flex: 0 1 170px; }
-.mc-tools .mc-select:last-of-type { flex-basis: 130px; }
+.mc-tools .mc-select:last-of-type { flex-basis: 155px; }
 .mc-root :is(.mc-tools,.mc-sources) input {
   font: 500 14px/1.35 var(--font-sans);
   width: 100%;
@@ -138,6 +139,29 @@
   gap: 5px;
 }
 .mc-card-body { display: flex; flex: 1; flex-direction: column; padding: 16px; gap: 11px; }
+.mc-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 9px; }
+.mc-card-head .mc-identity { min-width: 0; }
+.mc-favorite {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface);
+  color: var(--fg-muted);
+  cursor: pointer;
+}
+.mc-favorite svg { width: 18px; height: 18px; }
+.mc-favorite[aria-pressed="true"] {
+  color: var(--accent);
+  background: color-mix(in srgb,var(--accent) 10%,var(--surface));
+  border-color: color-mix(in srgb,var(--accent) 45%,var(--border));
+}
+.mc-favorite[aria-pressed="true"] svg { fill: currentColor; }
+.mc-favorite:enabled:is(:hover,:focus-visible) { border-color: var(--accent); color: var(--accent); }
 .mc-identity { display: grid; grid-template-columns: minmax(0,1fr); gap: 3px; }
 .mc-identity button {
   width: fit-content;
@@ -223,6 +247,17 @@
 }
 .mc-root .mc-off, .mc-working { background: var(--surface); border-color: var(--accent); }
 .mc-working { position: sticky; top: 0; z-index: 6; box-shadow: 0 5px 12px #0002; }
+/* Keep a pending detail lookup visible without moving the cards under the pointer. */
+#mc-reading {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  align-self: flex-end;
+  height: 0;
+  margin-block-end: calc(-1 * var(--mc-gap));
+  pointer-events: none;
+}
+#mc-reading .mc-working { position: static; }
 .mc-working progress { flex: 1; max-inline-size: 100%; min-width: 60px; accent-color: var(--accent); }
 .mc-blank { display: grid; min-height: 200px; padding: 25px; align-content: center; gap: 9px; text-align: center; justify-items: center; }
 .mc-blank .mc-icon, .mc-blank .mc-icon svg { width: 32px; height: 32px; }
@@ -250,7 +285,7 @@
   .mc-gallery > .mc-image { aspect-ratio: 2 / 1; }
   .mc-search { flex-basis: 100%; }
   .mc-tools .mc-select { flex: 1 1 120px; }
-  .mc-tools .mc-select:last-of-type { flex: 1 1 90px; }
+  .mc-tools .mc-select:last-of-type { flex: 1 1 140px; }
   .mc-grid { gap: 12px; grid-template-columns:repeat(auto-fill,minmax(min(100%,232px),1fr)); }
   .mc-card-body { padding: 13px; }
 }

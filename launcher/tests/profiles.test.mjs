@@ -58,6 +58,8 @@ test('changing Default forks on launch or INI edits, leaving global settings and
   launch.config.launch.steadierSound = true
   launch.boot.defaultLaunch.adaptiveReadCache = false
   launch.config.launch.adaptiveReadCache = true
+  launch.boot.defaultLaunch.performanceProfile = 'standard'
+  launch.config.launch.performanceProfile = 'reuse'
   launch.config.launch.mfgUnlocker = 'local.dll'
   await launch.saveConfig()
   assert.equal(launch.config.activeProfile, 'Default')

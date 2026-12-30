@@ -1,4 +1,4 @@
-//! Audit only. One fully copied single-plane pair per recording, and no
+//! Observation only. One fully copied single-plane pair per recording, and no
 //! references, barrier decisions or GPU commands returned to the renderer.
 //! A hit is two disjoint recording events with an intervening graphics
 //! command, never proof of execution, savings or simultaneous removability.
@@ -11,6 +11,26 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
 };
+
+// Include only the separate, approved GPU timestamp replay with its
+// native plan actually running. A CPU-only approval is insufficient.
+#[inline]
+fn profiling() -> bool {
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    {
+        !cfg!(feature = "diagnostics")
+            && crate::local_performance::combined::profiling()
+            && crate::joint::rendering()
+            && !crate::joint::auditing()
+    }
+    #[cfg(not(all(feature = "local-performance", not(feature = "continuation"))))]
+    { false }
+}
+
+#[inline]
+pub(crate) fn observing() -> bool {
+    !cfg!(feature = "diagnostics") && (crate::joint::auditing() || profiling())
+}
 
 /// Zero disables the proof. Only a committed depth resource without RTV or
 /// UAV capability can use the graphics rule. Its colour twin is separately
@@ -87,13 +107,48 @@ pub(crate) enum End {
     Stale,
     BadTicket,
     Overflow,
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    RawExcluded,
+}
+
+const AUDIT_STOPS: usize = End::Overflow as usize + 1;
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+const STOPS: usize = End::RawExcluded as usize + 1;
+#[cfg(not(all(feature = "local-performance", not(feature = "continuation"))))]
+const STOPS: usize = AUDIT_STOPS;
+
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+fn profile_draw_stop(raw: bool, mesh_exports: bool, indirect_pixel: bool) -> Option<End> {
+    if raw {
+        Some(End::RawExcluded)
+    } else if mesh_exports || indirect_pixel {
+        // These tickets can switch pipelines after the stock bind.
+        Some(End::Variant)
+    } else {
+        None
+    }
+}
+
+// Reached only with a live observation, after the ordinary variant checks.
+#[inline]
+pub(crate) fn draw_stop(_p: &crate::pipeline::host::HostPipeline) -> Option<End> {
+    let raw = crate::rrraw::configured() || crate::rrraw::armed();
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    if profiling() {
+        return profile_draw_stop(
+            raw || crate::rrraw::state::watching(),
+            _p.mesh_exports.is_some(),
+            _p.indirect_pixel.is_some(),
+        );
+    }
+    raw.then_some(End::Variant)
 }
 
 #[derive(Clone, Copy)]
 struct Row {
     request: [u64; 2],
     result: [u64; 7],
-    stop: [u64; 18],
+    stop: [u64; STOPS],
     pair: [u64; 4],
     bytes: [u64; 4],
     native: [u64; 4],
@@ -104,7 +159,7 @@ struct Row {
 const EMPTY: Row = Row {
     request: [0; 2],
     result: [0; 7],
-    stop: [0; 18],
+    stop: [0; STOPS],
     pair: [0; 4],
     bytes: [0; 4],
     native: [0; 4],
@@ -135,11 +190,44 @@ pub(crate) fn report(frame: u64) {
         "joint depth window v1 frame={frame} request={:?} result={:?} stop={:?} pair={:?} bytes={:?} native={:?} draws={:?} bad={bad}",
         t.request,
         t.result,
-        t.stop,
+        &t.stop[..AUDIT_STOPS],
         t.pair,
         t.bytes,
         t.native,
         t.draws
+    );
+}
+
+// One cumulative snapshot, never drained. Direction names give the first
+// then the second destination. Bytes describe one second endpoint per pair,
+// not measured traffic. Lists can still be discarded after recording.
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+pub(crate) fn report_profile(frame: u64) {
+    if !profiling() {
+        return;
+    }
+    let t = *TOTAL.lock().unwrap_or_else(|p| p.into_inner());
+    let bad = t.bad | u64::from(TOTAL.is_poisoned());
+    let [to_depth, to_colour] = t.request;
+    let [unsupported, stock, failed, not_private, not_whole, seeds, pairs] = t.result;
+    let [depth_depth, depth_colour, colour_depth, colour_colour] = t.pair;
+    let [bytes_depth_depth, bytes_depth_colour, bytes_colour_depth, bytes_colour_colour] = t.bytes;
+    let [native_depth_depth, native_depth_colour, native_colour_depth, native_colour_colour] = t.native;
+    let [direct_draws, indirect_draws] = t.draws;
+    tracing::info!(
+        frame, to_depth, to_colour, unsupported, stock, failed, not_private, not_whole, seeds, pairs,
+        depth_depth, depth_colour, colour_depth, colour_colour,
+        bytes_depth_depth, bytes_depth_colour, bytes_colour_depth, bytes_colour_colour,
+        native_depth_depth, native_depth_colour, native_colour_depth, native_colour_colour,
+        direct_draws, indirect_draws, bad, "local depth twin coverage v1"
+    );
+    let [close, reset, discard, write, other, compute_read, compute_risk, depth_write, variant,
+        stores, different_pair, no_draw, ineligible, covered, matched, stale, bad_ticket,
+        overflow, raw_excluded] = t.stop;
+    tracing::info!(
+        frame, close, reset, discard, write, other, compute_read, compute_risk, depth_write, variant,
+        stores, different_pair, no_draw, ineligible, covered, matched, stale, bad_ticket,
+        overflow, raw_excluded, "local depth twin stops v1"
     );
 }
 
@@ -353,7 +441,7 @@ pub(super) struct Observation(Attempt);
 impl Observation {
     #[inline]
     pub(super) fn begin(list: &HostList, colour: bool) -> Option<Self> {
-        if !crate::joint::auditing() || cfg!(feature = "diagnostics") {
+        if !observing() {
             return None;
         }
         Some(Self(Attempt {

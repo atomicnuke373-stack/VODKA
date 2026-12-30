@@ -618,7 +618,7 @@ const FROZEN_COMPUTE: &str = "d45f7caf5be7a3c2e2483f9dba2f1744e733ba60809946b27a
 
 // The approved compute-only inventory. Explicit LF bytes keep the digest
 // independent of source checkout line endings. No path or bytecode fields.
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 const RELEASE_COMPUTE: &str = concat!(
     "joint-plan-v1 frozen 00002c05 0020000000100863\n",
     "aligned 9 0c028454b58543f0 abcb6ba652627f7b157a17f031d5dce703c3bb3b0b1fdd3dce5375ca49280165 a204844473e206a616b0fbd8b62e8641f1b8690eeec5a8e0f905eb8c28406c97\n",
@@ -633,7 +633,7 @@ const RELEASE_COMPUTE: &str = concat!(
 
 // IDs, admitting methods and exact transformation counts are part of the
 // contract in addition to the complete byte fingerprint above.
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 const RELEASE_ROWS: [(u64, Method, u32); 8] = [
     (0x0c02_8454_b585_43f0, Method::Aligned, 9),
     (0x0e90_505e_ff27_4aa4, Method::Vote, 1),
@@ -645,7 +645,7 @@ const RELEASE_ROWS: [(u64, Method, u32); 8] = [
     (0xf802_d53d_2688_5280, Method::Aligned, 7),
 ];
 
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 fn release_rows(p: &Plan) -> bool {
     !p.measure && p.primitive.is_none() && p.exports.is_none()
         && p.direct.is_empty() && p.pixels.is_empty()
@@ -667,7 +667,7 @@ fn release_rows(p: &Plan) -> bool {
         })
 }
 
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 fn release_plan(
     text: &str, device: u32, driver: Option<u64>, selected: (u32, Option<u64>),
 ) -> Option<Plan> {
@@ -686,9 +686,9 @@ fn release_plan(
 /// before publishing an active mode. A refusal must leave that mode off.
 /// Ordinary PSO identity, ABI, driver creation and live alignment checks
 /// remain the responsibility of the existing build and dispatch paths.
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 pub(crate) fn load_release(device: u32, driver: Option<u64>) -> bool {
-    if PLAN.get().is_some() || crate::joint::active()
+    if PLAN.get().is_some() || crate::joint::rendering()
         || cfg!(feature = "diagnostics") || larp_tracy::ON
         || !crate::vendor::selected() || !crate::vendor::supports_band_trial()
         || !larp_shader::emit::supports_mesh_timing()
@@ -746,7 +746,7 @@ pub(crate) fn fixed_exports() -> Option<&'static super::mesh_exports::Request> {
 }
 
 pub(crate) fn exports() -> Option<&'static super::mesh_exports::Request> {
-    if !crate::joint::active() {
+    if !crate::joint::rendering() {
         return None;
     }
     let p = PLAN.get()?;
@@ -766,7 +766,7 @@ pub(crate) fn load(
     allow_fixed: bool,
     promoted: bool,
 ) -> bool {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return false;
     }
     let Some(driver) = driver else { return false };
@@ -808,20 +808,121 @@ pub(crate) fn load(
     true
 }
 
+// This private comparison must never expand the authenticated eight-row
+// inventory or make another plan file eligible. The ordinary plan is
+// installed *before* continuation publishes rendering. Resolve the separate
+// pinned row only after publication, using the same parser as the trial.
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+mod local_ladder {
+    use super::*;
+
+    pub(super) const KEY: u64 = 0xbe6c_e5d8_49d5_1127;
+
+    fn checked(plan: &Plan, approved: bool, device: u32, driver: Option<u64>) -> Option<Entry> {
+        if !approved || device != DIRECT_DEVICE || driver != Some(DIRECT_DRIVER)
+            || !release_rows(plan)
+        {
+            return None;
+        }
+        let header = RELEASE_COMPUTE.lines().next()?;
+        let text = format!("{header}\nladder 2 {LADDER}\n");
+        let mut extra = parse_inner(&text, device, driver?, false, None)?;
+        let row = extra.programs.remove(&KEY)?;
+        (extra.programs.is_empty() && row.method == Method::Ladder && row.sites == 2
+            && row.ledger.is_none() && row.authored.is_none()
+            && selection::owners(&row.exact) == [0, 0, 2, 2, 2, 0, 0])
+            .then_some(row)
+    }
+
+    pub(super) fn lookup(plan: &Plan) -> Option<&'static Entry> {
+        static ROW: OnceLock<Option<Entry>> = OnceLock::new();
+        ROW.get_or_init(|| {
+            let host = crate::vendor::policy();
+            checked(plan, crate::local_performance::combined::approved(), host.device_id, host.driver_version)
+        }).as_ref()
+    }
+
+    #[test]
+    fn local_ladder_retains_the_exact_eight_and_adds_only_the_pinned_pair() {
+        let selected = (DIRECT_DEVICE, Some(DIRECT_DRIVER));
+        let base = release_plan(RELEASE_COMPUTE, selected.0, selected.1, selected).unwrap();
+        let row = checked(&base, true, selected.0, selected.1).unwrap();
+        assert_eq!((row.method, row.sites), (Method::Ladder, 2));
+        assert!(row.authored.is_none() && row.ledger.is_none());
+        let pins = selection::parse_digests::<2>(LADDER, 1).unwrap();
+        let [stock, trial] = pins[&KEY];
+        assert_eq!(row.exact, [stock, trial, trial, trial, stock, stock]);
+        assert_eq!(selection::owners(&row.exact), [0, 0, 2, 2, 2, 0, 0]);
+        assert_eq!(base.programs.len(), 8);
+        assert!(!base.programs.contains_key(&KEY));
+        assert!(release_rows(&base));
+        assert_eq!(blake3::hash(RELEASE_COMPUTE.as_bytes()).to_hex().as_str(), FROZEN_COMPUTE);
+    }
+
+    #[test]
+    fn local_ladder_rejects_other_profiles_devices_and_incomplete_release_rows() {
+        let selected = (DIRECT_DEVICE, Some(DIRECT_DRIVER));
+        let mut base = release_plan(RELEASE_COMPUTE, selected.0, selected.1, selected).unwrap();
+        assert!(checked(&base, false, selected.0, selected.1).is_none());
+        assert!(checked(&base, true, selected.0 ^ 1, selected.1).is_none());
+        assert!(checked(&base, true, selected.0, None).is_none());
+        assert!(checked(&base, true, selected.0, Some(DIRECT_DRIVER ^ 1)).is_none());
+        base.measure = true;
+        assert!(checked(&base, true, selected.0, selected.1).is_none());
+        base.measure = false;
+        base.programs.remove(&RELEASE_ROWS[0].0);
+        assert!(checked(&base, true, selected.0, selected.1).is_none());
+    }
+}
+
+#[cfg(all(feature = "local-performance", vodka_probe_offsets))]
+#[path = "plan/probe_offsets.rs"]
+mod probe_offsets;
+
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+#[path = "plan/ray_masks.rs"]
+mod ray_masks;
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+pub(super) const RAY_MASKS: u64 = 0x982f_3ccc_d5c0_4294;
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+#[path = "plan/guard_sat.rs"]
+mod guard_sat;
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+pub(super) const GATHER_0: u64 = 0xc7fe_ccae_4e01_e454;
+#[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+pub(super) const GATHER_19: u64 = 0x87df_9971_1607_dd60;
+
 pub(super) fn entry(key: u64) -> Option<&'static Entry> {
-    if !crate::joint::active() {
+    if !crate::joint::rendering() {
         return None;
     }
-    PLAN.get()?.programs.get(&key)
+    let plan = PLAN.get()?;
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    if key == local_ladder::KEY {
+        return local_ladder::lookup(plan);
+    }
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    if key == RAY_MASKS {
+        return ray_masks::lookup(plan);
+    }
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    if let Some(pin) = guard_sat::pin(key) {
+        return pin.lookup(plan);
+    }
+    #[cfg(all(feature = "local-performance", vodka_probe_offsets))]
+    if let Some(row) = probe_offsets::row(key) {
+        return row.lookup(plan);
+    }
+    plan.programs.get(&key)
 }
 pub(super) fn mesh() -> Option<&'static str> {
-    if !crate::joint::active() {
+    if !crate::joint::rendering() {
         return None;
     }
     PLAN.get()?.primitive.as_deref()
 }
 pub(super) fn direct(mesh: &str, pixel: &str, pso: &str) -> Option<&'static Direct> {
-    if !crate::joint::active() {
+    if !crate::joint::rendering() {
         return None;
     }
     let plan = PLAN.get()?;
@@ -832,7 +933,7 @@ pub(super) fn direct(mesh: &str, pixel: &str, pso: &str) -> Option<&'static Dire
 }
 
 pub(super) fn pixels() -> bool {
-    crate::joint::active() && PLAN.get().is_some_and(|p| !p.pixels.is_empty())
+    crate::joint::rendering() && PLAN.get().is_some_and(|p| !p.pixels.is_empty())
 }
 
 pub(super) fn pixel(mesh: &str, pixel: &str, pso: &str) -> Option<&'static Direct> {
@@ -852,7 +953,7 @@ pub(super) fn measuring() -> bool {
 
 // Computation labels in this mode are closed, per-Dispatch spans.
 pub(crate) fn recording_commands() -> bool {
-    crate::joint::active() && measuring()
+    crate::joint::rendering() && measuring()
 }
 
 pub(crate) fn tracked_program(hash: &str) -> bool {
@@ -860,7 +961,7 @@ pub(crate) fn tracked_program(hash: &str) -> bool {
 }
 
 pub(crate) fn report_issued() {
-    let Some(plan) = PLAN.get().filter(|p| p.measure && crate::joint::active()) else {
+    let Some(plan) = PLAN.get().filter(|p| p.measure && crate::joint::rendering()) else {
         return;
     };
     for (&program, row) in &plan.programs {
@@ -882,7 +983,7 @@ pub(super) fn choose(measure: bool, counting: bool, pick: impl FnOnce() -> usize
 mod tests {
     use super::*;
 
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     #[test]
     fn release093_is_the_exact_frozen_compute_inventory() {
         let expected = (0x2c05, Some(0x0020_0000_0010_0863));
@@ -905,7 +1006,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     #[test]
     fn release093_rejects_unknown_or_conflicting_adapter_information() {
         let approved = (DIRECT_DEVICE, Some(DIRECT_DRIVER));
@@ -920,7 +1021,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     #[test]
     fn release093_rejects_external_names_and_every_inventory_edit() {
         let device = (DIRECT_DEVICE, Some(DIRECT_DRIVER));
@@ -949,7 +1050,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     #[test]
     fn release093_requires_exact_methods_fingerprints_and_no_foreign_sections() {
         let read = || release_plan(

@@ -1,13 +1,22 @@
-# VODKA 0.9.4 for Windows
+# VODKA 0.9.5 for Windows
 
-**Already on 0.9.3?** Close the game, open the regular VODKA launcher and select **Check for updates**. Wait for the verified download. Select **Update** to review the notes and use the option your launcher shows.
+[Download the Windows release](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.5) · [Installation and recovery](docs/update-windows.md) · [Changelog](CHANGELOG.md)
 
-- **Open updater** closes the launcher and starts the Windows wizard. Confirm the existing VODKA folder and choose **Continue**, then **Finish**.
-- **Update & Restart** installs the package directly and reopens VODKA.
+VODKA is an independent continuation of skuza's 0.9.2 release. This update keeps the Mod Browser and adds a complete list of changed settings, a newer benchmark and Windows performance profiles.
 
-Check that the launcher shows **0.9.4**. If GitHub temporarily limits requests, wait before retrying or use the wizard below.
+## Choose one way to update
 
-The [Windows release](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.4) also includes a standalone [0.9.3 to 0.9.4 update wizard](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.4/VODKA-0.9.3-to-0.9.4.exe). Choose one update method. For the wizard, close both the game and the launcher and select the original VODKA folder. The wizard checks both programs, keeps a separate 0.9.3 rollback copy and preserves any older 0.9.2 backup. Run the same wizard again to restore its backup. The in-app updater uses its own recovery process.
+| Installed version | How to get 0.9.5 |
+| --- | --- |
+| 0.9.2 | Close the game and launcher. Run the [standalone updater](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.5/VODKA-0.9.3-to-0.9.5.exe) on your existing folder. You can skip 0.9.3 and 0.9.4. |
+| 0.9.3 or 0.9.4 | Select the version in the launcher, then **Check for updates**. Review **Update** and choose **Open updater** or **Update & Restart**. The standalone updater also works directly. |
+| New installation or another build | Use [Windows setup](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.5/VODKA-Setup.exe) or extract the [complete ZIP](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.5/vodka-win64.zip) to its own folder. |
+
+The standalone file keeps **0.9.3** in its name so the first GitHub launcher can find it. It verifies the original launcher, engine and shader pack before writing. Both supported editions of 0.9.3 work. Keep the backup it creates so you can restore your previous pair later. The launcher's GitHub check is manual. It downloads a verified package and waits for your confirmation before installing.
+
+## Settings and benchmark
+
+**Show changed** clears the search and brings together changed settings across tabs. Compare default and current values even when a control is inactive. **System → Benchmark** downloads the verified [VIrage 1.0.0 Windows package](https://github.com/VIrage-bench/VIrage/releases/tag/v1.0.0) on first use. Earlier reports remain available. Compare runs from the same version and track.
 
 ## Optional mods
 
@@ -17,25 +26,13 @@ The [Windows release](https://github.com/atomicnuke373-stack/VODKA/releases/tag/
 
 **Sources → Add default sources** adds two optional sites. You can also add a public GitHub repository. Some publishers require a manual download. VODKA now groups repeated mod checks and shows a retry time when GitHub reports a temporary limit. Read the [catalog guide](launcher/MOD-CATALOG.md) and [credits for the Tequila source adapters](docs/development/mod-catalog.md).
 
-## DirectX 12 on Windows
-
-Developers can test preparing selected graphics pipelines at startup to investigate hitches when the game first uses them. A second experiment measures whether threads can resume sooner after the first use. Both are opt-in. The normal launch keeps your graphics settings, ray tracing, shadows, resolution and shader cache. No additional runtime is required.
-
-This build does not ship a driver-specific database for [Microsoft Advanced Shader Delivery](https://microsoft.github.io/DirectX-Specs/d3d/ExplicitPSDBs.html). The [experiment guide](docs/development/continuation-map.md) explains the distinction. In-game visuals, warm restarts and FPS on this exact build remain unverified. VODKA is an independent continuation of skuza's 0.9.2 release.
-
-## Updating an existing 0.9.2 installation to 0.9.3
-
-The original 0.9.2 launcher checks the previous update service. Run the VODKA update wizard once to switch to this GitHub channel.
-
-[Download the Windows update](https://github.com/atomicnuke373-stack/VODKA/releases/download/v0.9.3/VODKA-0.9.2-to-0.9.3.exe) or [view the release and checksums](https://github.com/atomicnuke373-stack/VODKA/releases/tag/v0.9.3). Close the game and launcher, select your existing VODKA folder and choose **Continue**. The wizard verifies both original 0.9.2 files and keeps a rollback copy. On the last page, leave **Launch VODKA** checked to open 0.9.3.
-
-You only need the EXE for this update. See [compatibility and rollback](docs/update-windows.md). The wizard leaves settings, saves and shader caches in place. For future stable releases, use **Check for updates** in the launcher, review the changes, then select **Update & Restart**.
-
 ## Performance and compatibility
 
-The 0.9.3 release reuses previously checked work in command recording and data reads. Rendering choices also depend on the selected adapter, driver, active settings and the shader code available at run time. A failed compatibility check keeps the regular path. The update does not turn down graphics settings or install mods. Performance varies by machine and scene.
+**Settings → Advanced → Performance** includes Standard, Streaming, Reuse and Experimental. The experimental profile is selected by default on this Windows build. It requires native mods off, the bundled shader pack, Series X at 3440×1440, upscaling and frame generation off, async compute on and lazy pipelines off. The native renderer checks for a GeForce RTX 5070 Ti with driver 621.47 and checks the actual graphics settings again at launch. If the requirements are missing the regular path remains available. Selecting Standard explicitly keeps the trials off.
 
-The original hardware requirements still apply. AMD support remains experimental. Performance on 8 GB cards has not been verified. A lower resolution may help on smaller cards. No specific frame rate is guaranteed.
+Experimental can cause glitches or crashes. It uses native resolution with no generated frames and leaves saved graphics, shadow and reflection quality unchanged. No driver cache or game data is included. Keep your existing shader cache. A first run may still prepare additional pipelines.
+
+Performance depends on the computer and scene. This release has no verified frame-rate guarantee. The final package has not been through the complete gameplay, motion and warm-restart comparisons. AMD and 8 GB cards remain unverified.
 
 ## Source and verification
 

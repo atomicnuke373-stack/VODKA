@@ -22,7 +22,7 @@ fn decode(value: &str, isolated: bool) -> Option<Policy> {
 }
 
 pub(super) fn policy() -> Option<Policy> {
-    if crate::joint::active() {
+    if crate::joint::rendering() {
         return Some(Policy::Short);
     }
     static POLICY: OnceLock<Option<Policy>> = OnceLock::new();

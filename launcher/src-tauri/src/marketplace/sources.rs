@@ -5,7 +5,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -133,10 +133,15 @@ impl Sources {
     }
 
     pub fn view(&self, config: SourceConfig) -> SourceView {
+        self.snapshot(config).0
+    }
+
+    /// Keep the source counts and the rows searched by one request in sync.
+    pub(super) fn snapshot(&self, config: SourceConfig) -> (SourceView, Arc<Index>) {
         let index = self.cache.index(&config.id);
         let tried = index.tried_at.unwrap_or(0);
         let now = now();
-        SourceView {
+        let view = SourceView {
             status: index.status,
             message: index.message.clone(),
             synced_at: index.synced_at,
@@ -147,7 +152,8 @@ impl Sources {
                 && config.enabled
                 && !(tried <= now && now - tried < FRESH),
             config,
-        }
+        };
+        (view, index)
     }
 
     pub fn views(&self) -> Result<Vec<SourceView>> {

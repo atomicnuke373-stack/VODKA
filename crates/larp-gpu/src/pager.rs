@@ -287,7 +287,7 @@ fn configured_warm_cap() -> Option<u64> {
         }
     }
     static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     if crate::continuation::enabled() {
         // Explicit overrides already disabled the profile. Downward-only cap.
         return Some(128 << 20);

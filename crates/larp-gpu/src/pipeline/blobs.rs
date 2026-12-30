@@ -43,8 +43,12 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
+mod pending;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod reads;
+
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
@@ -528,7 +532,7 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
 /// Whether the entry named `name` is queued for the writer or on disk at
 /// its full header's length (a damaged one is found when it is read).
 pub(crate) fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+    if pending::named(name).query(name, |_| ()).is_some() {
         return true;
     }
     let Some(dir) = entries() else { return false };
@@ -553,10 +557,71 @@ impl BlobSource {
     }
 }
 
+// Only the writer queue needs shared ownership. A validated file can
+// stay in its original Vec for the synchronous driver attempt. The slice
+// excludes the header and borrows its owner until create() returns.
+enum Storage {
+    Shared(Arc<[u8]>),
+    File(Vec<u8>),
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    Pooled(reads::Held),
+}
+
+impl Storage {
+    fn payload(&self) -> &[u8] {
+        match self {
+            Self::Shared(bytes) => bytes,
+            Self::File(file) => &file[HEADER..],
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            Self::Pooled(held) => held.payload(),
+        }
+    }
+}
+
+fn borrow_reads(value: Option<&str>, continuation: bool) -> bool {
+    !continuation && value == Some("borrow")
+}
+
+fn borrow_enabled() -> bool {
+    static BORROW: OnceLock<bool> = OnceLock::new();
+    *BORROW.get_or_init(|| {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if reads::striped() {
+            return true;
+        }
+        let raw = crate::trial_env::var("LARP_PIPELINE_BLOB_READ").ok();
+        let enabled = borrow_reads(raw.as_deref(), cfg!(feature = "continuation"));
+        if enabled {
+            tracing::info!("pipeline blobs: retaining validated disk buffers through driver creation");
+        }
+        enabled
+    })
+}
+
+fn from_file(bytes: Vec<u8>, borrow: bool) -> Found {
+    let Some(payload) = validated_payload(&bytes) else {
+        return Found::Damaged;
+    };
+    // Preserve at least the native word alignment provided by Arc<[u8]>.
+    // A Vec<u8> has no such type-level guarantee.
+    let storage = if borrow && payload.as_ptr().align_offset(align_of::<usize>()) == 0 {
+        #[cfg(feature = "diagnostics")]
+        crate::trial_counts::BLOB_BORROW_BYTES.add(payload.len() as u64);
+        Storage::File(bytes)
+    } else {
+        #[cfg(feature = "diagnostics")]
+        if borrow {
+            crate::trial_counts::BLOB_UNALIGNED.add(1);
+        }
+        Storage::Shared(Arc::from(payload))
+    };
+    Found::Blob(storage, BlobSource::Disk)
+}
+
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Arc<[u8]>, BlobSource),
+    Blob(Storage, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -565,18 +630,31 @@ enum Found {
 
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
-    if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(blob.clone(), BlobSource::Queued);
+    if let Some(blob) = pending::named(name).query(name, Arc::clone) {
+        return Found::Blob(Storage::Shared(blob), BlobSource::Queued);
     }
     let Some(dir) = entries() else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(dir, name));
-    let found = match bytes {
+    let path = path_of(dir, name);
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    if let Some(read) = super::prepare_blobs::limited_read(&path, HEADER) {
+        COUNTS.read.add(began.elapsed());
+        return match read {
+            Ok(bytes) => from_file(bytes, borrow_enabled()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
+            Err(_) => Found::Damaged,
+        };
+    }
+    let original = || std::fs::read(&path).map(|bytes| from_file(bytes, borrow_enabled()));
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let loaded = if reads::enabled() { reads::read(&path) } else { original() };
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    let loaded = original();
+    let found = match loaded {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => validated_payload(&bytes)
-            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
+        Ok(found) => found,
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -721,7 +799,7 @@ pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
-static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+static QUEUED: pending::Queue = pending::Queue::new();
 
 /// Both a cached load and a fresh compilation can enter the driver compiler.
 /// Keep the guard inside the attempt so a refused load still takes the usual
@@ -759,11 +837,12 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob, source) => {
+        Found::Blob(owner, source) => {
+            let blob = owner.payload();
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(&blob) })
+                create(Attempt { name, cached: Some(blob) })
             };
             match made {
                 Ok(pso) => {
@@ -833,7 +912,17 @@ pub(super) fn pipeline(
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
-    let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
+    let host_blob = unsafe { pso.GetCachedBlob() };
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    if let Ok(blob) = &host_blob {
+        // SAFETY: live returned blob. Enforce the private budget before making a copy.
+        if !super::prepare_blobs::may_store(unsafe { blob.GetBufferSize() } as u64) {
+            drop(getting);
+            COUNTS.get_blob.add(asked.elapsed());
+            return Ok(pso);
+        }
+    }
+    let blob = host_blob.map(|blob| {
         // SAFETY: the blob's own bytes, alive until it is released.
         let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
         Arc::<[u8]>::from(bytes)
@@ -1041,20 +1130,16 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
         return;
     }
     COUNTS.queue_bytes_peak.fetch_max(QUEUED_BYTES.queued(), Relaxed);
-    let mut queued = QUEUED.lock().unwrap_or_else(|e| e.into_inner());
-    queued
-        .get_or_insert_with(HashMap::new)
-        .insert(name.to_owned(), Arc::clone(&blob));
-    COUNTS
-        .queue_peak
-        .fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    // Keep insertion and submission in the same order for jobs sharing a key.
-    let sent = send(Job::Entry {
-        name: name.to_owned(),
-        blob: Arc::clone(&blob),
-        replace,
+    let sent = pending::named(name).publish(name, &blob, || {
+        COUNTS
+            .queue_peak
+            .fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+        send(Job::Entry {
+            name: name.to_owned(),
+            blob: Arc::clone(&blob),
+            replace,
+        })
     });
-    drop(queued);
     if !sent {
         forget(name, &blob);
     }
@@ -1065,13 +1150,7 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
 /// which a replacement under the same name does not change.
 fn forget(name: &str, blob: &Arc<[u8]>) {
     QUEUED_BYTES.release(blob.len() as u64);
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        && queued
-            .get(name)
-            .is_some_and(|entry| Arc::ptr_eq(entry, blob))
-    {
-        queued.remove(name);
-    }
+    pending::named(name).forget(name, blob);
     if COUNTS.queue.fetch_sub(1, AcqRel) == 1 {
         let (lock, done) = &FLUSH;
         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1274,6 +1353,9 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         not_kept_no_room = summary.not_kept_no_room,
         "pipelines: {checkpoint} cache reuse"
     );
+    crate::host::cache_statistics::report_play_cache(checkpoint);
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    reads::report(checkpoint);
 }
 
 /// Checkpoint a short startup even if the next sweep or normal exit
@@ -1312,6 +1394,15 @@ fn request_save() {
 pub(crate) fn end() {
     flush(Duration::from_secs(2));
     say("the end");
+    crate::host::cache_statistics::report_play_cache("exit");
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    reads::report("exit");
+}
+
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+pub(super) fn finish_offline() {
+    flush(Duration::from_secs(2));
+    say("offline validation");
 }
 
 /// Waits up to `limit` for the writers' queue to be empty.
@@ -1395,18 +1486,72 @@ mod tests {
     }
 
     #[test]
+    fn borrowing_a_disk_buffer_is_opt_in_and_development_only() {
+        assert!(borrow_reads(Some("borrow"), false));
+        assert!(!borrow_reads(Some("borrow"), true));
+        for value in [None, Some(""), Some("1"), Some("borrow "), Some("off")] {
+            assert!(!borrow_reads(value, false));
+        }
+    }
+
+    #[test]
+    fn disk_attempt_keeps_exact_payload_and_a_live_owner() {
+        for n in [1, 15, 16, 4097, 65536, 1 << 20] {
+            let data: Vec<_> = (0..n).map(|i| (i % 251) as u8).collect();
+            for borrow in [false, true] {
+                let file = [header(&data).as_slice(), data.as_slice()].concat();
+                let at = file[HEADER..].as_ptr();
+                let aligned = at.align_offset(align_of::<usize>()) == 0;
+                let Found::Blob(owner, BlobSource::Disk) = from_file(file, borrow) else {
+                    panic!("expected a verified disk entry");
+                };
+                assert_eq!(owner.payload(), data.as_slice());
+                if borrow && aligned {
+                    assert!(matches!(&owner, Storage::File(_)));
+                    assert_eq!(owner.payload().as_ptr(), at);
+                } else {
+                    assert!(matches!(&owner, Storage::Shared(_)));
+                }
+                let attempt = Attempt { name: "verified-test", cached: Some(owner.payload()) };
+                assert_eq!(attempt.cached, Some(data.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn both_disk_paths_reject_incomplete_or_mutated_entries() {
+        let data = b"do not forward an unverified payload";
+        let entry = [header(data).as_slice(), data.as_slice()].concat();
+        for borrow in [false, true] {
+            for len in 0..entry.len() {
+                assert!(matches!(from_file(entry[..len].to_vec(), borrow), Found::Damaged));
+            }
+            for i in 0..entry.len() {
+                let mut bad = entry.clone();
+                bad[i] ^= 0x80;
+                assert!(matches!(from_file(bad, borrow), Found::Damaged));
+            }
+            let mut longer = entry.clone();
+            longer.push(0);
+            assert!(matches!(from_file(longer, borrow), Found::Damaged));
+            assert!(matches!(from_file(header(&[]).to_vec(), borrow), Found::Damaged));
+        }
+    }
+
+    #[test]
     fn rejected_queued_blob_retries_without_counting_a_load() {
         let name = "test-refused-queued-blob";
         let code = windows::core::HRESULT(0x8004_7a01u32 as i32);
         let before = (LOADED.load(Relaxed), DISK_LOADED.load(Relaxed));
         let attempts = RefCell::new(Vec::new());
-        QUEUED.lock().unwrap().get_or_insert_with(HashMap::new).insert(name.into(), Arc::from([7u8]));
+        let blob: Arc<[u8]> = Arc::from([7u8]);
+        pending::named(name).publish(name, &blob, || ());
         let source = read(name);
         let result = pipeline(name, "compute", |attempt| {
             attempts.borrow_mut().push(attempt.cached.map(|bytes| bytes.to_vec()));
             Err(windows::core::Error::from(code))
         });
-        QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
+        pending::named(name).forget(name, &blob);
         let refused = REFUSED.lock().unwrap().remove(&code.0);
         assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
         assert!(result.is_err());
@@ -1526,8 +1671,44 @@ mod tests {
         std::fs::remove_dir(root)
     }
 
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    #[test]
+    fn striped_and_combined_writers_flush_in_fresh_processes() -> std::io::Result<()> {
+        const CHILD: &str = "LARP_TEST_PIPELINE_STRIPES";
+        if let Ok(value) = std::env::var(CHILD) {
+            assert!(matches!(value.as_str(), "striped" | "combined"));
+            // A manually inherited mode without a gameplay device is a
+            // private comparison only. Both paths must still flush writes.
+            let standalone = !cfg!(feature = "windows-performance");
+            assert_eq!(reads::striped(), standalone);
+            assert_eq!(borrow_enabled(), standalone);
+            assert_eq!(reads::enabled(), standalone && value == "combined");
+            flush_fixture()?;
+            assert_eq!(QUEUED_BYTES.queued(), 0);
+            return Ok(());
+        }
+        for value in ["striped", "combined"] {
+            let result = std::process::Command::new(std::env::current_exe()?)
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, value)
+                .env("LARP_PIPELINE_BLOB_READ", value)
+                .env("LARP_NO_MODS", "1")
+                .env("LARP_RT", "hardware")
+                .env_remove("VODKA_TEST_JOINT")
+                .output()?;
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            assert!(result.status.success() && stdout.contains("1 passed;"), "{stdout}{stderr}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn flush_waits_for_writes_on_every_shard() -> std::io::Result<()> {
+        flush_fixture()
+    }
+
+    fn flush_fixture() -> std::io::Result<()> {
         let root = std::env::temp_dir().join(format!("larp-blob-writers-{}", std::process::id()));
         std::fs::create_dir(&root)?;
         use_pipeline_cache(root.clone());
@@ -1556,6 +1737,11 @@ mod tests {
                 name.as_bytes()
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
+            assert!(pending::named(name).query(name, |_| ()).is_none());
+            let Found::Blob(owner, BlobSource::Disk) = read(name) else {
+                panic!("queued write was not readable on disk");
+            };
+            assert_eq!(owner.payload(), expected);
             assert!(on_disk(name));
             assert!(valid_payload(name));
             if name == last {

@@ -12,6 +12,13 @@
 
 use super::*;
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod packed;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod mixed;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod chunks;
+
 const SCATTER_HLSL: &str = r#"
 cbuffer Params : register(b0) { uint first; };
 ByteAddressBuffer entries : register(t0);
@@ -48,6 +55,8 @@ struct Run {
     slab: u32,
     first: u32,
     count: u32,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    extent: packed::Extent,
 }
 
 type Runs = smallvec::SmallVec<[Run; 2]>;
@@ -56,9 +65,15 @@ pub(super) struct Table {
     gpu: u64,
     runs: Runs,
     shader: &'static Shader,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    repairs: mixed::Repairs,
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
+    previous: u32,
 }
 
 struct Shader {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    mode: packed::Mode,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
 }
@@ -95,12 +110,33 @@ pub(super) fn prewarm(host: &Host) {
 
 impl Shader {
     fn new(host: &Host) -> windows::core::Result<Self> {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        {
+            // Prepare the wide fallback independently of the short shader.
+            let mode = match packed::requested() {
+                packed::Mode::Chunks => {
+                    let _ = chunks::shader(host);
+                    packed::Mode::Mixed
+                }
+                other => other,
+            };
+            if mode != packed::Mode::Original {
+                match packed::build(&host.device, mode) {
+                    Ok(shader) => return Ok(shader),
+                    Err(error) => tracing::warn!(%error, ?mode, "fed snapshots: using the ordinary shader"),
+                }
+            }
+        }
+        Self::build(&host.device, SCATTER_HLSL, 1)
+    }
+
+    fn build(device: &ID3D12Device, source: &str, constants: u32) -> windows::core::Result<Self> {
         use windows::core::s;
-        let code = compile(SCATTER_HLSL, s!("main"), s!("cs_5_1"))?;
+        let code = compile(source, s!("main"), s!("cs_5_1"))?;
         let root = root_signature_from_params(
-            &host.device,
+            device,
             &[
-                root_param_constants(0, 1),
+                root_param_constants(0, constants),
                 root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
                 root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
                 root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
@@ -109,13 +145,35 @@ impl Shader {
         // SAFETY: the bytecode and root signature live through the call, and
         // the description borrows the signature without a count of its own.
         let pso = unsafe {
-            host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
                 ..Default::default()
             })?
         };
-        Ok(Self { root, pso })
+        Ok(Self {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            mode: packed::Mode::Original,
+            root, pso,
+        })
+    }
+
+    /// # Safety
+    ///
+    /// This shader and its root must be bound, with live, validated
+    /// buffers covering the run's entries, source and destination.
+    unsafe fn dispatch(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if self.mode != packed::Mode::Original {
+            // SAFETY: the trial shader has the matching four constants.
+            unsafe { packed::dispatch(list, self.mode, run) };
+            return;
+        }
+        // SAFETY: the original table has one group per slot.
+        unsafe {
+            list.SetComputeRoot32BitConstant(0, run.first, 0);
+            list.Dispatch(run.count, 1, 1);
+        }
     }
 }
 
@@ -132,12 +190,17 @@ fn entry(copy: &FedSnapshot) -> Option<[u32; 4]> {
 
 /// The dispatches for `copies`, or `None` if they are to be copied.
 fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
+    plan_with(copies, |_, _| {})
+}
+
+fn plan_with(copies: &[FedSnapshot], mut observe: impl FnMut(&FedSnapshot, u32)) -> Option<Runs> {
     if copies.len() < LEAST {
         return None;
     }
     let mut runs = Runs::new();
     for (i, copy) in copies.iter().enumerate() {
-        entry(copy)?;
+        let words = entry(copy)?[3];
+        observe(copy, words);
         let src = (copy.copy_len != 0).then_some(copy.src_idx);
         if let Some(run) = runs.last_mut()
             && run.slab == copy.slab_idx
@@ -146,23 +209,36 @@ fn plan(copies: &[FedSnapshot]) -> Option<Runs> {
         {
             run.src = run.src.or(src);
             run.count += 1;
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            run.extent.include(words);
             continue;
         }
         if runs.len() == MOST_RUNS {
             return None;
         }
-        runs.push(Run { src, slab: copy.slab_idx, first: u32::try_from(i).ok()?, count: 1 });
+        runs.push(Run {
+            src, slab: copy.slab_idx, first: u32::try_from(i).ok()?, count: 1,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            extent: packed::Extent::new(words),
+        });
     }
     Some(runs)
 }
 
 /// The table for `copies` in `list`'s scratch memory, or `None` if they are
 /// to be copied. At submission, once a batch.
-pub(super) fn table(list: &HostList, copies: &[FedSnapshot]) -> Option<Table> {
+pub(super) fn table(list: &HostList, batch: &FedSnapshots) -> Option<Table> {
     if !on() {
         return None;
     }
-    let table = make(list, copies);
+    let table = make(list, batch);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
+    {
+        let requested = packed::requested();
+        if requested != packed::Mode::Original && table.as_ref().is_none_or(|t| t.shader.mode != requested) {
+            crate::trial_counts::SS_FALLBACK.add(1);
+        }
+    }
     count(table.is_some());
     table
 }
@@ -178,21 +254,74 @@ fn count(dispatched: bool) {
     }
 }
 
-fn make(list: &HostList, copies: &[FedSnapshot]) -> Option<Table> {
+fn make(list: &HostList, batch: &FedSnapshots) -> Option<Table> {
+    let copies = &batch.copies;
+    #[cfg(any(not(feature = "compiler-trials"), feature = "continuation"))]
     let runs = plan(copies)?;
-    let shader = shader(host()?)?;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let (runs, repairs, compact) = match packed::requested() {
+        packed::Mode::Chunks => chunks::plan(batch)?,
+        mode => match plan(copies) {
+            Some(runs) => (runs, mixed::Repairs::default(), None),
+            None if mode == packed::Mode::Mixed => {
+                let (runs, repairs) = mixed::plan(batch)?;
+                (runs, repairs, None)
+            }
+            None => return None,
+        },
+    };
+    let device = host()?;
+    let shader = shader(device)?;
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if repairs.active() && shader.mode != packed::Mode::Mixed {
+        return None;
+    }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if let Some(short) = compact
+        && shader.mode == packed::Mode::Mixed
+        && let Some(program) = chunks::shader(device)
+        && let Some(gpu) = chunks::upload(list, batch, &repairs, &short)
+    {
+        let mut runs = runs;
+        #[cfg(feature = "diagnostics")]
+        let previous = packed::mixed_groups(&runs[0]);
+        runs[0] = short;
+        return Some(Table {
+            gpu, runs, shader: program, repairs,
+            #[cfg(feature = "diagnostics")]
+            previous,
+        });
+    }
     let (gpu, data) = list.scratch(copies.len() as u64 * 16)?;
     let data = data.cast::<[u32; 4]>();
     for (i, copy) in copies.iter().enumerate() {
-        let entry = entry(copy).expect("planned snapshot");
+        let item = entry(copy);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let item = item.or_else(|| repairs.zero(i, copy));
+        let entry = item.expect("planned snapshot");
         // SAFETY: the scratch range has 16 bytes a snapshot, on 256 bytes,
         // is this caller's alone, and is only written.
         unsafe { data.add(i).write(entry) };
     }
-    Some(Table { gpu, runs, shader })
+    Some(Table {
+        gpu, runs, shader,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        repairs,
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
+        previous: 0,
+    })
 }
 
 impl Table {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    pub(super) fn record_repaired(&self, list: &ID3D12GraphicsCommandList7, batch: &FedSnapshots) -> bool {
+        if !self.repairs.active() {
+            return false;
+        }
+        mixed::record(&self.repairs, list, batch, || self.record(list, batch));
+        true
+    }
+
     /// Records the dispatches. The barriers around them are the caller's
     /// ([`crate::barriers::fed_snapshots`]). The slots are disjoint, so there
     /// is none between them. Leaves its own compute root and pipeline, as the
@@ -210,9 +339,24 @@ impl Table {
                 let src = run.src.map_or(self.gpu, |i| batch.sources[i as usize].buffer.GetGPUVirtualAddress());
                 list.SetComputeRootShaderResourceView(2, src);
                 list.SetComputeRootUnorderedAccessView(3, batch.destinations[run.slab as usize].GetGPUVirtualAddress());
-                list.SetComputeRoot32BitConstant(0, run.first, 0);
-                list.Dispatch(run.count, 1, 1);
+                self.shader.dispatch(list, run);
             }
+        }
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation"), feature = "diagnostics"))]
+        {
+            mixed::recorded(self.shader.mode, &self.repairs, self.runs.len(), &batch.copies);
+            if self.shader.mode == packed::Mode::Chunks {
+                use crate::trial_counts as c;
+                let pieces = self.runs[0].count;
+                c::SS_CHUNK_SLOTS.add(batch.copies.len() as u64);
+                c::SS_CHUNK_ENTRIES.add(u64::from(pieces));
+                c::SS_CHUNK_GROUPS.add(u64::from(pieces.div_ceil(4)));
+                c::SS_PREVIOUS_GROUPS.add(u64::from(self.previous));
+            }
+        }
+        #[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+        if self.shader.mode == packed::Mode::Chunks {
+            chunks::DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -248,7 +392,11 @@ mod tests {
         // Zeros join any source, and take that of the run behind them.
         let copies = [zeros(0), read(1, 0), zeros(0), read(1, 0), read(2, 0), read(2, 1), zeros(1), read(2, 1)];
         let runs = plan(&copies).unwrap();
-        let run = |src, slab, first, count| Run { src: Some(src), slab, first, count };
+        let run = |src, slab, first, count| Run {
+            src: Some(src), slab, first, count,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            extent: packed::Extent::new(64),
+        };
         assert_eq!(runs.as_slice(), [run(1, 0, 0, 4), run(2, 0, 4, 1), run(2, 1, 5, 3)]);
         assert_eq!(plan(&[zeros(0); LEAST]).unwrap()[0].src, None);
         let mixed: Vec<_> = (0..=MOST_RUNS as u32).map(|i| read(i, 0)).collect();
@@ -256,4 +404,14 @@ mod tests {
         let long = plan(&vec![read(0, 0); MOST_GROUPS as usize + 1]).unwrap();
         assert_eq!(long.as_slice(), [run(0, 0, 0, MOST_GROUPS), run(0, 0, MOST_GROUPS, 1)]);
     }
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+pub(super) fn repaired_payloads() -> u64 {
+    mixed::COPIED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(all(test, feature = "compiler-trials", not(feature = "continuation")))]
+pub(super) fn chunk_dispatches() -> u64 {
+    chunks::DISPATCHES.load(std::sync::atomic::Ordering::Relaxed)
 }

@@ -1,4 +1,8 @@
-//! Release guard for v0.7.2 (eeb86ae). Run after building larp with the release DXC.
+//! Cache guard originating in v0.7.2 (eeb86ae). For this local build,
+//! compare with the exact v0.9.4 input tree (45fc0ec1bc90). Recomputed
+//! only the two stale source pins on that unmodified tree. All file,
+//! key, rule and sidecar format checks retain their original constants.
+//! Run after building larp with the release DXC.
 //! Set VODKA_SHADER_REPLACE_DIR to check a staged package instead of the build tree.
 //! Before building, use `-- --skip shipped_replacements` to check just the source invariants.
 //! A new executable still changes the manifest identity. These checks guard the
@@ -76,7 +80,7 @@ fn pin(label: &str, inputs: impl IntoIterator<Item = impl AsRef<str>>, expected:
         hash.update(text.as_bytes());
     }
     let actual = hash.finalize().to_hex();
-    assert_eq!(actual.as_str(), expected, "{label} changed since v0.7.2");
+    assert_eq!(actual.as_str(), expected, "{label} changed from the release baseline");
 }
 
 /// `text` without the marked raw reflection blocks, which no stock program's key covers
@@ -119,7 +123,8 @@ fn translation_inputs() {
     pin(
         "translator",
         larp_shader::sources().iter().copied().chain([SHADER]).map(stock),
-        "37fb3a9b5e90af80c81564bc2b46355b72cfde7c7896bd3f6cce9e8bd6a68e5d",
+        // The entire translator tree and shader_cache.rs match 45fc0ec1bc90.
+        "96f7e45e12eb6f3c17255c75ad1a2156ffca1b0063c21d3a5f680c7df56a8acb",
     );
     // Per-program rules are deliberately excluded from sources().
     let src = repo().join("crates/larp-shader/src/emit");
@@ -152,6 +157,97 @@ fn section<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
         .unwrap_or_else(|| panic!("missing {end} after {start}"))
         .0
         .trim_end_matches('\r')
+}
+
+/// Normalise trial-specific call sites and the temporary return wrapper. Require exact
+/// gates and targets. Pin the original mesh name, root, shaders, state,
+/// and argument order even when cached delivery is available.
+fn release_build(section: &str) -> String {
+    const HOOK: &str = concat!(
+        "        #[cfg(all(feature = \"compiler-trials\", not(feature = \"continuation\")))]\n",
+        "        let root_signature = root_lookup::signature;\n",
+    );
+    const CALL: &str = "        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {";
+    let source = section.replace("\r\n", "\n");
+    // The validated dispatch trial retains the actual bytecode only
+    // after PSO creation. Require every wrapper fragment verbatim,
+    // then compare the full original function body up to the same marker.
+    let mut source = source;
+    for (wrapper, original) in [
+        ("    ) -> Option<CreatedPipeline> {", "    ) -> Option<HostPipeline> {"),
+        ("            let built = HostPipeline {", "            return Some(HostPipeline {"),
+        (r#"                group_base,
+            };
+            return Some(CreatedPipeline {
+                built,
+                #[cfg(feature = "compiler-trials")]
+                compute_code: compute_trial_source(&desc.CS, dxils.into_iter().next().flatten()),
+            });"#, r#"                group_base,
+            });"#),
+        ("            return Some(CreatedPipeline::graphics(HostPipeline {", "            return Some(HostPipeline {"),
+        (r#"                group_base: None,
+            }));"#, r#"                group_base: None,
+            });"#),
+    ] {
+        assert_eq!(source.matches(wrapper).count(), 1, "unexpected wrapper: {wrapper}");
+        source = source.replace(wrapper, original);
+    }
+    assert_eq!(source.matches(HOOK).count(), 1);
+    let (before, after) = source.split_once(HOOK).unwrap();
+    assert!(after.starts_with(CALL));
+    let source = format!("{before}{after}");
+    const STORAGE: &str = r#"            let storage = MeshStorage::Cached(&name);
+            #[cfg(all(feature = "local-performance", vodka_local_mesh_db))]
+            let storage = host.delivery.as_ref().filter(|db| db.selects(&name))
+                .map_or(storage, |db| MeshStorage::Delivery(&name, db));
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, storage) {"#;
+    assert_eq!(source.matches(STORAGE).count(), 1);
+    source.replace(STORAGE, "            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, MeshStorage::Cached(&name)) {")
+}
+
+#[test]
+fn trial_root_inputs() {
+    let trial = include_str!("../src/pipeline/host/root_lookup.rs").replace("\r\n", "\n");
+    let host = HOST.replace("\r\n", "\n");
+    let ordinary = section(&host, "fn root_key(", "/// The size of a root signature");
+    let accelerated = section(&trial, "fn root_key(", "pub(super) fn signature(");
+    // The allocation strategy differs after mapping. Keep all inputs and
+    // field encodings, including static sampler float bits, identical.
+    for start in ["let params = params", "let samplers = samplers"] {
+        assert_eq!(
+            section(ordinary, start, "\n        })"),
+            section(accelerated, start, "\n        })"),
+            "root mapping changed at {start}",
+        );
+    }
+    let normal = section(&host, "fn root_signature(", "\n#[cfg(test)]");
+    let checked = section(&trial, "fn root_signature_for(", "\n#[cfg(test)]\npub(super) enum Step");
+    for (start, end) in [
+        ("let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {", "let blob = blob.ok_or_else(windows::core::Error::empty)?;"),
+        ("let bytes =\n", "\n    };"),
+    ] {
+        assert_eq!(section(normal, start, end), section(checked, start, end), "root construction changed at {start}");
+    }
+    for body in [checked, normal] {
+        assert_eq!(body.matches("device.CreateRootSignature(0, bytes)?").count(), 1);
+    }
+    // The ordinary path inserts under the lock. The experiment can also
+    // see a winner between serialisation and insertion. Both must publish
+    // exactly the same owned root / serialised bytes under the same key.
+    assert!(normal.contains("let mut cache = ROOT_CACHE.write().unwrap_or_else(|e| e.into_inner());"));
+    assert!(normal.contains("entry(key).or_insert_with(|| CachedRoot(root, bytes))"));
+    assert!(checked.contains("let copy = |cached: &CachedRoot| (cached.0.clone(), cached.1.clone());"));
+    assert!(checked.contains("publication.publish(&ROOT_CACHE, mode.resident(key), CachedRoot(root, bytes), copy)"));
+    let publish = section(&trial, "fn publish<T, V>(", "pub(super) fn late<T, V>(");
+    for line in [
+        "let mut cache = map.write().unwrap_or_else(|e| e.into_inner());",
+        "match cache.get_or_insert_with(HashMap::new).entry(key) {",
+        "let inserted = slot.insert(candidate);",
+        "return copy(inserted);",
+        "Entry::Occupied(slot) => copy(slot.get()),",
+    ] {
+        assert_eq!(publish.matches(line).count(), 1, "publication changed at {line}");
+    }
 }
 
 #[test]
@@ -198,10 +294,11 @@ fn pipeline_keys() {
         [
             section(HOST, "const RECTANGLES:", "pub(crate) struct Stage"),
             section(HOST, "pub(crate) fn table_srv_range_flags(", "\n}"),
-            section(HOST, "fn build(", "let make = |desc:"),
+            &release_build(section(HOST, "fn build(", "let make = |desc:")),
             section(HOST, "fn code_bytes", "\n#[cfg(test)]"),
         ],
-        "37ea12c865c11c3535d3e68d55b3ded42f715a1019eb735f65eace25d4f304be",
+        // Independently measured on the release and unmodified experiment branch.
+        "7984354e0bd796572a7054764f074db9f4f65d08c09c0b03adc0c9ef0d06a38c",
     );
     // Include the conversion both to and from sampler words, as well as
     // the ordered table and the places appended to the serialized root.

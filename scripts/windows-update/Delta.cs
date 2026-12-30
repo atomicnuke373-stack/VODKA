@@ -10,6 +10,7 @@ namespace VodkaPatch
     // MSDelta from System32. The updater contains only the apply path.
     internal static class Delta
     {
+#if !UNIVERSAL
         [StructLayout(LayoutKind.Sequential)]
         private struct Input
         {
@@ -30,12 +31,14 @@ namespace VodkaPatch
             public void Dispose() { if (handle.IsAllocated) handle.Free(); }
         }
 
+#endif
         internal static string Hash(byte[] bytes)
         {
             using (var digest = SHA256.Create())
                 return BitConverter.ToString(digest.ComputeHash(bytes)).Replace("-", "");
         }
 
+#if !UNIVERSAL
         [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         [DllImport("msdelta.dll", SetLastError=true, ExactSpelling=true)]
         private static extern bool ApplyDeltaProvidedB(long flags, Input source,
@@ -96,6 +99,7 @@ namespace VodkaPatch
             }
             finally { DeltaFree(output.Address); }
         }
+#endif
 #endif
     }
 }

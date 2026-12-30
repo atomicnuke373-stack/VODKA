@@ -1461,6 +1461,15 @@ pub(crate) fn watching() -> bool {
     WATCHING.load(Relaxed)
 }
 
+/// Classify without consulting the current arm or watch state. A mode
+/// transition during command recording must never expose a packed range
+/// to the raw reflection predicate, which always expects 12-byte triples.
+#[cfg(feature = "local-performance")]
+pub(crate) fn may_use_indirect_arguments(program: u64) -> bool {
+    role_in(program, &STOCK_ONLY).is_some()
+        || FILTERS.contains(&program) || TRACES.contains(&program)
+}
+
 /// Whether it matters that `program` ran.
 pub(crate) fn watched(program: u64) -> bool {
     watching() && (FILTERS.contains(&program) || TRACES.contains(&program))

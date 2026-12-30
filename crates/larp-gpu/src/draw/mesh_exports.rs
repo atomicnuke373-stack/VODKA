@@ -39,7 +39,7 @@ impl Binding {
             })
             && !s.pending_replay && !s.dirty_targets && !list.queries().open()
             && !list.twin_watch.watching()
-            && s.kept_ptrs.contains(&now.pso) && s.kept_ptrs.contains(&now.root)
+            && s.held_object(now.pso) && s.held_object(now.root)
             && now.held(s.kept_list, trial.base.as_raw() as usize, trial.root.as_raw() as usize))
             .then_some(now)
     }
@@ -158,10 +158,7 @@ impl Ticket {
     fn retain(&self, s: &mut State, list: &HostList) {
         let next = &self.trial.next;
         let id = next.pso.as_raw() as usize;
-        if s.noted_pipelines.insert(id) {
-            list.used_pipeline(&self.trial.name);
-        }
-        s.keep_unk(list, id, Some(&next.unknown));
+        s.retain_variant(list, id, &self.trial.name, &next.unknown);
     }
 }
 
@@ -188,7 +185,7 @@ impl<'a> Prepared<'a> {
             let next = &self.trial.next;
             let id = next.pso.as_raw() as usize;
             // SAFETY: recording on the same open list. The approved sibling
-            // uses the live root, ordinary pixel program and graphics state.
+            // uses the live root, verified pixel program and graphics state.
             next.first.run(id, || unsafe { list.list.SetPipelineState(&next.pso) });
             *tracked = id;
             Some(Restore { tracked, list, trial: self.trial.clone() })

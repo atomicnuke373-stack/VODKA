@@ -151,6 +151,7 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
         "autoMinimize",
         "steadierSound",
         "adaptiveReadCache",
+        "performanceProfile",
         "autoRuntimes",
         "gpuCrashDiagnostics",
         "gpuCrashAuto",
@@ -351,7 +352,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         let kept = if outgoing != "Default" {
             outgoing
         } else if let Some(incoming) = incoming
-            && (!profile.settings.is_empty() || profile.launch != LaunchOptions::default())
+            && (!profile.settings.is_empty() || profile.launch != LaunchOptions::default().portable())
             && *incoming != profile
             && !config.profiles.values().any(|other| *other == profile)
         {
@@ -396,7 +397,9 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
                     .find(|candidate| available_name(&config, candidate).is_ok())
                     .expect("a free profile name")
             };
-            let incoming = snapshot(imported.launch, imported.settings);
+            // A shared file omits the machine-local performance mode.
+            // Compare the same portable representation in both directions.
+            let incoming = snapshot(imported.launch.portable(), imported.settings);
             switch(&mut config, name, Some(&incoming));
             Some(incoming)
         }
@@ -500,7 +503,10 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
     })?;
     // Older launchers reject unknown keys even when set to local defaults.
     if let Some(launch) = file["launch"].as_object_mut() {
-        for key in ["steadierSound", "adaptiveReadCache", "gpuCrashAuto", "gameDisplay", "gameDisplayName"] {
+        for key in [
+            "steadierSound", "adaptiveReadCache", "performanceProfile",
+            "gpuCrashAuto", "gameDisplay", "gameDisplayName",
+        ] {
             launch.remove(key);
         }
         if launch.get("rrPreset").and_then(Value::as_str) == Some("auto") {
@@ -847,7 +853,10 @@ mod tests {
         let file: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(file["name"], "Default");
         let mut launch = serde_json::to_value(crate::config::LaunchOptions::default()).unwrap();
-        for key in ["steadierSound", "adaptiveReadCache", "gpuCrashAuto", "gameDisplay", "gameDisplayName"] {
+        for key in [
+            "steadierSound", "adaptiveReadCache", "performanceProfile",
+            "gpuCrashAuto", "gameDisplay", "gameDisplayName",
+        ] {
             assert!(launch.as_object_mut().unwrap().remove(key).is_some());
         }
         assert_eq!(launch.as_object_mut().unwrap().remove("rrPreset").unwrap(), "auto");
@@ -939,6 +948,7 @@ mod tests {
         config.launch.auto_minimize = false;
         config.launch.steadier_sound = true;
         config.launch.adaptive_read_cache = true;
+        config.launch.performance_profile = "streaming".into();
         config.launch.auto_runtimes = false;
         config.launch.gpu_crash_diagnostics = true;
         config.launch.gpu_crash_auto = false;
@@ -964,6 +974,8 @@ mod tests {
         assert_eq!(shared["launch"]["autoMinimize"], true);
         assert_eq!(shared["launch"].get("steadierSound"), None);
         assert_eq!(shared["launch"].get("adaptiveReadCache"), None);
+        assert_eq!(shared["launch"].get("performanceProfile"), None);
+        shared["launch"]["performanceProfile"] = "experimental".into();
         shared["launch"]["adaptiveReadCache"] = "ignored local value".into();
         shared["launch"]["steadierSound"] = "ignored local value".into();
         assert_eq!(shared["launch"]["autoRuntimes"], true);
@@ -990,6 +1002,7 @@ mod tests {
         assert_eq!(config.launch.game_language, "fr-FR");
         assert!(config.launch.steadier_sound);
         assert!(config.launch.adaptive_read_cache);
+        assert_eq!(config.launch.performance_profile, "streaming");
         assert!(!config.launch.auto_runtimes && !config.launch.gpu_crash_auto);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert!(
@@ -1015,6 +1028,7 @@ mod tests {
         assert_eq!(config.launch.game_language, "fr-FR");
         assert!(config.launch.steadier_sound);
         assert!(config.launch.adaptive_read_cache);
+        assert_eq!(config.launch.performance_profile, "streaming");
         assert!(!config.launch.auto_runtimes && !config.launch.gpu_crash_auto);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert_eq!(Config::load(base).unwrap().active_profile, "Default");

@@ -977,7 +977,7 @@ fn bind_text(v: &[f64; COUNTS]) -> String {
 
 #[cfg(feature = "compiler-trials")]
 fn dispatch_text(v: &[f64; COUNTS]) -> String {
-    if !crate::barriers::dispatch_counting()
+    if !crate::barriers::report_uav_counts()
         && v[N::DispatchUncoveredUavs as usize..=N::DispatchFinish as usize].iter().all(|&n| n == 0.0)
     {
         return String::new();

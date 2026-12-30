@@ -24,7 +24,7 @@ fn request(mode: Option<&str>, isolated: bool) -> Option<u32> {
 }
 
 fn setting() -> Option<u32> {
-    if crate::joint::active() {
+    if crate::joint::rendering() {
         return Some(1350);
     }
     static VALUE: OnceLock<Option<u32>> = OnceLock::new();

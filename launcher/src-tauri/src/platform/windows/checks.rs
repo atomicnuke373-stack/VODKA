@@ -808,6 +808,8 @@ mod tests {
                 HighPart: -1,
             },
             gpu: format!("Card {id}"),
+            #[cfg(feature = "windows-performance")]
+            device: 0,
             vendor,
             vram: 8 << 30,
             umd,
@@ -841,6 +843,8 @@ mod tests {
         let card = |id: u32, vendor| super::super::hardware::Adapter {
             luid: LUID { LowPart: id, HighPart: 0 },
             gpu: format!("Card {id}"),
+            #[cfg(feature = "windows-performance")]
+            device: 0,
             vendor,
             vram: 8 << 30,
             umd: Some((32u64 << 48) | (15 << 16) | 7242),

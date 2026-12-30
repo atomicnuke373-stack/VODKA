@@ -6802,7 +6802,7 @@ fn asked(most: usize) -> Option<usize> {
     let logical = larp_hle::modules::placement::effective_frame_threads();
     let choice = std::env::var("LARP_SUBRENDER_WORKERS").ok();
     let native = std::env::var("LARP_NATIVE_ASYNC_RECORDING").is_ok_and(|v| v == "1");
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     let native = native || larp_gpu::continuation::native_recording(choice.is_some());
     if native && choice.is_none() {
         tracing::info!(workers = BUILT, "recording threads: native context allocation for async compute");

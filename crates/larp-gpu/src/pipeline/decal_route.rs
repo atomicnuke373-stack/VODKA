@@ -98,7 +98,7 @@ pub(crate) fn profile(
     base: Option<(u32, u32)>, ordinary: bool,
 ) -> Option<Profile> {
     if !stages.iter().any(|s| s.shader.hash == KEY) { return None; }
-    if !crate::joint::active() { return Some(Profile(Err(Stop::Early))); }
+    if !crate::joint::rendering() { return Some(Profile(Err(Stop::Early))); }
     Some(Profile((|| {
         let [s] = stages else { return Err(Stop::Source) };
         let t = s.shader.translated.get().and_then(Option::as_ref).ok_or(Stop::Source)?;

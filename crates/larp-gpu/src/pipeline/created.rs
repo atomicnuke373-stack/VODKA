@@ -1202,6 +1202,61 @@ pub(crate) fn list() -> Vec<Listed> {
 mod tests {
     use super::*;
 
+    // Creation streams contain redundant fields and padding. Compare the
+    // decoded keys the game uses instead of byte-comparing two recordings.
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    #[ignore = "two independently collected isolated creation histories"]
+    fn local_compare_saved_creation_keys() {
+        fn checked(var: &str) -> HashSet<String> {
+            let name = std::env::var_os(var).expect("isolated fixture");
+            let file = Path::new(&name).join(FILE);
+            let size = std::fs::metadata(&file).unwrap().len();
+            let (keys, whole) = index_file(&file, TAG, indexed_key).unwrap();
+            assert!(whole == size && !keys.is_empty(), "incomplete creation index");
+            keys
+        }
+        let before = checked("VODKA_TEST_HISTORY_BEFORE");
+        let after = checked("VODKA_TEST_HISTORY_AFTER");
+        let common = after.intersection(&before).count();
+        let prev = before.len();
+        let next = after.len();
+        println!("creation comparison before={prev} after={next} common={common} before_only={} after_only={}",
+            prev - common, next - common);
+        // If only a handful are missing, identify their record numbers.
+        // Never emit descriptors, shader bytes or paths into test output.
+        if (1..=8).contains(&(prev - common)) {
+            let path = std::path::PathBuf::from(std::env::var_os("VODKA_TEST_HISTORY_BEFORE").unwrap()).join(FILE);
+            let input = std::fs::File::open(path).unwrap();
+            let mut found = HashSet::new();
+            let mut i = 0usize;
+            let expected = input.metadata().unwrap().len();
+            let bytes = read_records(BufReader::with_capacity(IO_BUFFER, input), TAG, |body| {
+                let key = indexed_key(body).unwrap();
+                if !after.contains(&key) && found.insert(key) {
+                    println!("source-only creation record index={i}");
+                }
+                i += 1;
+                true
+            }).unwrap();
+            assert_eq!(bytes, expected);
+            assert_eq!(found.len(), prev - common);
+        }
+        // Report only the number of previously drawn entries that are
+        // missing from creation history. A draw hint without its record
+        // cannot be turned into a preload.
+        for (key, keys) in [("VODKA_TEST_HISTORY_BEFORE", &before), ("VODKA_TEST_HISTORY_AFTER", &after)] {
+            let path = std::path::PathBuf::from(std::env::var_os(key).unwrap()).join("drawn-pipelines.txt");
+            let drawn = std::fs::read_to_string(path).unwrap();
+            let seen: HashSet<_> = drawn.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+            assert!(seen.iter().all(|s| s.len() == 32 && s.bytes().all(|v| v.is_ascii_hexdigit())));
+            let missing = seen.iter().filter(|s| !keys.contains(**s)).count();
+            let recovered = seen.iter().filter(|s| !keys.contains(**s) && after.contains(**s)).count();
+            println!("{key} drawn={} outside_creation_records={missing} covered_by_after={recovered}", seen.len());
+        }
+        assert!(prev > 0 && next > 0);
+    }
+
     #[test]
     fn saving_indexes_the_same_complete_shaders_as_replay() {
         for (count, len) in [(2, 8), (256, 2048)] {

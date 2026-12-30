@@ -73,6 +73,20 @@ export function remapDefaultName(key: string): string {
   return action ? named(buttons[action.button][0]) : ''
 }
 
+// A shared action can move only in a vehicle. Its on-foot pill alone would
+// suggest that nothing changed. Show the distinct changed assignments.
+export function remapChangedName(key: string): string {
+  const action = actionOf(key)
+  if (!action) return t('Unavailable')
+  const names = new Set<string>()
+  for (const set of setsOf(action)) {
+    const by = pressing(remapTargets(settingValue, set), action.button)
+    if (by.length === 1 && by[0] === action.button) continue
+    names.add(by.map(at => named(buttons[at][0])).join(', ') || t('None'))
+  }
+  return [...names].join(' · ') || remapDefaultName(key)
+}
+
 export function renderRemapNote(): string {
   return `<div class="remap-note">
     <p class="setting-desc">${tx('The button for each action while you play. Click it, then press the new button on the controller: its old button takes what the new one did. Esc or 5 seconds cancels. Menus, the map and F10 stay normal.')}</p>

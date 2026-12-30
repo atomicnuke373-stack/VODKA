@@ -255,8 +255,8 @@ impl Api {
         #[cfg(feature = "compiler-trials")]
         {
             static TRIAL: OnceLock<bool> = OnceLock::new();
-            #[cfg(feature = "continuation")]
-            if cfg!(feature = "continuation") {
+            #[cfg(feature = "native-profile")]
+            if cfg!(feature = "native-profile") {
                 return try_submission_overlap(low_latency, boost, crate::continuation::enabled(), submit);
             }
             let enabled = TRIAL.get_or_init(|| {
@@ -1722,6 +1722,8 @@ pub fn tick_begin() {
         UNSLEPT.fetch_add(1, Relaxed);
     } else {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let mut host_phase = crate::cardzones::hold_overlap::timeline::open();
         let before = Instant::now();
         let slept_ok = match api {
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
@@ -1733,6 +1735,10 @@ pub fn tick_begin() {
         }
         let slept = before.elapsed().as_micros() as u64;
         crate::host::note_hitch_us(crate::host::HITCH_REFLEX, slept);
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        if let Some(edge) = &mut host_phase {
+            edge.step(crate::cardzones::hold_overlap::timeline::Phase::DriverSleep);
+        }
         SLEEPS.fetch_add(1, Relaxed);
         SLEPT_US.fetch_add(slept, Relaxed);
         LONGEST_US.fetch_max(slept, Relaxed);

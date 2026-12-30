@@ -1,9 +1,13 @@
 [package]
 name = "larp-launcher"
-version = "0.9.4"
+version = "0.9.5"
 edition = "2024"
 
 [workspace]
+
+[features]
+local-performance = []
+windows-performance = ["local-performance"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

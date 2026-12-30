@@ -78,3 +78,49 @@ test('a final prepared report supersedes compatibility progress and can be relab
   assert.equal(stats.label, 'Processed')
   assert.ok(stats.summary(false).includes('Processed 5 / 5'))
 })
+
+test('reports both driver totals without treating the reused subtotal as all pipelines', () => {
+  const stats = new ShaderStats()
+  assert.ok(stats.ingest('pipelines    0 reused, 25758 created'))
+  assert.equal(stats.pipelines, 25758)
+  assert.equal(stats.driverSummary(s => s, 'en'), 'Pipelines reused 0 · Pipelines created 25,758')
+  assert.ok(stats.ingest('prepared     25758/25985 shaders (25752 cached, 0 newly translated, 25758 pipelines, 227 skipped)'))
+  assert.match(stats.summary(false, s => s, 'en'), /Pipelines 25,758 · Pipelines reused 0 · Pipelines created 25,758/)
+})
+
+test('live cache and pipeline totals are independent and never grant readiness', () => {
+  const stats = new ShaderStats()
+  assert.ok(stats.ingest('PROGRESS 128/1000 cache_hits=130 reused=110 created=15'))
+  assert.equal(stats.done, 128)
+  assert.equal(stats.cached, 130) // Includes in-flight workers.
+  assert.equal(stats.pipelines, 125)
+  assert.equal(stats.newlyTranslated, null)
+  assert.ok(stats.ingest('PROGRESS 1000/1000 cache_hits=992 reused=945 created=50'))
+  assert.equal(stats.newlyTranslated, null)
+  assert.equal(stats.pipelines, 995)
+  assert.ok(stats.ingest('pipelines    945 reused, 50 created'))
+  assert.ok(stats.ingest('prepared 996/1000 shaders (992 cached, 3 newly translated, 995 pipelines, 4 skipped)'))
+  assert.equal(stats.newlyTranslated, 3)
+  assert.equal(stats.driverSummary(s => '[' + s + ']', 'en'), '[Pipelines reused] 945 · [Pipelines created] 50')
+})
+
+test('bad or mismatched driver counts cannot replace trusted completion totals', () => {
+  const stats = new ShaderStats()
+  for (const bad of ['PROGRESS 64/100 cache_hits=101 reused=4 created=1',
+    'PROGRESS 66/100 cache_hits=60 reused=66 created=1',
+    'PROGRESS 67/100 cache_hits=61 reused=7 created=2 extra']) {
+    stats.ingest(bad)
+    assert.equal(stats.driverSummary(s => s), '')
+    assert.equal(stats.cached, null)
+    assert.equal(stats.pipelines, null)
+  }
+  assert.ok(!stats.ingest('pipelines    999999999999999999 reused, 2 created'))
+  assert.ok(!stats.ingest('pipelines    99 reused, 5 created'))
+  assert.ok(!stats.ingest('pipelines    10 reused, error'))
+  assert.ok(stats.ingest('pipelines    90 reused, 8 created'))
+  assert.ok(stats.ingest('prepared 97/100 shaders (92 cached, 5 newly translated, 97 pipelines, 3 skipped)'))
+  assert.equal(stats.driverSummary(s => s), '')
+  assert.equal(stats.pipelines, 97)
+  assert.ok(!stats.ingest('pipelines    91 reused, 8 created'))
+  assert.equal(stats.pipelines, 97)
+})

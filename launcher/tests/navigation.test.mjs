@@ -51,6 +51,7 @@ function fixture() {
     playPage: page('play'), settingsPage: page('settings'), benchmarkPage: page('benchmark'), savesPage: page('saves'),
     modsPage: page('mods'), systemPage: page('system'), logsPage: page('logs'),
     marketTabs, marketTab: () => activeModTab,
+    leaveMarket: () => calls.push('leave-mods'),
     selectMarketTab(label) { activeModTab = state.subTab = label },
     refreshMods: () => calls.push('mods'),
     pathStates: { dataDir: { state: 'ok' } },
@@ -90,7 +91,40 @@ test('Mods uses the native section strip and remembers its selection across page
   s.selectTab('Mods')
   assert.equal(s.subTab, 'Installed')
   assert.equal(s.pane['aria-labelledby'], 'tab-Mods')
+  assert.equal(s.calls.filter(c => c === 'leave-mods').length, 1)
   assert.equal(s.calls.filter(c => c === 'mods').length, 2)
+})
+
+test('switching a mod profile refreshes inventory immediately and discards a late read from another root', async () => {
+  const handlers = statements.filter(node => ts.isFunctionDeclaration(node) &&
+    ['changeMods', 'refreshMods', 'editModProfile'].includes(node.name?.text))
+  const script = launcherScript(handlers.map(node => node.getText().replace(/^export /, '')).join('\n'))
+  const calls = []
+  let delayed
+  const app = {
+    tab: 'Mods', mods: { profiles: { active: 'A' } }, modsRequest: 0, checks: new Map(), progress: '',
+    configQueue: Promise.resolve(), config: { paths: { larpExe: 'test/core.exe' }, launch: { disableNativeMods: true } },
+    document: { activeElement: null }, checkUpdates() {}, modsLocked: () => false, setNotice() {},
+    renderPane() {}, updateChrome() {}, flushPendingWrites() {}, profileText: String,
+    async invoke(command) {
+      calls.push(command)
+      if (command === 'edit_mod_profile') return { launch: { disableNativeMods: false } }
+      if (command === 'list_mod_profiles') return { active: 'B' }
+      if (command === 'list_mods') return delayed?.promise ?? { mods: ['new'] }
+      throw new Error(command)
+    },
+  }
+  runInNewContext(script, app)
+  await app.editModProfile({ kind: 'select', name: 'B' })
+  assert.deepEqual(calls, ['edit_mod_profile', 'list_mods', 'list_mod_profiles'])
+  assert.equal(app.config.launch.disableNativeMods, false)
+  assert.deepEqual(app.mods, { mods: ['new'], profiles: { active: 'B' } })
+  delayed = Promise.withResolvers()
+  const refresh = app.refreshMods()
+  app.config.paths.gameDir = 'test/another-game'
+  delayed.resolve({ mods: ['stale'] })
+  await refresh
+  assert.deepEqual(app.mods.mods, ['new'])
 })
 
 test('Benchmark is a Windows-only section of System and falls back to Health', () => {

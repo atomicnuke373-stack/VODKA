@@ -255,7 +255,7 @@ impl Clear {
         count: u32,
         compute: bool,
     ) -> Self {
-        if !crate::joint::active()
+        if !crate::joint::rendering()
             || (!crate::joint::auditing()
                 && !matches!(rects, Some([r]) if r.left == 0 && r.top == 0))
         {
@@ -468,13 +468,21 @@ impl Pair {
     }
 }
 
-// Secondary victims of the four hot entries. Only the actual, unpacked
-// recording owns this cache. Never created for simulation, packing or refit
-// across recordings. The hash is advisory; compare the complete key.
+#[cfg(not(feature = "continuation"))]
+pub(crate) mod retained;
+
+// Secondary victims of the four hot entries. Ordinary and joint recordings
+// use only the raw layout. The separate compact trial reserves its tables
+// before prediction and resets them before this call records. Never retain
+// results across calls. Only the full key can establish a hit.
 pub(crate) struct Extra<const N: usize> {
     base: u64,
     end: u64,
     slots: [Option<(u64, [u32; N], u64)>; 16],
+    #[cfg(not(feature = "continuation"))]
+    table: Option<retained::Table<N>>,
+    #[cfg(not(feature = "continuation"))]
+    layout: retained::Layout,
     hits: u64,
     bytes: u64,
 }
@@ -494,6 +502,10 @@ impl<const N: usize> Extra<N> {
             base,
             end: base.checked_add(decoded)?,
             slots: [None; 16],
+            #[cfg(not(feature = "continuation"))]
+            table: None,
+            #[cfg(not(feature = "continuation"))]
+            layout: retained::Layout::Raw,
             hits: 0,
             bytes: 0,
         })
@@ -532,17 +544,43 @@ impl<const N: usize> Extra<N> {
     }
 
     pub(crate) fn keep(&mut self, item: (u64, [u32; N], u64)) {
-        self.slots[Self::slot(item.0, item.1)] = Some(item);
+        let slot = Self::slot(item.0, item.1);
+        #[cfg(not(feature = "continuation"))]
+        if let (Some(table), Some(old)) = (&mut self.table, self.slots[slot])
+            && (old.0, old.1) != (item.0, item.1)
+        {
+            table.keep(old);
+        }
+        self.slots[slot] = Some(item);
     }
 
     pub(crate) fn find(&mut self, source: u64, words: [u32; N], next: u64) -> Option<u64> {
-        let (old, params, output) = self.slots[Self::slot(source, words)]?;
+        let primary = self.slots[Self::slot(source, words)];
+        #[cfg(feature = "continuation")]
+        let (old, params, output) = primary?;
+        #[cfg(not(feature = "continuation"))]
+        let ((old, params, output), recovered) = match primary {
+            Some(item) if item.0 == source && item.1 == words => (item, false),
+            _ => (self.table.as_mut()?.find(source, words)?, true),
+        };
         if old != source || params != words || output < self.base || (output | next) & 255 != 0 {
             return None;
         }
         let len = Self::extent(source, words)?;
-        if output.checked_add(len)? > next || next.checked_add(len)? > self.end {
+        // Raw hits leave a complete hole. A packed hit consumes no
+        // reservation, even at the exact end of the logical allocation.
+        #[cfg(feature = "continuation")]
+        let raw = true;
+        #[cfg(not(feature = "continuation"))]
+        let raw = self.layout == retained::Layout::Raw;
+        if output.checked_add(len)? > next || (if raw { next.checked_add(len)? } else { next }) > self.end {
             return None;
+        }
+        #[cfg(not(feature = "continuation"))]
+        if recovered && !self.forecasting() {
+            retained::recovered();
+        } else if let Some(table) = &mut self.table {
+            table.resume();
         }
         self.hits += 1;
         self.bytes += len;

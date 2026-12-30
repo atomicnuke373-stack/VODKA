@@ -41,7 +41,7 @@ fn rows24_rejects_cross_trial_measurements() {
 }
 
 fn enabled() -> bool {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return false;
     }
     *ACTIVE.get_or_init(|| {

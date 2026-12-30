@@ -49,11 +49,55 @@ fn shader_label(blob: Option<&str>) -> String {
     }
 }
 
+#[cfg(all(windows, target_arch = "x86_64", feature = "local-performance", not(feature = "continuation")))]
+#[path = "prepare_stream.rs"]
+mod prepare_stream;
+
 /// The offline host uses the selected hardware device. WARP uses the
 /// shader crate's direct creator and never enters this function.
 pub(crate) unsafe fn offline(desc: PipelineDesc<'_>) -> Result<ID3D12PipelineState> {
     #[cfg(feature = "diagnostics")]
     tracing::trace!(shaders = %shader_label(None), "offline pipeline: entering driver");
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    {
+        use crate::pipeline::{blobs, prepare_blobs as cache};
+        // The closed set of host descriptors is borrowed synchronously.
+        // Preserve a supplied blob or opaque stream exactly as received.
+        macro_rules! try_cache {
+            ($kind:literal, $ty:ident, $device:expr, $original:expr) => {{
+                let original = $original;
+                if original.CachedPSO.pCachedBlob.is_null()
+                    && original.CachedPSO.CachedBlobSizeInBytes == 0
+                    && let Some(name) = cache::name($kind)
+                {
+                    return blobs::pipeline(&name, $kind, |attempt| {
+                        let copy = super::with_cached(original, attempt.cached, |d, c| d.CachedPSO = c);
+                        let candidate = PipelineDesc::$ty($device, &copy);
+                        let before = std::time::Instant::now();
+                        // SAFETY: live host description and root, and the validated blob
+                        // survives this attempt. The regular driver fault guard still runs.
+                        let result = unsafe { create_inner(candidate, None, "offline") };
+                        cache::attempt(cache::Descriptor::$ty, attempt.cached.is_some(), result.is_ok(), before.elapsed());
+                        result
+                    });
+                }
+            }}
+        }
+        match &desc {
+            PipelineDesc::Compute(device, d) => try_cache!("compute", Compute, *device, *d),
+            PipelineDesc::Graphics(device, d) => try_cache!("graphics", Graphics, *device, *d),
+            #[cfg(target_arch = "x86_64")]
+            PipelineDesc::Stream(device, d) => {
+                // SAFETY: the host keeps the borrowed stream and all pointers
+                // live through the synchronous cache attempt and any retry.
+                if let Some(result) = unsafe { prepare_stream::try_create(device, d) } {
+                    return result;
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            PipelineDesc::Stream(..) => {}
+        }
+    }
     // SAFETY: the offline host keeps the descriptor and its data live.
     let result = unsafe { create_inner(desc, None, "offline") };
     #[cfg(feature = "diagnostics")]

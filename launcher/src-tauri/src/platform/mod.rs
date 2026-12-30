@@ -44,6 +44,8 @@ pub(crate) fn runtime_allowed(id: &str) -> bool {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Capabilities {
+    #[cfg(all(windows, feature = "windows-performance"))]
+    native_experiments: bool,
     update_mode: &'static str,
     archive: &'static str,
     profile: bool,
@@ -68,6 +70,8 @@ pub(crate) struct Capabilities {
 pub(crate) fn capabilities(base: &Path, c: &Config) -> Capabilities {
     let root = c.paths.larp_exe.parent().map(Path::to_owned);
     let facts = Capabilities {
+        #[cfg(all(windows, feature = "windows-performance"))]
+        native_experiments: native_experiments_available(),
         update_mode: if GITHUB_UPDATES { "github" } else { "manual" },
         archive: "",
         profile: true,

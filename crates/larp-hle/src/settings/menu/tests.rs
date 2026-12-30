@@ -405,6 +405,40 @@ fn waits_for_restart(key: &str, at: usize) {
     std::fs::remove_dir(root).unwrap();
 }
 
+#[cfg(all(windows, feature = "local-performance"))]
+#[test]
+fn local_native_f10_shows_the_launch_lock_and_preserves_saved_choices() {
+    let contents = "[picture]\nupscaler = dlss\nscaling_mode = 2/3\nframe_generation = 3x\nraw_reflections = on\n";
+    let mut s = open_menu();
+    s.file = file::File::parse(contents);
+    s.opts = crate::settings::options(&s.path, &s.file);
+    crate::settings::LocalNative(true).pin(&mut s.opts);
+    for (key, saved, effective) in [
+        ("upscaler", "dlss", "off"), ("scaling_mode", "2/3", "1/1"),
+        ("frame_generation", "3x", "off"), ("raw_reflections", "on", "off"),
+    ] {
+        let opt = option(&s, key).unwrap();
+        assert_eq!(opt.fixed_by(), Some("LARP_LOCAL_NATIVE"));
+        assert_eq!(opt.number(opt.written().unwrap()), effective);
+        assert_eq!(opt.wanted, opt.def.choice_index(saved));
+        assert_eq!(opt.running, opt.wanted);
+        if key == "scaling_mode" {
+            assert!(crate::settings::native_taau_scale(opt.def, opt.written()));
+        }
+        for action in [Action::Reset, Action::Step(1)] {
+            assert!(!change::edit(&mut s, Item::Option(key), action, Instant::now()));
+        }
+    }
+    select(&mut s, Tab::Graphics, Item::Option("upscaler"));
+    let v = s.menu.shown.as_ref().unwrap();
+    let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+    assert_eq!(row.control, Control::Fixed("TAAU".into()));
+    assert!(!v.info.reset && v.info.about.contains("Experimental locks native 3440×1440 (1/1)"));
+    assert!(!v.info.about.contains("LARP_UPSCALER"));
+    assert!(s.menu.pending.is_none());
+    assert_eq!(s.file.text(), contents);
+}
+
 #[test]
 fn native_taau_default_zero_is_distinct_from_an_explicit_native_scene() {
     use crate::console::{self, Console};

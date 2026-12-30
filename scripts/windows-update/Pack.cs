@@ -29,13 +29,18 @@ namespace VodkaPatch
             if (!Regex.IsMatch(build, @"\A[0-9a-f]{12}-[0-9]{14}\z"))
                 throw new ArgumentException("Expected a specific target build ID.");
 
-            string from = Path.Combine(output, "source-0.9.3"), to = Path.Combine(output, "target-0.9.4");
+#if UNIVERSAL
+            const string version = "0.9.5";
+#else
+            const string version = "0.9.4";
+#endif
+            string from = Path.Combine(output, "source-0.9.3"), to = Path.Combine(output, "target-" + version);
             string[] hashes = UpdateInputs.Prepare(args[0], args[1], from, to, args[4]);
             if (FileVersionInfo.GetVersionInfo(Path.Combine(from, Names[1])).ProductVersion != "0.9.3" ||
-                FileVersionInfo.GetVersionInfo(Path.Combine(to, Names[1])).ProductVersion != "0.9.4")
+                FileVersionInfo.GetVersionInfo(Path.Combine(to, Names[1])).ProductVersion != version)
                 throw new InvalidDataException("Launcher versions do not match the requested update.");
 
-            // Verify both pairs completely before writing either delta.
+            // Verify both pairs completely before writing any update metadata.
             var sources = new byte[Names.Length][];
             var targets = new byte[Names.Length][];
             string oldBuild = null;
@@ -63,6 +68,13 @@ namespace VodkaPatch
             {
                 string name = Names[i];
                 byte[] target = targets[i];
+#if UNIVERSAL
+                int pe = target.Length < 64 ? -1 : BitConverter.ToInt32(target, 60);
+                if (pe < 64 || pe > target.Length - 6 || BitConverter.ToUInt32(target, pe) != 0x4550 ||
+                    BitConverter.ToUInt16(target, pe + 4) != 0x8664)
+                    throw new InvalidDataException("Both new programs must be Windows x64 executables.");
+                payload.Add(String.Join(" ", name, target.Length, hashes[i + 2]));
+#else
                 // NSIS compresses the new launcher once. Both 0.9.3 editions
                 // can use it offline without carrying two large deltas.
                 if (i == 1)
@@ -91,6 +103,7 @@ namespace VodkaPatch
                     f.Write(patch, 0, patch.Length);
                 payload.Add(String.Join(" ", name, source.Length, hashes[i], target.Length, hashes[i + 2],
                     patch.Length, Delta.Hash(patch)));
+#endif
             }
             using (var file = new FileStream(Path.Combine(output, "pair.txt"), FileMode.CreateNew))
             using (var writer = new StreamWriter(file, Encoding.ASCII))

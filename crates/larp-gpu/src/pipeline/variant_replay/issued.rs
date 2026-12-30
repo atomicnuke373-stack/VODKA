@@ -367,7 +367,7 @@ impl Trial {
     ) -> Option<(&Arm,u32,bool)> {
         if !self.direct_groups_only || self.indirect_only() || !self.planned || threads
             || self.ledger.is_some() || self.late.is_some() || self.indirect.is_some()
-            || !live() || plan::measuring() || !crate::joint::active() || combined::mode()!=combined::Mode::Active
+            || !live() || plan::measuring() || !crate::joint::rendering() || combined::mode()!=combined::Mode::Active
         {
             return None;
         }
@@ -380,9 +380,18 @@ impl Trial {
         self.planned && self.late.is_none() && self.indirect.is_none()
             && source_of(self.program).is_some()
     }
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    pub(crate) fn owns_writer_arm(&self, arm: &Arm) -> bool {
+        self.fixed_writer() && self.ledger.is_none() && self.indirect_only()
+            && std::ptr::eq(&self.arms[2], arm)
+    }
     pub(crate) fn admit_indirect(&self, route: IndirectRoute, attempt: Option<&Attempt<'_>>) -> Option<bool> {
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        if self.fixed_writer() && (attempt.is_some() || self.ledger.is_some() || plan::measuring()) {
+            return None;
+        }
         if !self.indirect_only() || !witnessed(self.program) || !route.permits(self.program)
-            || !crate::joint::active() || combined::mode() != combined::Mode::Active
+            || !crate::joint::rendering() || combined::mode() != combined::Mode::Active
         {
             return None;
         }
@@ -397,6 +406,10 @@ impl Trial {
     // Select once, after the exact argument copy was successfully recorded.
     // The one ticket covers all physical parts and the group base restore.
     pub(crate) fn select_indirect(&self, measured: bool) -> Option<&Arm> {
+        #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+        if measured && self.fixed_writer() {
+            return None;
+        }
         if !self.indirect_only() || !witnessed(self.program)
             || measured != plan::measuring() || measured != self.ledger.is_some() {
             return None;
@@ -434,6 +447,63 @@ mod indirect_tests {
     const ROUTE:IndirectRoute=IndirectRoute {
         live:true,base:Some((1,6)),parts:Some((1,6)),n:2,original:false,scratch:true,bounded:None,
     };
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn local_guard_sat_excludes_prebind_measured_and_foreign_writer_arms() {
+        use super::super::BindSequence;
+        let make = |program| Trial {
+            sequence: BindSequence::default(), ledger: None, planned: true,
+            direct_groups_only: false, late: None,
+            announced: std::sync::atomic::AtomicBool::new(false), program, indirect: None,
+            arms: std::array::from_fn(|_| Arm { label: "", alternative: None }),
+        };
+        let original = IndirectRoute {
+            parts: None, n: 1, original: true, scratch: false, bounded: Some(Bound::Writer), ..ROUTE
+        };
+        for program in [plan::GATHER_0, plan::GATHER_19] {
+            let mut t = make(program);
+            let foreign = make(program);
+            assert!(t.fixed_writer() && t.indirect_only() && !t.direct_groups_only);
+            assert!(t.arm(false).is_none() && t.arm(true).is_none());
+            assert!(t.owns_writer_arm(&t.arms[2]));
+            assert!(!t.owns_writer_arm(&t.arms[3]));
+            assert!(!t.owns_writer_arm(&foreign.arms[2]));
+            assert!(t.select_indirect(false).is_none(), "missing candidate");
+            t.ledger = Some(Box::leak(Box::new(Ledger::default())));
+            assert!(!t.owns_writer_arm(&t.arms[2]));
+            let attempt = t.attempt(Opcode::Indirect).unwrap();
+            assert!(t.admit_indirect(original, Some(&attempt)).is_none());
+            assert!(t.select_indirect(true).is_none());
+            attempt.indirect();
+            assert_eq!(t.sequence.0.load(Relaxed), 0);
+            assert!(!t.announced.load(Relaxed));
+        }
+        assert!(!make(GI).fixed_writer());
+    }
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    #[test]
+    fn local_ray_masks_never_prebind_rotate_or_accept_an_unrelated_arm() {
+        use super::super::{ARMS, BindSequence};
+        let t = Trial {
+            sequence: BindSequence::default(), ledger: None, planned: true,
+            direct_groups_only: false, late: None,
+            announced: std::sync::atomic::AtomicBool::new(false),
+            program: plan::RAY_MASKS, indirect: None,
+            arms: std::array::from_fn(|_| Arm { label: "", alternative: None }),
+        };
+        assert!(t.fixed_writer() && t.indirect_only());
+        assert!(t.arm(false).is_none() && t.arm(true).is_none());
+        assert!(t.attempt(Opcode::Indirect).is_none());
+        assert!(t.select_indirect(true).is_none() && t.select_indirect(false).is_none());
+        assert_eq!(t.sequence.0.load(Relaxed), 0);
+        assert!(!t.announced.load(Relaxed));
+        let name = "compute 982f3cccd5c04294 trial 2";
+        for arm in 0..ARMS {
+            assert_eq!(label_matches(name, t.program, arm, true), arm == 2);
+        }
+        assert!(!label_matches(name, t.program ^ 1, 2, true));
+        assert!(!label_matches(name, t.program, 2, false));
+    }
     #[test]
     fn gather_requires_the_actual_group_base_and_full_scratch_route() {
         for id in [GI,0x940c_2635_dc13_12f4] {

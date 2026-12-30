@@ -96,7 +96,11 @@ pub(crate) fn on() -> bool {
 
 mod adapt;
 mod blob;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod local;
 mod trace;
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+mod wait_trace;
 #[cfg(feature = "compiler-trials")]
 mod cost;
 #[cfg(feature = "compiler-trials")]
@@ -411,8 +415,12 @@ fn deferring() -> bool {
 /// A frame the title presented (`crate::host`'s meter): with
 /// `LARP_DEFER_LISTS=auto`, tells [`adapt`], which may switch who translates.
 pub(crate) fn frame(now: std::time::Instant) {
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    wait_trace::frame(now);
     if on() {
         scheduling_line(now);
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        local::report();
         if let Some(shed) = adaptive_shed() {
             // Producers publish under DirectStorage/mip locks. Recount
             // sleepers here, outside those locks, even with no new lists.
@@ -2555,6 +2563,8 @@ pub(crate) struct Recording {
     placer: AtomicU64,
     /// When the title called for it to run ([`Called`]); none in a run without raw reflections.
     called: Option<Called>,
+    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+    activity: wait_trace::Activity,
 }
 
 /// When the title handed a recording to a queue, counted over all of them; 0 as long as it has not.
@@ -2682,12 +2692,15 @@ impl Inner {
 
 impl Recording {
     fn new(kind: u32) -> Self {
+        let trace = trace_us() != 0;
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let trace = trace || wait_trace::with_costs();
         Recording {
             #[cfg(feature = "compiler-trials")]
             cost_tag: AtomicU64::new(0),
             kind,
             inner: Mutex::new(Inner {
-                trace: (trace_us() != 0).then(Arc::<RecordingTrace>::default),
+                trace: trace.then(Arc::<RecordingTrace>::default),
                 ..Inner::default()
             }),
             done: AtomicBool::new(false),
@@ -2709,6 +2722,8 @@ impl Recording {
             chain_words: AtomicU64::new(0),
             placer: AtomicU64::new(0),
             called: crate::rrraw::ever_armed().then(Called::default),
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            activity: wait_trace::Activity::default(),
         }
     }
 
@@ -3035,6 +3050,10 @@ impl Recording {
                             // (Whoever began to wait meanwhile.)
                             wake |= inner.needs_wake(true, &self.waiters);
                         }
+                        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                        if wake {
+                            self.activity.published();
+                        }
                         self.done.store(true, Release);
                         drop(inner);
                         // Completion has already been published. A sleeping
@@ -3113,6 +3132,8 @@ impl Recording {
                         tracing = true;
                         t.resume(std::time::Instant::now());
                     }
+                    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                    self.activity.resumed(worker);
                     let existing_back = inner.back;
                     if existing_back != 0 {
                         back = existing_back as This;
@@ -3161,6 +3182,12 @@ impl Recording {
             // (A global table is read under [`reading`], at each draw.)
             #[cfg(feature = "compiler-trials")]
             let probe = if tracing { clock24::mode() } else { None };
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            let probe = if tracing && probe.is_none() && wait_trace::with_commands() {
+                Some(clock24::Mode::Wall)
+            } else {
+                probe
+            };
             let start = tracing.then(trace::Start::now);
             #[cfg(feature = "compiler-trials")]
             let (calls, closed) = if let Some(mode) = probe {
@@ -3335,6 +3362,8 @@ fn early_large_enabled(by_size: bool, asked: Option<&str>) -> bool {
 
 fn start() {
     let n = threads();
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    local::arm();
     #[cfg(feature = "compiler-trials")]
     cost::arm();
     #[cfg(feature = "compiler-trials")]
@@ -3640,9 +3669,18 @@ fn promote_pending_under(
         if reserve.constrained() { ready.takers(room) } else { promoted.min(ready.idle) }
     };
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
-        pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+        order_pending(pending, by_size);
     }
-    if pending.len() >= 16 {
+    const RANKED_FROM: usize = 16;
+    if pending.len() >= RANKED_FROM {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        if pending.len() <= local::RANKS && local::mode().rank {
+            let ranks = local::ranks(pending);
+            let mut slots = [const { None }; local::RANKS];
+            return promote_ranked(
+                queue, workers_first, &mut slots[..pending.len()], |rec| ranks.first(rec), wake,
+            );
+        }
         // Pending holds the pointers live. Rank duplicates by their first slot.
         let mut ranks = crate::host::FastMap::default();
         ranks.reserve(pending.len());
@@ -3650,27 +3688,13 @@ fn promote_pending_under(
             ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
         }
         let mut slots = vec![None; pending.len()];
-        let mut ready = held(queue);
-        for _ in 0..ready.queue.len() {
-            let rec = ready.queue.pop_front().unwrap();
-            if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
-                && !rec.done() && slots[rank].is_none()
-            {
-                slots[rank] = Some(rec);
-            } else {
-                ready.queue.push_back(rec);
-            }
-        }
-        let mut ordered = slots.iter_mut().filter_map(Option::take);
-        let first = if workers_first { None } else { ordered.next() };
-        let mut remaining = 0;
-        for rec in ordered.rev() {
-            ready.queue.push_front(rec);
-            remaining += 1;
-        }
-        return (first, wake(&ready, remaining));
+        return promote_ranked(
+            queue, workers_first, &mut slots, |rec| ranks.get(&(Arc::as_ptr(rec) as usize)).copied(), wake,
+        );
     }
-    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    // Each pending recording can move once. Keep the entire short
+    // branch inline so growing a vector cannot stall the ready queue.
+    let mut promoted = smallvec::SmallVec::<[Arc<Recording>; RANKED_FROM]>::new();
     let mut ready = held(queue);
     if ready.queue.is_empty() {
         return (None, 0);
@@ -3693,6 +3717,45 @@ fn promote_pending_under(
     (first, wake)
 }
 
+fn order_pending(pending: &mut [Arc<Recording>], by_size: bool) {
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if pending.len() <= local::RANKS && local::mode().rank {
+        local::order(pending, by_size);
+        return;
+    }
+    pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+}
+
+// Ordinary and bounded rank tables share the same locked moves and
+// wake count. The rank is only a lookup in the frozen pending slice.
+fn promote_ranked(
+    queue: &Mutex<ReadyQueue>,
+    workers_first: bool,
+    slots: &mut [Option<Arc<Recording>>],
+    find: impl Fn(&Arc<Recording>) -> Option<usize>,
+    wake: impl FnOnce(&ReadyQueue, usize) -> usize,
+) -> (Option<Arc<Recording>>, usize) {
+    let mut ready = held(queue);
+    for _ in 0..ready.queue.len() {
+        let rec = ready.queue.pop_front().unwrap();
+        if let Some(rank) = find(&rec)
+            && !rec.done() && slots[rank].is_none()
+        {
+            slots[rank] = Some(rec);
+        } else {
+            ready.queue.push_back(rec);
+        }
+    }
+    let mut ordered = slots.iter_mut().filter_map(Option::take);
+    let first = if workers_first { None } else { ordered.next() };
+    let mut remaining = 0;
+    for rec in ordered.rev() {
+        ready.queue.push_front(rec);
+        remaining += 1;
+    }
+    (first, wake(&ready, remaining))
+}
+
 // Only remove a live queue entry from this batch. Running jobs can
 // change size during promotion, and copies sort ahead of graphics, so
 // pending.last() alone need not be the smallest available job.
@@ -3708,25 +3771,46 @@ fn claim_pending(
     }
     // The smallest is usually still queued. Avoid a search of READY
     // for every larger entry while holding the worker admission lock.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if smallest && local::mode().reuse {
+        let index = local::lightest(ready, pending)?;
+        return ready.remove(index);
+    }
     if smallest && let Some(lightest) = pending.iter().min_by_key(|r| r.remaining_work())
         && let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, lightest))
     {
         return ready.remove(pos);
     }
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    if local::eligible(ready.len(), pending.len()) && local::mode().lookup {
+        let index = local::claim(ready, pending, smallest)?;
+        return ready.remove(index);
+    }
+    let index = pending_position(pending, smallest, |rec, _| ready.iter().position(|r| Arc::ptr_eq(r, rec)))?;
+    ready.remove(index)
+}
+
+// Compare live work in pending order. Only pointer membership uses an
+// index, and the owner removes exactly one item after selection returns.
+fn pending_position(
+    pending: &[Arc<Recording>],
+    smallest: bool,
+    mut find: impl FnMut(&Arc<Recording>, usize) -> Option<usize>,
+) -> Option<usize> {
     let mut best = None;
-    for rec in pending {
+    for (at, rec) in pending.iter().enumerate() {
         let size = if smallest { rec.remaining_work() } else { 0 };
         if best.is_some_and(|(_, weight)| size >= weight) {
             continue;
         }
-        if let Some(pos) = ready.iter().position(|r| Arc::ptr_eq(r, rec)) {
+        if let Some(pos) = find(rec, pending.len() - 1 - at) {
             best = Some((pos, size));
             if size == 0 {
                 break;
             }
         }
     }
-    ready.remove(best?.0)
+    Some(best?.0)
 }
 
 // Resolve only completed slots, compacting in place. Null direct slots
@@ -4136,7 +4220,10 @@ impl Batch {
         };
         #[cfg(feature = "compiler-trials")]
         cost::seal(&slots, &placed, wall.map(batch_wall::Ticket::id));
-        let closed = (trace_us() != 0).then(std::time::Instant::now);
+        let timed = trace_us() != 0;
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let timed = timed || wait_trace::enabled();
+        let closed = timed.then(std::time::Instant::now);
         let closed_us = closed.map_or(0, |t| t.saturating_duration_since(began).as_micros() as u64);
         Batch {
             out, slots, pending, priority, placed, placer, lists: lists.len(), began, closed_us,
@@ -4319,9 +4406,21 @@ impl Batch {
         let Batch { out, slots, pending, priority, placed, placer: _, lists, began, closed_us, .. } = self;
         let (lists, began, closed_us) = (*lists, *began, *closed_us);
         let mut out = std::mem::take(out);
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let mut host_phase = crate::cardzones::hold_overlap::timeline::open();
         let thin_t0 = if steal { began } else { std::time::Instant::now() };
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let mut detail = wait_trace::begin();
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let detailed = detail.is_some();
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let mut inline_peak = wait_trace::Peak::default();
         #[cfg(feature = "compiler-trials")]
-        let entered = wall.map(|_| if steal { std::time::Instant::now() } else { thin_t0 });
+        let precise = wall.is_some();
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let precise = precise || detailed;
+        #[cfg(feature = "compiler-trials")]
+        let entered = precise.then(|| if steal { std::time::Instant::now() } else { thin_t0 });
         #[cfg(feature = "compiler-trials")]
         let mut parts = batch_wall::Parts::default();
         #[cfg(feature = "compiler-trials")]
@@ -4338,6 +4437,9 @@ impl Batch {
         let mut prefix = Prefix::default();
         let mut send_us = 0;
         let threshold = trace_us();
+        let timed = threshold != 0;
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let timed = timed || detailed;
         let by_size = largest_first();
         let demand_boost = priority_mode() == PriorityMode::Demand;
         let mut inline_us = 0u64;
@@ -4356,14 +4458,18 @@ impl Batch {
                 }
             }
             let mut run_inline = |rec: Arc<Recording>| {
-                let start = (threshold != 0).then(std::time::Instant::now);
+                let start = timed.then(std::time::Instant::now);
                 rec.run_guarded();
                 if let Some(start) = start {
                     let elapsed = start.elapsed();
                     inline_us += elapsed.as_micros() as u64;
                     #[cfg(feature = "compiler-trials")]
-                    if wall.is_some() {
+                    if precise {
                         parts.inline_ns += elapsed.as_nanos() as u64;
+                    }
+                    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                    if detailed {
+                        inline_peak.observe(&rec, elapsed);
                     }
                     inline_lists += 1;
                 }
@@ -4372,8 +4478,15 @@ impl Batch {
             // including speculative work uncapped by this deferred submission.
             // Rollback retains the original eager first claim.
             let smallest = steal_smallest();
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            let promotion = wait_trace::start(&detail);
             let (mut first, wake) = promote_pending(pending, &READY, by_size, smallest || !steal);
             wake_workers(wake);
+            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+            if let (Some(d), Some(start)) = (&mut detail, promotion) {
+                d.promote = start.elapsed();
+                d.wake = wake;
+            }
             // Held recordings of less than a chunk between them: translated
             // here, sooner than a thread of ours wakes for them.
             if steal && first.is_none() && (1..=CHUNK as u64).contains(&placed.free_words) {
@@ -4407,6 +4520,10 @@ impl Batch {
                         flush(&out[..prefix.written]);
                         let stop = std::time::Instant::now();
                         send_us = stop.saturating_duration_since(start).as_micros() as u64;
+                        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                        if let Some(d) = &mut detail {
+                            d.prefix_offered = prefix.written;
+                        }
                         #[cfg(feature = "compiler-trials")]
                         if wall.is_some() {
                             parts.send = Some((start, stop));
@@ -4418,6 +4535,8 @@ impl Batch {
                     continue;
                 }
                 if check_ready {
+                    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                    let claim = wait_trace::start(&detail);
                     let claimed = {
                         let mut ready = held(&READY);
                         // Retry after a completion if workers are still waking.
@@ -4428,6 +4547,10 @@ impl Batch {
                             ACTIVE_WORKERS.load(Acquire), LIVE_WORKERS.load(Acquire),
                         )
                     };
+                    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                    if let (Some(d), Some(start)) = (&mut detail, claim) {
+                        d.claim += start.elapsed();
+                    }
                     if let Some(rec) = claimed {
                         check_ready = true;
                         run_inline(rec);
@@ -4437,7 +4560,13 @@ impl Batch {
                 // A list left open that nothing follows in: closed here,
                 // while the threads translate, in place of a wait.
                 if let Some(rec) = placed.seal.pop() {
+                    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                    let seal = wait_trace::start(&detail);
                     Self::seal(&rec);
+                    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                    if let (Some(d), Some(start)) = (&mut detail, seal) {
+                        d.seal += start.elapsed();
+                    }
                     continue;
                 }
                 if pending.is_empty() {
@@ -4449,7 +4578,7 @@ impl Batch {
                         let inner = held(&rec.inner);
                         if !settled_unlocked(rec, &inner, placer) {
                             #[cfg(feature = "compiler-trials")]
-                            let settle = wall.map(|_| std::time::Instant::now());
+                            let settle = precise.then(std::time::Instant::now);
                             rec.wait_for_change(inner, true, std::time::Duration::from_millis(2));
                             #[cfg(feature = "compiler-trials")]
                             if let Some(start) = settle {
@@ -4477,22 +4606,40 @@ impl Batch {
                     SUBMIT_SPIN.with_borrow_mut(|spin| {
                         let us = spin.get_or_insert_with(|| Spin::new(most)).next(most);
                         if us != 0 {
+                            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                            let spin_start = wait_trace::start(&detail);
                             let came = spin_until(us, || target.done() || gap.is_some() && target.cut.load(Acquire));
                             spin.as_mut().unwrap().ended(came, most);
+                            #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                            if let (Some(d), Some(start)) = (&mut detail, spin_start) {
+                                d.spin += start.elapsed();
+                            }
                         }
                     });
                 }
+                #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                let locking = wait_trace::start(&detail);
                 let inner = held(&target.inner);
+                #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                if let (Some(d), Some(start)) = (&mut detail, locking) {
+                    d.target_lock += start.elapsed();
+                }
                 if !target.done() && !(gap.is_some() && target.cut.load(Acquire)) {
                     let candidate = tail_boost().map(|tail| (tail, target.owner.load(Acquire)));
-                    let start = (threshold != 0).then(std::time::Instant::now);
+                    #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                    let owner = if detailed { target.owner.load(Relaxed) } else { 0 };
+                    let start = timed.then(std::time::Instant::now);
                     let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                     if let Some(start) = start {
                         let elapsed = start.elapsed();
                         sleep_us += elapsed.as_micros() as u64;
                         #[cfg(feature = "compiler-trials")]
-                        if wall.is_some() {
+                        if precise {
                             parts.sleep_ns += elapsed.as_nanos() as u64;
+                        }
+                        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+                        if let Some(d) = &mut detail {
+                            d.wait(target, start, elapsed, owner, notified, gap.is_some());
                         }
                         waits += 1;
                     }
@@ -4507,6 +4654,8 @@ impl Batch {
                 }
             }
         }
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        let sealing = wait_trace::start(&detail);
         drop(priority.take());
         if carriers::on() {
             // No list of ours goes to the queue open: those left open for
@@ -4520,6 +4669,10 @@ impl Batch {
                     Self::seal(rec);
                 }
             }
+        }
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        if let (Some(d), Some(start)) = (&mut detail, sealing) {
+            d.seal += start.elapsed();
         }
         let late = threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold);
         #[cfg(feature = "compiler-trials")]
@@ -4547,6 +4700,17 @@ impl Batch {
         let end = std::time::Instant::now();
         let total_us = (end.saturating_duration_since(thin_t0).as_micros() as u64).saturating_sub(send_us);
         crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        if let Some(edge) = &mut host_phase {
+            edge.step(crate::cardzones::hold_overlap::timeline::Phase::Finish);
+        }
+        #[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+        if let (Some(d), Some(entered)) = (detail, entered) {
+            d.complete(
+                slots, !steal, began, entered, end, total_us, closed_us, send_us, &parts,
+                lists, incomplete, out.len(), inline_lists, inline_peak, waits, tail_boosts,
+            );
+        }
         #[cfg(feature = "compiler-trials")]
         if let (Some(wall), Some(entered)) = (wall, entered) {
             wall.complete(!steal, began, entered, end, std::time::Instant::now(), total_us, parts);

@@ -22,15 +22,14 @@ function modsLocked(): boolean {
 
 async function refreshMods(): Promise<void> {
   const id = ++state.modsRequest
-  const root = state.config.paths.larpExe
-  const extra = state.config.paths.modsDir
+  const paths = JSON.stringify(state.config.paths)
   try {
     const [next, profiles] = await Promise.all([
       invoke<ModList>('list_mods', { config: state.config }),
       invoke<ModProfiles>('list_mod_profiles').catch(() => null),
     ])
     next.profiles = profiles
-    if (id !== state.modsRequest || root !== state.config.paths.larpExe || extra !== state.config.paths.modsDir) return
+    if (id !== state.modsRequest || paths !== JSON.stringify(state.config.paths)) return
     state.mods = next
     if (state.tab === 'Mods') views.renderPane()
   } catch (error) {
@@ -161,8 +160,10 @@ let progress = ''
 
 function renderModsPage(): string {
   const locked = modsLocked()
-  const existing = renderMods(state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, locked, { checks, progress })
-  return renderMarket(existing, locked)
+  // A search, gallery or source update doesn't need the installed switches and profiles.
+  return renderMarket(() => renderMods(
+    state.mods, state.config.paths.modsDir, state.config.launch.disableNativeMods, locked, { checks, progress },
+  ), locked)
 }
 
 function repositoryDialog(path: string, source?: ModSource | null): Promise<{ repo: string | null; version: string } | undefined> {
@@ -253,7 +254,7 @@ const modsPage: Page = {
   render: renderModsPage, restoreFocus: true,
   mounted() {
     wireModKeys()
-    mountMarket({ change: changeMods, blocked: modsLocked })
+    mountMarket({ change: changeMods, blocked: modsLocked, refreshInventory: refreshMods })
   },
 }
 

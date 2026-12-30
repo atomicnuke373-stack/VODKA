@@ -20,6 +20,8 @@ mod display;
 mod hardware;
 pub(crate) use display::{displays, primary_display};
 pub(crate) use hardware::detect;
+#[cfg(feature = "windows-performance")]
+pub(crate) use hardware::native_experiments_available;
 pub(crate) use paths::*;
 
 use crate::config::Config;

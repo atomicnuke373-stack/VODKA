@@ -85,6 +85,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "ultimateEdition": false, "viceCityPack": false,
             "dlssPreset": "default", "rrPreset": "auto", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
+            "performanceProfile": "standard",
             "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": true,
             "gameLanguage": "auto", "ultrawide": false, "noLetterbox": false, "disableNativeMods": false,
             "allowTearing": true, "vsync": false, "asyncCompute": true,
@@ -98,6 +99,8 @@ fn empty_config_has_the_windows_wire_defaults() {
     }"#,
     )
     .unwrap();
+    #[cfg(feature = "local-performance")]
+    { defaults["launch"]["performanceProfile"] = json!("experimental"); }
     assert_eq!(to_value(Config::default()).unwrap(), defaults);
     // Deserializing a legacy file leaves the migration pending until Config::load.
     defaults["rainFixDefaultV090"] = json!(false);

@@ -112,6 +112,21 @@ namespace VodkaPatch
             Check(before, after);
             Stage(from, before);
             Stage(to, after);
+#if UNIVERSAL
+            // Only names from the pinned archive, already checked byte-for-byte
+            // against the new package, are copied to the isolated test fixture.
+            // The update carries a short list of their hashes, never their bytes.
+            using (var fs = new FileStream(Path.Combine(Path.GetDirectoryName(from), "shaders.txt"), FileMode.CreateNew))
+            using (var writer = new StreamWriter(fs, System.Text.Encoding.ASCII))
+                foreach (var file in before.Where(e => e.Key.StartsWith("shader-replace/", StringComparison.Ordinal)))
+                {
+                    string path = Path.Combine(from, file.Key);
+                    Directory.CreateDirectory(Path.GetDirectoryName(path));
+                    using (var shader = new FileStream(path, FileMode.CreateNew))
+                        shader.Write(file.Value, 0, file.Value.Length);
+                    writer.WriteLine("{0} {1} {2}", file.Key, file.Value.Length, Delta.Hash(file.Value));
+                }
+#endif
             return new[] { Delta.Hash(before[Programs[0]]), Delta.Hash(before[Programs[1]]),
                            Delta.Hash(after[Programs[0]]), Delta.Hash(after[Programs[1]]) };
         }

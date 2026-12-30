@@ -30,8 +30,8 @@ impl Snapshot {
         let held = key.0 != 0 && s.kept_list == key.0 && s.host_pipeline == pso
             && s.host_roots[0] == root && pso != 0 && root != 0
             && p.pso_unk.is_some() && p.root_unk.is_some()
-            && s.kept_ptrs.contains(&pso) && s.kept_ptrs.contains(&root)
-            && s.noted_pipelines.contains(&pso);
+            && s.held_object(pso) && s.held_object(root)
+            && s.named_pipeline(pso);
         let clean = !s.pending_replay && !s.dirty_targets && s.inherited == 0
             && s.topology_set && s.host_topology == Some(4)
             && s.targets_set && s.targets.iter().any(|&t| t != 0)

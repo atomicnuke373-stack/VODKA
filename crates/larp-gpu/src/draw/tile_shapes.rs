@@ -53,7 +53,7 @@ fn accept(value: impl Fn(&str) -> Option<std::ffi::OsString>, mixed: bool, host:
 }
 static ACTIVE: OnceLock<bool> = OnceLock::new();
 fn enabled() -> bool {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return false;
     }
     *ACTIVE.get_or_init(|| {

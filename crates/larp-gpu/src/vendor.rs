@@ -9,6 +9,25 @@ pub(crate) const AMD: u32 = 0x1002;
 pub(crate) const NVIDIA: u32 = 0x10de;
 const INTEL: u32 = 0x8086;
 
+#[cfg(all(test, windows, feature = "local-performance", not(any(feature = "continuation", feature = "diagnostics"))))]
+pub(crate) fn local_descriptor_adapter(vendor: u32, device: u32) -> bool {
+    vendor == NVIDIA && device == 0x2c05
+}
+
+/// The precompiled mesh database is specific to this device and UMD (621.47).
+#[cfg(all(feature = "local-performance", vodka_local_mesh_db))]
+pub(crate) fn matches_mesh_db(vendor: u32, device: u32, driver: Option<u64>) -> bool {
+    const UMD: u64 = (32 << 48) | (16 << 16) | 2147;
+    vendor == NVIDIA && device == 0x2c05 && driver == Some(UMD)
+}
+
+#[cfg(all(windows, feature = "local-performance", not(feature = "continuation")))]
+pub(crate) fn uses_preparation_cache() -> bool {
+    let host = policy();
+    selected() && host.vendor == Vendor::Nvidia && host.device_id == 0x2c05
+        && host.driver_version == Some((32u64 << 48) | (16 << 16) | 2147)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Vendor {
     Nvidia,
@@ -1455,6 +1474,20 @@ mod tests {
         );
     }
 
+    #[cfg(all(feature = "local-performance", vodka_local_mesh_db))]
+    #[test]
+    fn mesh_db_requires_the_exact_device_and_driver() {
+        let version = 0x0020_0000_0010_0863;
+        assert!(matches_mesh_db(NVIDIA, 0x2c05, Some(version)));
+        for other in [AMD, INTEL, 0] {
+            assert!(!matches_mesh_db(other, 0x2c05, Some(version)));
+        }
+        assert!(!matches_mesh_db(NVIDIA, 0x2c04, Some(version)));
+        for other in [None, Some(0), Some(version - 1), Some(version + 1)] {
+            assert!(!matches_mesh_db(NVIDIA, 0x2c05, other));
+        }
+    }
+
     #[test]
     fn only_vendor_module_selects_host_policy() {
         use std::{fs, path::Path};
@@ -1704,6 +1737,19 @@ mod tests {
                 "if crate::vendor::Vendor::from(desc.VendorId) != crate::vendor::Vendor::Amd",
             ),
             ("host.rs", "if policy.vendor == crate::vendor::Vendor::Nvidia {"),
+            // The adapter given to the native plan, beside the published policy.
+            (
+                "host.rs",
+                "desc.VendorId, desc.DeviceId, umd, wave == Some(32) && o1.WaveOps.as_bool(), !on_wine(),",
+            ),
+            (
+                "continuation.rs",
+                "let device_ok = crate::vendor::Vendor::from(vendor) == crate::vendor::Vendor::Nvidia && wave32",
+            ),
+            (
+                "continuation.rs",
+                "let compatible = !crate::host::on_wine() && !crate::dlss::external_requested()",
+            ),
             // Vendor-specific SDK eligibility and replay adapter verification.
             (
                 "dlss.rs",

@@ -10,6 +10,10 @@ use std::{
 use windows::Win32::Graphics::Direct3D12::{ID3D12PipelineState, ID3D12RootSignature};
 use windows::core::{Interface, IUnknown};
 
+#[cfg(all(feature = "local-performance", vodka_ground_rows))]
+#[path = "ground_rows.rs"]
+mod ground_rows;
+
 pub(crate) const MESH: u64 = 0xda22_b2ad_fd4f_76d3;
 const PS: &str = "d4f7cbbbf181e452";
 const KEY: &str = "30371bda1c6d00511055bca062a667ac";
@@ -70,7 +74,7 @@ fn same_body(signed: &[u8], generated: &[u8]) -> bool {
 
 enum Image {
     Sidecar(Box<[u8]>),
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     LocalRows,
 }
 
@@ -109,7 +113,7 @@ impl Request {
         }
     }
 
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     fn local_rows(pin: Pin) -> Self {
         Self {
             pin, image: Image::LocalRows, labels: Default::default(), indirect: Default::default(),
@@ -120,7 +124,7 @@ impl Request {
     fn fixed(&self) -> bool {
         match &self.image {
             // A failed live check must never turn this into a timing request.
-            #[cfg(feature = "continuation")]
+            #[cfg(feature = "native-profile")]
             Image::LocalRows => true,
             Image::Sidecar(_) => plan::fixed_exports().is_some_and(|r| std::ptr::eq(r, self)),
         }
@@ -131,7 +135,7 @@ impl Request {
             Image::Sidecar(bytes) => {
                 (checked(self.pin, bytes) && same_body(bytes, generated)).then_some(bytes.as_ref())
             }
-            #[cfg(feature = "continuation")]
+            #[cfg(feature = "native-profile")]
             Image::LocalRows => {
                 // Require every byte of the player's own regeneration,
                 // including its original DXBC signature. Never patch it.
@@ -142,7 +146,7 @@ impl Request {
     }
 }
 
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 fn release_pin(rows: &[Pin]) -> Option<Pin> {
     let pin = select(rows, "rows ea6f56495dda8e05d60905b58544a716bd579c487aebb7815e809f3aa7766d55")?;
     (pin.size == 14749 && pin.signature == 0x0276bcc91a1e32f3c65470c29707da1e
@@ -150,21 +154,30 @@ fn release_pin(rows: &[Pin]) -> Option<Pin> {
         .then_some(pin)
 }
 
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 fn release_host(native: bool, device: u32, driver: Option<u64>) -> bool {
     native && device == 0x2c05 && driver == Some(0x0020_0000_0010_0863)
 }
 
-#[cfg(feature = "continuation")]
+#[cfg(feature = "native-profile")]
 fn release_active() -> bool {
     // enabled() is published only after the exact eight-program release
     // inventory and native adapter were verified at gameplay device creation.
-    crate::continuation::enabled() && crate::joint::active() && plan::installed()
-        && !plan::measuring() && !crate::cardzones::times() && !crate::joint::pixel_promoted()
+    crate::continuation::enabled() && crate::joint::rendering() && plan::installed()
+        && !plan::measuring() && release_observation_allowed() && !crate::joint::measuring_pixel_promotion()
 }
 
-#[cfg(feature = "continuation")]
-fn release_request() -> Option<&'static Request> {
+#[cfg(feature = "native-profile")]
+fn release_observation_allowed() -> bool {
+    #[cfg(feature = "local-performance")]
+    if crate::local_performance::combined::profiling() {
+        return true;
+    }
+    !crate::cardzones::times()
+}
+
+#[cfg(feature = "native-profile")]
+pub(super) fn release_request() -> Option<&'static Request> {
     static REQUEST: std::sync::OnceLock<Request> = std::sync::OnceLock::new();
     if !release_active() || plan::pixels() || plan::mesh().is_some()
         || plan::fixed_exports().is_some() || !crate::vendor::selected()
@@ -180,7 +193,7 @@ fn release_request() -> Option<&'static Request> {
 }
 
 pub(super) fn read(path: &Path, row: &str) -> Option<Request> {
-    if cfg!(feature = "continuation") {
+    if cfg!(feature = "native-profile") {
         return None;
     }
     let pin = select(REVIEWED, row)?;
@@ -202,6 +215,8 @@ pub(crate) struct Trial {
     request: &'static Request,
     ordinal: usize,
     issued: [AtomicBool; 4],
+    #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+    pub(crate) grouped_road: bool,
     pub(crate) base: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     pub(crate) next: Compiled,
@@ -209,9 +224,9 @@ pub(crate) struct Trial {
 }
 
 fn supported(fixed: bool) -> bool {
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     let mode = fixed && release_active();
-    #[cfg(not(feature = "continuation"))]
+    #[cfg(not(feature = "native-profile"))]
     let mode = if fixed {
         crate::joint::fixed_geometry() && !plan::measuring()
     } else {
@@ -220,7 +235,7 @@ fn supported(fixed: bool) -> bool {
     mode && combined::mode() == combined::Mode::Active
         && !crate::joint::auditing()
         // Window placement is an isolation constraint for laboratory replays only.
-        && (cfg!(feature = "continuation") || !crate::gamedisplay::memory_enabled())
+        && (cfg!(feature = "native-profile") || !crate::gamedisplay::memory_enabled())
         && !crate::rrraw::configured() && !crate::rrraw::armed()
         && !crate::meshdrain::on()
         && selection::idle_host_allowed(
@@ -264,6 +279,10 @@ impl Trial {
         let seen = &self.issued[2 * usize::from(indirect) + usize::from(switched)];
         if !seen.load(Relaxed) && !seen.swap(true, Relaxed) {
             let id = self.ordinal;
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            if switched && indirect && self.grouped_road {
+                tracing::info!(id, "local grouped road pixel issued");
+            }
             if indirect {
                 tracing::info!("mesh-exports-v1 indirect issued id={id} changed={switched}");
             } else {
@@ -271,6 +290,21 @@ impl Trial {
             }
         }
     }
+}
+
+fn distinct_identity(next: usize, ordinary: usize, root: Option<usize>) -> bool {
+    next != 0 && ordinary != 0 && next != ordinary && root.is_none_or(|r| r != 0 && next != r)
+}
+
+// A candidate must pass creation and object identity. A failed attempt
+// leaves the verified mesh image and original pixel bytes available.
+fn choose_pixel<T>(
+    stock: &[u8], candidate: Option<&[u8]>, mut create: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<(T, bool)> {
+    if let Some(pixel) = candidate && let Some(next) = create(pixel) {
+        return Some((next, true));
+    }
+    create(stock).map(|next| (next, false))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -285,14 +319,14 @@ pub(crate) fn build(
     fallback: bool,
     normal: &ID3D12PipelineState,
     root: &ID3D12RootSignature,
-    make: impl FnOnce(&[u8], &[u8]) -> Option<(ID3D12PipelineState, Arc<str>)>,
+    mut make: impl FnMut(&[u8], &[u8]) -> Option<(ID3D12PipelineState, Arc<str>)>,
 ) -> Option<Arc<Trial>> {
     if key != KEY {
         return None;
     }
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     let request = release_request()?;
-    #[cfg(not(feature = "continuation"))]
+    #[cfg(not(feature = "native-profile"))]
     let request = plan::exports().or_else(plan::fixed_exports)?;
     let fixed = request.fixed();
     let ordinal = request.builds.fetch_add(1, Relaxed);
@@ -319,20 +353,46 @@ pub(crate) fn build(
         if original != projected {
             return None;
         }
-        // Keep the exact authored pixel slice from the ordinary creation.
-        let (pso, name) = make(signed, ps)?;
-        let unknown = pso.cast::<IUnknown>().ok()?;
-        if normal.as_raw().is_null() || root.as_raw().is_null() || pso.as_raw().is_null()
-            || pso.as_raw() == normal.as_raw() || unknown.as_raw() == normal.cast::<IUnknown>().ok()?.as_raw()
-            || (cfg!(feature = "continuation") && unknown.as_raw() == root.cast::<IUnknown>().ok()?.as_raw())
-        {
-            return None;
-        }
-        let next = Compiled { pso, unknown, first: FirstBind::default() };
+        // LocalRows has already passed the native plan, live adapter,
+        // stock PSO, ABI, root, state and signed mesh checks above.
+        #[cfg(all(feature = "local-performance", vodka_ground_rows))]
+        let local_road = fixed && matches!(&request.image, Image::LocalRows)
+            && crate::local_performance::combined::approved();
+        #[cfg(all(feature = "local-performance", vodka_ground_rows))]
+        let candidate = ground_rows::candidate(local_road, ps);
+        #[cfg(not(all(feature = "local-performance", vodka_ground_rows)))]
+        let candidate = None;
+        let ((next, name), _grouped_road) = choose_pixel(ps, candidate, |pixel| {
+            let (pso, name) = make(signed, pixel)?;
+            if normal.as_raw().is_null() || root.as_raw().is_null() || pso.as_raw().is_null()
+                || pso.as_raw() == normal.as_raw()
+            {
+                return None;
+            }
+            let unknown = pso.cast::<IUnknown>().ok()?;
+            let ordinary_id = normal.cast::<IUnknown>().ok()?;
+            let root_id = if cfg!(feature = "native-profile") {
+                Some(root.cast::<IUnknown>().ok()?)
+            } else { None };
+            if !distinct_identity(
+                unknown.as_raw() as usize, ordinary_id.as_raw() as usize,
+                root_id.as_ref().map(|r| r.as_raw() as usize),
+            ) {
+                return None;
+            }
+            Some((Compiled { pso, unknown, first: FirstBind::default() }, name))
+        })?;
         let trial = Arc::new(Trial {
             request, ordinal, issued: [const { AtomicBool::new(false) }; 4],
+            #[cfg(all(feature = "local-performance", not(feature = "continuation")))]
+            grouped_road: _grouped_road,
             base: normal.clone(), root: root.clone(), next, name,
         });
+        #[cfg(all(feature = "local-performance", vodka_ground_rows))]
+        if local_road {
+            tracing::info!(id = ordinal, verified = candidate.is_some(), grouped = _grouped_road,
+                "local road pixel selection");
+        }
         tracing::info!(
             "mesh-exports-v1 ready id={ordinal} mode={} mesh={MESH:016x} pixel={PS} pso={KEY} body={} signed={}",
             pin.mode, pin.body, pin.signed,
@@ -370,7 +430,35 @@ pub(super) fn test_request() -> Request {
 mod tests {
     use super::*;
 
-    #[cfg(feature = "continuation")]
+    #[test]
+    fn mesh_exports_road_retry_checks_identity_on_both_attempts() {
+        let stock = [17u8];
+        let grouped = [42u8];
+        let attempt = |candidate: Option<usize>, original: Option<usize>| {
+            let mut calls = Vec::new();
+            let selected = choose_pixel(&stock, Some(&grouped), |ps| {
+                calls.push(ps[0]);
+                let id = (if ps == grouped.as_slice() { candidate } else { original })?;
+                distinct_identity(id, 1, Some(2)).then_some(id)
+            });
+            (calls, selected)
+        };
+        assert_eq!(attempt(Some(3), Some(4)), (vec![42], Some((3, true))));
+        assert!(!distinct_identity(3, 0, Some(2)));
+        assert!(!distinct_identity(3, 1, Some(0)));
+        for bad in [None, Some(0), Some(1), Some(2)] {
+            assert_eq!(attempt(bad, Some(4)), (vec![42, 17], Some((4, false))));
+            assert_eq!(attempt(None, bad), (vec![42, 17], None));
+        }
+        let mut calls = Vec::new();
+        let selected = choose_pixel(&stock, None, |ps| {
+            calls.push(ps[0]);
+            Some(4)
+        });
+        assert_eq!((calls, selected), (vec![17], Some((4, false))));
+    }
+
+    #[cfg(feature = "native-profile")]
     #[test]
     fn mesh_exports_release_requires_exact_native_host_and_only_reviewed_rows() {
         let driver = Some(0x0020_0000_0010_0863);
@@ -394,7 +482,7 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "continuation")]
+    #[cfg(feature = "native-profile")]
     #[test]
     fn mesh_exports_release_has_no_timing_or_file_fallback() {
         let local = Request::local_rows(release_pin(REVIEWED).unwrap());

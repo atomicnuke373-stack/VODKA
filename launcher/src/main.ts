@@ -615,7 +615,7 @@ async function main(): Promise<void> {
   await Promise.all([
     listen('playtime-changed', () => { void refreshPlaytime() }),
     listen<DiagnosticLogLine[]>('process-log', ({ payload }) => {
-      for (const line of payload) ingestLogMetrics(line)
+      ingestLogMetrics(payload)
       appendLogs(payload, formatTimestamp())
     }),
     listen<RuntimeProgress>('runtime-progress', ({ payload }) => {

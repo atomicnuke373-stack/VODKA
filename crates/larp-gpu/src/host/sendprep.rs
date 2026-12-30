@@ -15,6 +15,11 @@
 //! `LARP_SEND_AS_PREPARED_MAX_INFLIGHT` keeps batches whole at two outstanding
 //! queue signals by default. Zero restores depth-independent planning.
 
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod regions;
+#[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+mod search;
+
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed}};
 use std::sync::{Mutex, OnceLock};
@@ -72,6 +77,8 @@ fn mode() -> u8 {
             _ => LIVE,
         };
         if m != OFF {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            let _ = search::requested();
             FIRST_FRAME.store(crate::frame::current(), Relaxed);
             tracing::info!(
                 mode = name(m),
@@ -191,6 +198,9 @@ struct Summary {
     weight: u64,
     /// A step that may write title memory anywhere.
     run: bool,
+    // Extra boundaries need unambiguous submission-time inputs.
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    restricted: bool,
     /// What its steps read: (copy for a refresh, else 0; from; to; kind).
     reads: Vec<(usize, usize, usize, u8)>,
     /// What it writes for later preparation to see: shaders' declared
@@ -204,7 +214,21 @@ struct Summary {
 /// Resource keys only, collected across all title lists in the call.
 type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 
-/// The summary of `hosts` (one title list's host lists). With `line` (the
+// A refresh may update a GPU-visible copy ahead of every list in
+// the group. Keep every clipped foreign write, including owner zero.
+fn refresh_on_line(
+    s: &mut Summary, written: &[(usize, usize)], by: &[(usize, usize, usize)],
+    mine: usize, from: usize, to: usize,
+) {
+    if super::touches_other(written, by, mine, from, to) {
+        s.title_writes.push((from, to));
+        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+            s.writes.push((o, a.max(from), b.min(to)));
+        }
+    }
+}
+
+/// The summary of `hosts` (one title list's host lists). With `refresh` (the
 /// flights' writes in the air, joined, and by copy), what planning may take
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
@@ -212,12 +236,16 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 fn summarize(
     s: &mut Summary,
     hosts: &[crate::list::Borrowed],
-    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+    refresh: &mut impl FnMut(&mut Summary, usize, usize, usize),
     textures: &mut TextureWrites,
 ) {
     use super::Step;
     for h in hosts {
         let d = h.deferred();
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        {
+            s.restricted |= !d.at_close.is_empty() || !d.readbacks.is_empty() || !d.gpu_writes.is_empty();
+        }
         // HostList::wrote would lock again and clone every host texture.
         textures.extend(d.wrote.keys().copied());
         s.weight += 1;
@@ -241,16 +269,8 @@ fn summarize(
                     let (from, to) = (*address, *address + *len);
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
                     s.reads.push((mine, from, to, K_REFRESH));
-                    if matches!(step, Step::Refresh(..))
-                        && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
-                    {
-                        // This may update a GPU-visible copy during
-                        // preparation, ahead of every list in the group.
-                        s.title_writes.push((from, to));
-                        for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
-                            s.writes.push((o, a.max(from), b.min(to)));
-                        }
+                    if matches!(step, Step::Refresh(..)) {
+                        refresh(s, mine, from, to);
                     }
                 }
                 Step::GpuWrite(copy, address, len) => {
@@ -344,6 +364,8 @@ enum Cuts {
 
 struct Plan {
     cuts: Cuts,
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    additional: usize,
     hosts: Vec<usize>,
     #[cfg(feature = "diagnostics")]
     summaries: Vec<Summary>,
@@ -372,6 +394,10 @@ impl PlanScratch {
                 + s.title_writes.capacity() * size_of::<(usize, usize)>();
             s.weight = 0;
             s.run = false;
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            {
+                s.restricted = false;
+            }
             s.reads.clear();
             s.writes.clear();
             s.title_writes.clear();
@@ -434,6 +460,8 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         add(CUT_TWICE, 1);
         return Plan {
             cuts: Cuts::Fallback,
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            additional: 0,
             hosts: Vec::new(),
             #[cfg(feature = "diagnostics")]
             summaries: Vec::new(),
@@ -455,19 +483,40 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
         summaries.resize_with(lists.len(), Summary::default);
     }
     let sums = &mut summaries[..lists.len()];
-    for ((&list, hosts), summary) in lists.iter().zip(hosts).zip(sums.iter_mut()) {
-        summarize(summary, &hosts, Some((written, by_copy)), &mut textures);
-        // Keep setup syncs in the first group because they order the whole
-        // submission behind earlier work on the other queue.
-        summary.run |= crate::list::has_setup_sync(list);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let requested = search::requested();
+    {
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        let mut trial = regions::Trial::new(requested, written, by_copy);
+        let mut refresh = |s: &mut Summary, mine, from, to| {
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            if let Some(lookup) = &mut trial {
+                return lookup.append(s, mine, from, to);
+            }
+            refresh_on_line(s, written, by_copy, mine, from, to);
+        };
+        for ((&list, hosts), summary) in lists.iter().zip(hosts).zip(sums.iter_mut()) {
+            summarize(summary, &hosts, &mut refresh, &mut textures);
+            // Keep setup syncs in the first group because they order the whole
+            // submission behind earlier work on the other queue.
+            summary.run |= crate::list::has_setup_sync(list);
+        }
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        if let Some(lookup) = trial {
+            lookup.finish();
+        }
     }
     // Check at the last planning step under host.submitted, after releasing
     // line and every deferred lock. Never hold the registry across submit.
-    let cuts = cut_bounds_with(sums, parts(), threshold, || {
-        crate::copyback::buffers::will_copy(&textures)
-    });
+    let will_copy = || crate::copyback::buffers::will_copy(&textures);
+    #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+    let (cuts, _additional) = search::planned(requested, sums, parts(), threshold, will_copy);
+    #[cfg(not(all(feature = "compiler-trials", not(feature = "continuation"))))]
+    let cuts = cut_bounds_with(sums, parts(), threshold, will_copy);
     Plan {
         cuts,
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        additional: _additional,
         hosts: counts,
         #[cfg(feature = "diagnostics")]
         summaries: {
@@ -553,6 +602,8 @@ fn cut_bounds_with(
 /// The call this thread is sending, for the hooks in `Host::submit`.
 struct Call {
     mode: u8,
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    additional: usize,
     #[cfg(feature = "diagnostics")]
     bounds: Vec<usize>,
     #[cfg(feature = "diagnostics")]
@@ -640,6 +691,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             CALL.with(|c| {
                 *c.borrow_mut() = Some(Call {
                     mode: m,
+                    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                    additional: 0,
                     #[cfg(feature = "diagnostics")]
                     bounds,
                     #[cfg(feature = "diagnostics")]
@@ -654,6 +707,11 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             });
         } else {
             add(UNMATCHED, 1);
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            {
+                crate::trial_counts::CUT_UNMATCHED.add(1);
+                said("unmatched", format_args!("report list order or count changed"));
+            }
         }
         crate::list::mark_sent(&taken, &order);
         drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
@@ -662,6 +720,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
     CALL.with(|c| {
         *c.borrow_mut() = Some(Call {
             mode: m,
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            additional: plan.additional,
             #[cfg(feature = "diagnostics")]
             bounds: bounds.clone(),
             #[cfg(feature = "diagnostics")]
@@ -743,6 +803,8 @@ pub(super) fn blocked() {
             && call.group > 0
         {
             add(LATER_BLOCKED, 1);
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            crate::trial_counts::CUT_WAIT.add(1);
         }
     });
 }
@@ -767,6 +829,8 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         }
         if call.mode == REPORT {
             let groups = call.run_ends.len();
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            crate::trial_counts::CUT_REPORT.add(1);
             add(GROUPS, groups as u64);
             if groups > 1 {
                 add(SPLIT, 1);
@@ -774,6 +838,11 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             }
             if call.prepared.len() != runs || call.run_ends.last() != Some(&runs) {
                 add(UNMATCHED, 1);
+                #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+                {
+                    crate::trial_counts::CUT_UNMATCHED.add(1);
+                    said("unmatched", format_args!("prepared list count differs from the report"));
+                }
                 return;
             }
             let advance: u64 = call.run_ends[..groups - 1]
@@ -790,11 +859,15 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
             && (g <= before || *fence <= value)
         {
             add(ORDER_BAD, 1);
+            #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+            crate::trial_counts::CUT_ORDER.add(1);
             said(
                 "order_violations",
                 format_args!("group {g} sent after group {before} (fence {fence} after {value}) on host queue {queue}"),
             );
         }
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        search::sent(call.bounds.len() - 1, call.additional, call.last_sent, g, *fence);
         call.last_sent = Some((g, *fence));
         call.sends.push(now);
         #[cfg(feature = "diagnostics")]
@@ -826,6 +899,8 @@ fn check_sent(call: &Call, sent: &super::Sent, now: Instant) {
     super::join_copy_ranges(&mut p.by_copy, more);
     if let Some(why) = rest_reason(&p, rest) {
         add(DEP_UNSENT, 1);
+        #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+        crate::trial_counts::CUT_DEPENDENCY.add(1);
         said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
     }
     add(PLAN_US, now.elapsed().as_micros() as u64);
@@ -854,6 +929,8 @@ fn line_due() {
 }
 
 fn say(d: &[u64; N], frames: f64, when: &str) {
+    #[cfg(all(feature = "compiler-trials", feature = "diagnostics", not(feature = "continuation")))]
+    regions::report();
     let per = |n: u64| n as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };
@@ -983,6 +1060,8 @@ mod tests {
         scratch.summaries.push(Summary {
             weight: 1024,
             run: true,
+            #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+            restricted: true,
             reads: vec![(0, 1, 2, K_FILL)],
             writes: vec![(0, 2, 3)],
             title_writes: vec![(3, 4)],
@@ -996,6 +1075,8 @@ mod tests {
         assert!(scratch.seen.insert(list));
         let s = &scratch.summaries[0];
         assert!(!s.run && s.weight == 0);
+        #[cfg(all(feature = "compiler-trials", not(feature = "continuation")))]
+        assert!(!s.restricted);
         assert!(s.reads.is_empty() && s.writes.is_empty() && s.title_writes.is_empty());
         assert!(s.reads.capacity() > 0);
     }

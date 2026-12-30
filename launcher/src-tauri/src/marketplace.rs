@@ -3,6 +3,8 @@
 //! belongs to VODKA, using its existing runtime, profiles and VISE folders.
 
 mod adapters;
+#[cfg(test)]
+mod browse_tests;
 mod cache;
 pub(crate) mod delivery;
 mod featured;
@@ -19,8 +21,8 @@ use cache::{Cache, now};
 use fetch::{FetchError, Http, source_url};
 use sources::{Sources, Wanted, find};
 use std::{
-    collections::HashMap,
-    sync::Mutex,
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Manager, State, async_runtime, http};
@@ -36,29 +38,77 @@ const PAGE_AGE: u64 = 6 * 3600;
 
 /// Looks through what is kept of the sources. This asks no site anything.
 fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
-    let views = sources.views()?;
-    let words: Vec<String> = query
-        .query
-        .to_lowercase()
-        .split_whitespace()
-        .map(str::to_owned)
+    let catalog = sources
+        .list()?
+        .into_iter()
+        .map(|config| sources.snapshot(config))
         .collect();
+    Ok(browse_catalog(catalog, query))
+}
+
+struct Match<'a> {
+    row: &'a StoredMod,
+    position: usize,
+    name: String,
+    first: bool,
+}
+
+// Each word stays within one field because the original combined search
+// text separated fields with spaces. Stop once all words have matched.
+fn matches_words<'a>(
+    item: &MarketplaceMod,
+    title: &str,
+    words: &[&'a str],
+    remaining: &mut Vec<&'a str>,
+) -> bool {
+    remaining.clear();
+    remaining.extend(words.iter().copied().filter(|&word| !title.contains(word)));
+    for field in [&item.author, &item.summary]
+        .into_iter()
+        .chain(&item.categories)
+        .chain(&item.tags)
+    {
+        if remaining.is_empty() {
+            break;
+        }
+        let lower = field.to_lowercase();
+        remaining.retain(|&word| !lower.contains(word));
+    }
+    remaining.is_empty()
+}
+
+fn browse_catalog(
+    catalog: Vec<(SourceView, Arc<cache::Index>)>,
+    query: &BrowseQuery,
+) -> BrowseResult {
+    let text = if query.query.trim().is_empty() {
+        String::new()
+    } else {
+        query.query.to_lowercase()
+    };
+    let words: Vec<_> = text.split_whitespace().collect();
+    let mut remaining = Vec::with_capacity(words.len());
+    let first: HashSet<_> = if query.sort == Sort::First {
+        query.first.iter().collect()
+    } else {
+        HashSet::new()
+    };
     let has = |list: &[String], wanted: &Option<String>| {
         wanted
             .as_ref()
             .is_none_or(|wanted| list.iter().any(|name| name.eq_ignore_ascii_case(wanted)))
     };
     let (mut categories, mut tags) = (Facets::default(), Facets::default());
-    let mut found: Vec<MarketplaceMod> = Vec::new();
-    let wanted = views
-        .iter()
-        .filter(|view| view.config.enabled)
-        .filter(|view| {
-            let id = Some(&view.config.id);
-            query.source.is_none() || query.source.as_ref() == id
-        });
-    for view in wanted {
-        let index = sources.cache.index(&view.config.id);
+    let mut found = Vec::new();
+    for (view, index) in &catalog {
+        if !view.config.enabled
+            || query
+                .source
+                .as_ref()
+                .is_some_and(|id| id != &view.config.id)
+        {
+            continue;
+        }
         for own in &index.mods {
             let item = &own.item;
             if item.adult || item.key.source != view.config.id {
@@ -69,61 +119,87 @@ fn browse(sources: &Sources, query: &BrowseQuery) -> Result<BrowseResult> {
             if !has(&item.categories, &query.category) || !has(&item.tags, &query.tag) {
                 continue;
             }
-            let text = [&item.title, &item.author, &item.summary]
-                .into_iter()
-                .chain(&item.categories)
-                .chain(&item.tags)
-                .map(|text| text.to_lowercase())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if words.iter().all(|word| text.contains(word.as_str())) {
-                let mut item = item.clone();
-                item.picture_on_page = picture_on_page(own);
-                found.push(item);
+            let mut name = String::new();
+            if !words.is_empty() || query.sort == Sort::Name {
+                let title = item.title.to_lowercase();
+                if !words.is_empty() && !matches_words(item, &title, &words, &mut remaining) {
+                    continue;
+                }
+                if query.sort == Sort::Name {
+                    name = title;
+                }
             }
+            found.push(Match {
+                row: own,
+                position: found.len(),
+                name,
+                first: !first.is_empty() && first.contains(&item.key),
+            });
         }
     }
-    let first =
-        |item: &MarketplaceMod| query.sort == Sort::First && query.first.contains(&item.key);
-    // (Stable: without a date, a source's own order stays.)
-    found.sort_by(|a, b| match query.sort {
-        Sort::Name => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-        Sort::Newest | Sort::First => first(b)
-            .cmp(&first(a))
-            .then_with(|| b.updated_at.cmp(&a.updated_at)),
-    });
+    // The catalog position breaks ties even across the page boundary.
+    // This lets us select just the cumulative prefix before ordering it.
+    let compare = |a: &Match<'_>, b: &Match<'_>| {
+        match query.sort {
+            Sort::Name => a.name.cmp(&b.name),
+            Sort::Newest | Sort::First => b
+                .first
+                .cmp(&a.first)
+                .then_with(|| b.row.item.updated_at.cmp(&a.row.item.updated_at)),
+        }
+        .then_with(|| a.position.cmp(&b.position))
+    };
     let total = found.len();
     let shown = query.page.max(1).saturating_mul(PER_PAGE);
-    found.truncate(shown);
-    Ok(BrowseResult {
+    if total > shown {
+        found.select_nth_unstable_by(shown, compare);
+        found.truncate(shown);
+    }
+    found.sort_unstable_by(compare);
+    let mods = found
+        .into_iter()
+        .map(|hit| {
+            let mut item = hit.row.item.clone();
+            item.picture_on_page = picture_on_page(hit.row);
+            item
+        })
+        .collect();
+    BrowseResult {
         has_more: total > shown,
-        mods: found,
+        mods,
         total,
         categories: categories.list(),
         tags: tags.list(),
-        sources: views,
-    })
+        sources: catalog.into_iter().map(|(view, _)| view).collect(),
+    }
 }
 
-/// Names that mods have in common, and how many do.
+/// Fold each distinct spelling once. Keep the first spelling for display.
 #[derive(Default)]
-struct Facets(HashMap<String, Facet>);
+struct Facets<'a> {
+    spellings: HashMap<&'a str, usize>,
+    groups: HashMap<String, usize>,
+    values: Vec<Facet>,
+}
 
-impl Facets {
-    fn add(&mut self, names: &[String]) {
+impl<'a> Facets<'a> {
+    fn add(&mut self, names: &'a [String]) {
         for name in names {
-            self.0
-                .entry(name.to_lowercase())
-                .or_insert_with(|| Facet {
-                    name: name.clone(),
-                    count: 0,
+            let index = *self.spellings.entry(name).or_insert_with(|| {
+                *self.groups.entry(name.to_lowercase()).or_insert_with(|| {
+                    self.values.push(Facet {
+                        name: name.clone(),
+                        count: 0,
+                    });
+                    self.values.len() - 1
                 })
-                .count += 1;
+            });
+            self.values[index].count += 1;
         }
     }
 
     fn list(self) -> Vec<Facet> {
-        let mut all: Vec<Facet> = self.0.into_values().collect();
+        let mut all = self.values;
         all.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
         all.truncate(MOST_FACETS);
         all

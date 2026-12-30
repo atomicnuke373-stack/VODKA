@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.5 - Windows updates, performance and benchmarks
+
+- **Show changed** clears the search and lists every modified setting across tabs, including unavailable settings. Compare the saved and default values without changing your configuration.
+- Replaced the website, community and Ko-fi links in the header with a single **Buy me a coffee** button for @themadgamer. The Mod Browser remains available under **Mods**.
+- Updated **System → Benchmark** to VIrage 1.0.0. Results from different runner versions stay separate.
+- Added one Windows update wizard for the original supported 0.9.2, both 0.9.3 editions and 0.9.4. It saves the previous executable pair separately and preserves older rollback folders. The GitHub launcher still offers manual update checks.
+- Improved Mod Browser catalog handling, shader archive scanning and cache reuse. The bundled replacement shaders match 0.9.4. Keep the existing cache.
+- Added Windows performance profiles with guarded native rendering, streaming, descriptor reuse, command recording and pipeline preparation changes. Experimental can cause glitches or crashes. The final package has no verified FPS result.
+- Retained the work of the upstream VODKA contributors and the Tequila catalog adapters by recompdev and Xmarc. Benchmark integration uses VIrage by the VIrage Team under GPLv3 or later.
+
 ## 0.9.4 - Windows mod browser and launcher update
 
 - Added **Mods → Browse mods** with pictures, descriptions, requirements and destination review for 15 optional GitHub mods and three tools.

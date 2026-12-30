@@ -1771,7 +1771,7 @@ pub(crate) fn send(host: &crate::host::Host) {
     finish_mappings(
         mappings,
         private_tiles::guarded(),
-        crate::joint::active(),
+        crate::joint::rendering(),
         crate::host::retire,
     );
 }
